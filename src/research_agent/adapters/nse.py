@@ -108,7 +108,13 @@ def _parse_legacy_bhavcopy(raw: pd.DataFrame) -> pd.DataFrame:
     return _one_series_per_isin(df)
 
 
+# Rights entitlements trade as separate short-lived symbols (e.g. ABC-RE, ABC-RE2); they are
+# not shares, so they are kept out of the stock universe.
+RIGHTS_ENTITLEMENT = r"-RE\d*$"
+
+
 def _one_series_per_isin(df: pd.DataFrame) -> pd.DataFrame:
+    df = df[~df["symbol"].str.contains(RIGHTS_ENTITLEMENT, regex=True)]
     rank = df["series"].map({s: i for i, s in enumerate(SERIES_PREFERENCE)})
     df = df.assign(_r=rank).sort_values(["isin", "_r"]).drop_duplicates("isin").drop(columns="_r")
     return df.reset_index(drop=True)

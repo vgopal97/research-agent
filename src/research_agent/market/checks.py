@@ -35,13 +35,23 @@ def run_checks(con, exchange: str = "NSE") -> list[dict]:
                  LEFT JOIN security_ids i ON i.security_id = a.security_id AND i.id_type = ?
                  WHERE abs(adj_move) > 0.4 ORDER BY abs(adj_move) DESC""")
     check("exchange-listed factors that disagree with the price gap by over 15%",
-          big_moves + "SELECT count(*) FROM a WHERE source = 'nse_bc' AND abs(adj_move) > 0.15", [exchange, exchange])
+          big_moves + "SELECT count(*) FROM a WHERE source = 'nse_bc' AND abs(adj_move) > 0.15", [exchange, exchange],
+          detail_sql=big_moves + """SELECT i.value AS symbol, a.trade_date, a.last_close, a.close,
+                 round(a.factor, 4), round(a.adj_move, 3) FROM a
+                 LEFT JOIN security_ids i ON i.security_id = a.security_id AND i.id_type = ?
+                 WHERE a.source = 'nse_bc' AND abs(adj_move) > 0.15 ORDER BY abs(adj_move) DESC""")
     check("factors inferred from price gaps only (review)",
           "SELECT count(*) FROM price_adjustments_latest WHERE exchange = ? AND source = 'gap_inferred'",
           [exchange], threshold=10**9,
           detail_sql="""SELECT i.value, f.ex_date, round(f.factor, 4) FROM price_adjustments_latest f
                         LEFT JOIN security_ids i ON i.security_id = f.security_id AND i.id_type = f.exchange
                         WHERE f.exchange = ? AND f.source = 'gap_inferred'""")
+    check("demerger factors taken from the ex-date open (review)",
+          "SELECT count(*) FROM price_adjustments_latest WHERE exchange = ? AND source = 'demerger'",
+          [exchange], threshold=10**9,
+          detail_sql="""SELECT i.value, f.ex_date, round(f.factor, 4) FROM price_adjustments_latest f
+                        LEFT JOIN security_ids i ON i.security_id = f.security_id AND i.id_type = f.exchange
+                        WHERE f.exchange = ? AND f.source = 'demerger'""")
     check("weekdays missing from calendar between first and last loaded day (beyond ~15 holidays/yr)",
           """WITH b AS (SELECT min(trade_date) lo, max(trade_date) hi FROM trading_days WHERE exchange = ?),
                   w AS (SELECT d FROM b, range(b.lo, b.hi + 1, INTERVAL 1 DAY) r(d) WHERE dayofweek(d) BETWEEN 1 AND 5)

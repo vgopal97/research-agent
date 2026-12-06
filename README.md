@@ -41,8 +41,15 @@ uv run ra catalog "stock splits and bonus issues"
 ```
 
 On macOS, if `uv run ra` fails with `No module named 'research_agent'`, the editable-install
-`.pth` file has the hidden flag, which Python 3.12+ skips. Fix it once with
-`chflags nohidden .venv/lib/python3.*/site-packages/*.pth` (or use `PYTHONPATH=src`).
+`.pth` file has the hidden flag, which Python 3.12+ skips. In a folder synced to iCloud
+(Documents, Desktop) the flag keeps coming back. Keep the environment out of sync instead:
+
+```bash
+export UV_PROJECT_ENVIRONMENT=.venv.nosync   # iCloud skips *.nosync; add to ~/.zshrc
+uv sync
+```
+
+`PYTHONPATH=src uv run --no-sync ra ...` also works as a stopgap.
 
 The database lives at `data/market.duckdb` (override with `--db` or `RA_DB`).
 A full year of NSE bhavcopies is about 250 requests; the client waits between requests.

@@ -167,7 +167,7 @@ SELECT * EXCLUDE (rn) FROM (
 CREATE OR REPLACE VIEW price_adjustments_latest AS
 SELECT * EXCLUDE (rn) FROM (
     SELECT *, row_number() OVER (PARTITION BY security_id, exchange, ex_date
-        ORDER BY CASE source WHEN 'manual' THEN 0 WHEN 'nse_bc' THEN 1 ELSE 3 END, known_on DESC) AS rn
+        ORDER BY CASE source WHEN 'manual' THEN 0 WHEN 'nse_bc' THEN 1 WHEN 'demerger' THEN 2 ELSE 3 END, known_on DESC) AS rn
     FROM price_adjustments) WHERE rn = 1;
 
 CREATE OR REPLACE VIEW index_levels_latest AS

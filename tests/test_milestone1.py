@@ -111,6 +111,10 @@ def test_dividends_recorded_not_adjusted(loaded):
     ("INTERIM DIVIDEND - RS 5.50 PER SHARE", [("DIVIDEND", None)]),
     ("RIGHTS 1:5 @ PREMIUM RS 100/-", [("RIGHTS", None)]),
     ("ANNUAL GENERAL MEETING", [("OTHER", None)]),
+    ("AGM/DIV - RS 1.50 PER SH", [("DIVIDEND", None)]),
+    ("DV/SPDV RS 8.35/RS 3.35", [("DIVIDEND", None), ("DIVIDEND", None), ("OTHER", None)]),
+    ("DVSPDV - RS 35/RS 130", [("DIVIDEND", None), ("OTHER", None)]),
+    ("DEMERGER", [("DEMERGER", None)]),
 ])
 def test_parse_purpose(purpose, expected):
     from research_agent.market.corporate_actions import parse_purpose
@@ -164,6 +168,14 @@ def test_non_stock_and_secondary_series_filtered(mkt):
     extra = [dict(r, series="BL"), dict(r, type="FUT")]
     df = nse.parse_bhavcopy(udiff_bytes(mkt.rows[d], extra_rows=extra))
     assert len(df) == len(mkt.rows[d]) and set(df["series"]) == {"EQ"}
+
+
+def test_rights_entitlements_excluded(mkt):
+    d = mkt.days[0]
+    r = mkt.rows[d][0]
+    extra = [dict(r, symbol="ALPHA-RE", isin="INE000A20019"), dict(r, symbol="ALPHA-RE2", isin="INE000A20027")]
+    df = nse.parse_bhavcopy(udiff_bytes(mkt.rows[d], extra_rows=extra))
+    assert not df["symbol"].str.contains("-RE").any()
 
 
 def test_legacy_bhavcopy_parses():

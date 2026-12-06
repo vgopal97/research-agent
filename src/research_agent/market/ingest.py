@@ -38,6 +38,8 @@ def ingest_nse_equities(con, start: date, end: date, client: nse.NSEClient | Non
                                           nse.publish_time(d))
             log.info("%s: %d stocks", d, len(df))
         res.messages.append(f"{days_found} trading days")
+        if getattr(ca_res, "ca_unknown_symbols", 0):
+            ca_res.messages.append(f"{ca_res.ca_unknown_symbols} listings for symbols not in price history skipped")
         if pr_missing:
             ca_res.messages.append(f"corporate-action file missing for {pr_missing} trading days")
         ca.derive_adjustments(con, nse.EXCHANGE, start, end, res, nse.publish_time)

@@ -20,7 +20,7 @@ import pandas as pd
 from research_agent.db import run_many, utcnow
 
 # Preference when several sources give a factor for the same ex-date (lower wins).
-SOURCE_RANK = {"manual": 0, "nse_bc": 1, "gap_inferred": 3}
+SOURCE_RANK = {"manual": 0, "nse_bc": 1, "demerger": 2, "gap_inferred": 3}
 
 # Ratios that splits, bonuses and consolidations actually produce in practice.
 COMMON_FACTORS = sorted({1 / 10, 1 / 5, 1 / 4, 1 / 3, 2 / 5, 1 / 2, 3 / 5, 2 / 3, 3 / 4, 2.0, 5.0, 10.0})
@@ -35,7 +35,9 @@ RE_BONUS = re.compile(r"BONUS\s*(?:ISSUE)?\s*" + _NUM + r"\s*:\s*" + _NUM)
 RE_SPLIT = re.compile(r"(?:F\.?\s*V\.?|FACE\s*VALUE)\s*(?:SPLT|SPLIT|SUB)\D*?" + _RS + _NUM
                       + r".*?\bTO\s*" + _RS + _NUM)
 RE_CONSOL = re.compile(r"(?:CONSOLIDATION|CONSOL)\w*.*?" + _RS + _NUM + r"\s*(?:/-)?\s*(?:TO|-)\s*" + _RS + _NUM)
-RE_DIV = re.compile(r"DIV(?:IDEND)?\b[^/]*?" + _RS + _NUM)
+RE_DIV = re.compile(r"(?:DIV(?:IDEND)?|\bDV|SPDV)\b[^/]*?" + _RS + _NUM)
+RE_DIV_WORD = re.compile(r"DIV|\bDV\b|SPDV|DVSPDV")
+RE_MEETING = re.compile(r"^(AGM|EGM|ANNUAL GENERAL MEETING|EXTRA ?ORDINARY GENERAL MEETING)$")
 RE_RIGHTS = re.compile(r"RIGHTS?\b")
 
 
@@ -63,10 +65,14 @@ def parse_purpose(purpose: str) -> list[dict]:
                 out.append({"action_type": "CONSOLIDATION", "factor": y / x, "amount": None})
         elif RE_RIGHTS.search(part):
             out.append({"action_type": "RIGHTS", "factor": None, "amount": None})
+        elif "DEMERGER" in part:
+            out.append({"action_type": "DEMERGER", "factor": None, "amount": None})
         elif m := RE_DIV.search(part):
             out.append({"action_type": "DIVIDEND", "factor": None, "amount": float(m[1])})
-        elif "DIV" in part:
+        elif RE_DIV_WORD.search(part):
             out.append({"action_type": "DIVIDEND", "factor": None, "amount": None})
+        elif RE_MEETING.match(part) and len(out) + 1 < len(re.split(r"\s*/\s*(?!-)|\s+AND\s+", text)):
+            continue  # "AGM/DIV ..." -- the meeting itself is not an action
         else:
             out.append({"action_type": "OTHER", "factor": None, "amount": None})
     return out
@@ -102,8 +108,7 @@ def load_corporate_actions(con, df: pd.DataFrame, exchange: str, res, known_on: 
             res.rows_new += 1
     run_many(con, "INSERT INTO corporate_actions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
     res.rows_in += len(df)
-    if unknown:
-        res.messages.append(f"{unknown} actions for symbols not in price history skipped")
+    res.ca_unknown_symbols = getattr(res, "ca_unknown_symbols", 0) + unknown
 
 
 def snap_factor(ratio: float, tol: float) -> float | None:
@@ -148,6 +153,9 @@ def derive_adjustments(con, exchange: str, dmin: date, dmax: date, res, publish_
     if not px.empty:
         tdays = {pd.Timestamp(d).date() for (d,) in con.execute(
             "SELECT trade_date FROM trading_days WHERE exchange = ?", [exchange]).fetchall()}
+        demergers = {(int(sid), pd.Timestamp(d).date()) for sid, d in con.execute(
+            "SELECT security_id, ex_date FROM corporate_actions WHERE exchange = ? AND action_type = 'DEMERGER'",
+            [exchange]).fetchall()}
         new_isin = {(int(s), pd.Timestamp(d).date()) for s, d in con.execute(
             """SELECT a.security_id, a.first_seen FROM security_ids a
                WHERE a.id_type = 'ISIN' AND EXISTS (
@@ -161,6 +169,12 @@ def derive_adjustments(con, exchange: str, dmin: date, dmax: date, res, publish_
             between = pd.bdate_range(last + timedelta(days=1), ex - timedelta(days=1))
             if sum(1 for d in between if d.date() not in tdays) > MAX_UNEXPLAINED_WEEKDAYS:
                 continue  # gap in our own loaded history
+            if (sid, ex) in demergers:
+                # Value leaves with the demerged company; the special pre-open sets the new open.
+                ratio = (r.open or r.close) / r.last_close
+                if 0 < ratio < 1 and (sid, ex, "demerger") not in have:
+                    rows.append((sid, exchange, ex, float(ratio), "demerger", publish_time(ex)))
+                continue
             tol = INFER_LOG_TOL_ISIN if (sid, ex) in new_isin else INFER_LOG_TOL
             f_open = snap_factor(r.open / r.last_close, tol) if r.open else None
             f_close = snap_factor(r.close / r.last_close, tol)
