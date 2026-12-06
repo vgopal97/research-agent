@@ -95,6 +95,19 @@ def test_unlisted_bonus_inferred_from_gap(loaded, mkt):
     assert out["worst_day"]["return"] > -0.1
 
 
+def test_odd_open_alone_does_not_infer_split(tmp_path, mkt):
+    con = db.connect(tmp_path / "m.duckdb")
+    client = FakeClient(mkt)
+    d = mkt.days[40]
+    rows = [dict(r) for r in mkt.rows[d]]
+    k = next(i for i, r in enumerate(rows) if r["symbol"] == "DELTA")
+    rows[k]["open"] = round(rows[k]["prev"] * 0.5, 2)   # stray print at half price
+    rows[k]["low"] = rows[k]["open"]
+    client.overrides[d] = udiff_bytes(rows)
+    ingest.ingest_nse_equities(con, mkt.days[0], mkt.days[60], client)
+    assert con.execute("SELECT count(*) FROM price_adjustments WHERE source = 'gap_inferred'").fetchall()[0][0] == 0
+
+
 def test_genuine_crash_not_adjusted(loaded, mkt):
     con = ro(loaded)
     assert _adj(con, "DELTA") == []

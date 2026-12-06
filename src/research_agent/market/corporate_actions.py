@@ -213,6 +213,10 @@ def derive_adjustments(con, exchange: str, dmin: date, dmax: date, res, publish_
             factor = f_open or f_close
             if factor is None:
                 continue
+            # The close must agree too: an odd open in an illiquid stock is not a split.
+            cr = r.close / r.last_close
+            if abs(math.log(cr / factor)) >= abs(math.log(cr)):
+                continue
             if (sid, ex, "gap_inferred") in have:
                 continue
             rows.append((sid, exchange, ex, float(factor), "gap_inferred", publish_time(ex)))
