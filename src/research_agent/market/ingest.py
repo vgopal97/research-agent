@@ -16,8 +16,8 @@ log = logging.getLogger(__name__)
 
 
 def ingest_nse_equities(con, start: date, end: date, client: nse.NSEClient | None = None) -> loader.LoadResult:
-    client = client or nse.NSEClient()
     """Prices, then the day's corporate-action list, then adjustment factors for the range."""
+    client = client or nse.NSEClient()
     res = loader.start_load(con, "nse_bhavcopy", {"start": start, "end": end})
     ca_res = loader.start_load(con, "nse_corporate_actions", {"start": start, "end": end})
     days_found, pr_missing = 0, 0
