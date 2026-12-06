@@ -1,0 +1,80 @@
+# research-agent
+
+A stock research agent for NSE/BSE and NASDAQ. An admin starts a research topic and names
+stakeholders; the agent emails research drops, answers stakeholders' email questions, and
+their questions steer the next drop. The full design is in the "Stock research agent —
+design summary" doc.
+
+Principles: **code handles data, models handle judgement** (numbers come from tools, never
+from model arithmetic); **nothing runs continuously**; **the admin sets rules once**.
+
+## Status: milestone 1, data foundation
+
+| Piece | State |
+|---|---|
+| Market store (DuckDB) with versioned, point-in-time rows (`known_on`) | done |
+| Stock master keyed on internal IDs; ISIN and symbol history, ISIN changes on splits | done |
+| NSE adapter: bhavcopy (UDiFF and legacy), all-index close, Nifty 500 list | done |
+| Corporate-action factors derived from the exchange's adjusted previous close | done |
+| Trading calendar per exchange (observed from exchange files) | done |
+| USD/INR from FRED (DEXINUS) | done |
+| Tools: `price_stats`, `event_study`, read-only `sql`, `catalog_search` | done |
+| Data checks after loads | done |
+| US adapter (EDGAR + a price API), Postgres topic state, research engine, email | later milestones |
+
+## Quick start
+
+```bash
+uv sync
+uv run ra init
+uv run ra -v load nse-equities --start 2024-01-01 --end 2025-12-05
+uv run ra -v load nse-indices  --start 2024-01-01 --end 2025-12-05
+uv run ra load nifty500
+uv run ra load fx
+uv run ra check
+
+uv run ra tool price_stats RELIANCE --start 2025-01-01 --end 2025-12-05
+uv run ra tool event_study INFY   # results dates, announced after close --events 2025-04-17,2025-07-17,2025-10-16 --after-close
+uv run ra sql "SELECT count(*) FROM prices_latest"
+uv run ra catalog "stock splits and bonus issues"
+```
+
+The database lives at `data/market.duckdb` (override with `--db` or `RA_DB`).
+A full year of NSE bhavcopies is about 250 requests; the client waits between requests.
+
+## Layout
+
+```
+src/research_agent/
+  db.py               schema, read-write (loaders) and read-only (research) connections
+  catalog.py          dataset descriptions and synonyms for catalog_search
+  adapters/nse.py     NSE archive fetch + parse into the shared format
+  adapters/fred.py    USD/INR
+  market/loader.py    market-independent loading: validation, master, versioning, adjustments
+  market/ingest.py    load jobs (what the scheduler will run)
+  market/checks.py    post-load data checks
+  tools/              research tools; each returns a JSON-ready dict
+  cli.py              `ra` command
+tests/                synthetic market with known answers (split, ISIN change, planted events)
+```
+
+## Data rules
+
+- Only loading code writes. Research uses `db.connect_readonly()`: no writes, no file or
+  network access from SQL.
+- Every fact row has `known_on`. Loads never overwrite; a correction is a new row. Tools take
+  `as_of`, so backtests see only what was known then. First versions of backfilled rows get
+  the source's normal publish time (bhavcopy: 19:30 IST on the trade date; FRED: 7 days later).
+- Tickers are never keys. `security_ids` keeps ISINs and symbols with first/last seen dates.
+- Prices are stored raw in their own currency. Adjusted prices are computed from
+  `price_adjustments` at query time. Returns exclude dividends for now.
+- SQL tool output is capped at 50 rows / ~2,000 tokens, to push summarising into SQL.
+
+## Tests
+
+```bash
+uv run pytest -q
+```
+
+Tests build a synthetic market (beta-1.2 stock with a 1:2 split and ISIN change, an illiquid
+stock, holidays, planted +5% event returns) and check loader and tool output against it.

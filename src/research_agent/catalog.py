@@ -1,0 +1,121 @@
+"""Dataset catalog: plain-language descriptions and synonyms for every dataset.
+
+The research agent searches this with ``catalog_search`` before filing any data request.
+Entries live in code so they are reviewed with the loaders that fill them.
+"""
+
+from __future__ import annotations
+
+import duckdb
+
+from research_agent.db import run
+
+ENTRIES = [
+    {
+        "dataset": "prices_daily",
+        "description": "End-of-day stock prices (open, high, low, close, previous close), volume, "
+                       "turnover and number of trades for every listed equity. Raw, not adjusted "
+                       "for splits or bonuses; use price_adjustments or the price tools for adjusted "
+                       "series. Versioned by known_on.",
+        "synonyms": "ohlc ohlcv eod bhavcopy quotes share price stock price daily candles volume "
+                    "traded value turnover trades deliverable",
+        "columns": "security_id, exchange, trade_date, series, open, high, low, close, prev_close, "
+                   "volume, turnover, trades, currency, known_on, load_id",
+        "grain": "one row per security per exchange per trading day per version",
+        "source": "NSE CM bhavcopy (UDiFF format)",
+        "markets": "NSE",
+    },
+    {
+        "dataset": "price_adjustments",
+        "description": "Corporate-action adjustment factors (splits, bonuses, rights and any other "
+                       "action the exchange adjusts previous close for). Derived from the exchange's "
+                       "adjusted previous close. Multiply raw prices before ex_date by factor.",
+        "synonyms": "corporate actions split bonus rights adjustment factor ex-date face value",
+        "columns": "security_id, exchange, ex_date, factor, source, known_on",
+        "grain": "one row per security per ex-date per version",
+        "source": "derived from NSE bhavcopy previous close",
+        "markets": "NSE",
+    },
+    {
+        "dataset": "index_levels",
+        "description": "Daily index values (open, high, low, close) with index P/E, P/B and dividend "
+                       "yield for all NSE indices, including Nifty 50, Nifty 500 and sector indices.",
+        "synonyms": "benchmark nifty sensex sector index bank nifty nifty it valuation pe pb "
+                    "dividend yield market index",
+        "columns": "index_name, exchange, trade_date, open, high, low, close, pe, pb, div_yield, "
+                   "known_on, load_id",
+        "grain": "one row per index per trading day per version",
+        "source": "NSE ind_close_all daily file",
+        "markets": "NSE",
+    },
+    {
+        "dataset": "index_members",
+        "description": "Index constituents snapshots with industry classification, e.g. Nifty 500 "
+                       "membership.",
+        "synonyms": "constituents universe members nifty 500 list industry sector classification",
+        "columns": "index_name, security_id, industry, known_on",
+        "grain": "one row per index per member per snapshot",
+        "source": "NSE index constituent lists",
+        "markets": "NSE",
+    },
+    {
+        "dataset": "securities",
+        "description": "Stock master list: internal security_id and company name. Join "
+                       "security_ids for ISIN, exchange symbols and SEC CIK.",
+        "synonyms": "stock master company list universe instruments isin ticker symbol mapping",
+        "columns": "security_id, name, created_at",
+        "grain": "one row per security",
+        "source": "built from exchange files",
+        "markets": "NSE, US",
+    },
+    {
+        "dataset": "security_ids",
+        "description": "Identifiers for each security over time: ISIN, NSE symbol, BSE code, SEC CIK, "
+                       "with the first and last date each was seen. Handles symbol and ISIN changes.",
+        "synonyms": "isin ticker symbol cik scrip code identifier mapping rename",
+        "columns": "security_id, id_type, value, first_seen, last_seen",
+        "grain": "one row per security per identifier",
+        "source": "built from exchange files",
+        "markets": "NSE, US",
+    },
+    {
+        "dataset": "trading_days",
+        "description": "Trading calendar per exchange: the days the exchange was open. Use it to "
+                       "count trading days on the stock's own exchange.",
+        "synonyms": "calendar holidays sessions business days market open",
+        "columns": "exchange, trade_date",
+        "grain": "one row per exchange per trading day",
+        "source": "observed from exchange daily files",
+        "markets": "NSE",
+    },
+    {
+        "dataset": "fx_rates",
+        "description": "Daily exchange rates. USDINR is rupees per US dollar. Use for explicit "
+                       "currency conversion; never convert silently.",
+        "synonyms": "currency forex exchange rate usd inr rupee dollar conversion",
+        "columns": "pair, rate_date, rate, source, known_on",
+        "grain": "one row per pair per day per version",
+        "source": "FRED DEXINUS (noon New York buying rate)",
+        "markets": "NSE, US",
+    },
+    {
+        "dataset": "linked_listings",
+        "description": "Dual listings such as Indian stocks with US ADRs, with the share ratio.",
+        "synonyms": "adr dual listing cross listing gdr depositary receipt",
+        "columns": "security_id, linked_security_id, ratio, note",
+        "grain": "one row per linked pair",
+        "source": "manual",
+        "markets": "NSE, US",
+    },
+]
+
+
+def seed_catalog(con: duckdb.DuckDBPyConnection) -> None:
+    for e in ENTRIES:
+        run(con, 
+            """INSERT OR REPLACE INTO catalog
+               (dataset, description, synonyms, columns, grain, source, markets, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, now())""",
+            [e["dataset"], e["description"], e["synonyms"], e["columns"], e["grain"],
+             e["source"], e["markets"]],
+        )

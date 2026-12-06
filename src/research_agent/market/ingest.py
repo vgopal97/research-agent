@@ -1,0 +1,75 @@
+"""Ingest jobs: fetch from a source, parse with its adapter, load through the shared loader.
+
+These are the scheduled loads (no LLM). Each is safe to re-run over the same dates.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import date
+
+from research_agent.adapters import fred, nse
+from research_agent.market import loader
+
+log = logging.getLogger(__name__)
+
+
+def ingest_nse_equities(con, start: date, end: date, client: nse.NSEClient | None = None) -> loader.LoadResult:
+    client = client or nse.NSEClient()
+    res = loader.start_load(con, "nse_bhavcopy", {"start": start, "end": end})
+    days_found = 0
+    try:
+        for d in nse.weekdays(start, end):
+            data = client.bhavcopy(d)
+            if data is None:
+                log.info("no bhavcopy for %s (holiday?)", d)
+                continue
+            df = nse.parse_bhavcopy(data)
+            loader.load_equity_eod(con, df, nse.EXCHANGE, res, nse.publish_time)
+            days_found += 1
+            log.info("%s: %d stocks", d, len(df))
+        res.messages.append(f"{days_found} trading days")
+        loader.finish_load(con, res)
+    except Exception as e:
+        res.messages.append(f"failed: {e}")
+        loader.finish_load(con, res, status="failed")
+        raise
+    return res
+
+
+def ingest_nse_indices(con, start: date, end: date, client: nse.NSEClient | None = None) -> loader.LoadResult:
+    client = client or nse.NSEClient()
+    res = loader.start_load(con, "nse_index_close", {"start": start, "end": end})
+    try:
+        for d in nse.weekdays(start, end):
+            data = client.index_close(d)
+            if data is None:
+                continue
+            loader.load_index_levels(con, nse.parse_index_close(data), nse.EXCHANGE, res, nse.publish_time)
+        loader.finish_load(con, res)
+    except Exception as e:
+        res.messages.append(f"failed: {e}")
+        loader.finish_load(con, res, status="failed")
+        raise
+    return res
+
+
+def ingest_nifty500(con, client: nse.NSEClient | None = None) -> loader.LoadResult:
+    client = client or nse.NSEClient()
+    res = loader.start_load(con, "nse_nifty500_members", {})
+    data = client.nifty500()
+    if data is None:
+        res.messages.append("constituent file not found")
+        loader.finish_load(con, res, status="failed")
+        return res
+    loader.load_index_members(con, nse.parse_index_constituents(data), "Nifty 500", nse.EXCHANGE, res)
+    loader.finish_load(con, res)
+    return res
+
+
+def ingest_fx(con, pair: str = "USDINR") -> loader.LoadResult:
+    res = loader.start_load(con, f"fred_{pair.lower()}", {"pair": pair})
+    df = fred.parse_fred_csv(fred.fetch(pair))
+    loader.load_fx(con, df, pair, fred.SOURCE, res, fred.PUBLISH_LAG)
+    loader.finish_load(con, res)
+    return res
