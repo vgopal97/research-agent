@@ -118,6 +118,23 @@ def snap_factor(ratio: float, tol: float) -> float | None:
     return best if abs(math.log(ratio / best)) <= tol else None
 
 
+def confirmed_by_prices(factor: float, gap) -> bool:
+    """True when the price gap on the ex-date is closer to the factor than to no change.
+
+    No price row on the ex-date (not loaded yet, or the stock did not trade) counts as
+    confirmed: the exchange list is the better source and later checks flag problems.
+    """
+    if gap is None:
+        return True
+    o, c, last = gap
+    if not last or last <= 0:
+        return True
+    if abs(math.log(factor)) < 0.1:  # small factors (e.g. 1:9 bonus) are not distinguishable from noise
+        return True
+    obs = [x / last for x in (o, c) if x and x > 0]
+    return any(abs(math.log(r / factor)) < abs(math.log(r)) for r in obs)
+
+
 def derive_adjustments(con, exchange: str, dmin: date, dmax: date, res, publish_time) -> None:
     """Write price_adjustments for ex-dates in [dmin, dmax] from corporate actions, then
     infer factors for large unexplained gaps. Safe to re-run."""
@@ -132,9 +149,24 @@ def derive_adjustments(con, exchange: str, dmin: date, dmax: date, res, publish_
         """SELECT security_id, ex_date, exp(sum(ln(factor))) AS factor, min(known_on) AS known_on
            FROM corporate_actions WHERE exchange = ? AND factor IS NOT NULL AND ex_date BETWEEN ? AND ?
            GROUP BY security_id, ex_date""", [exchange, dmin, dmax]).fetchall()
+    # Prices around each listed ex-date, to confirm the action really took effect that day
+    # (ex-dates are sometimes postponed after being listed).
+    gaps = {}
+    if ca:
+        g = con.execute(
+            """SELECT security_id, trade_date, open, close, last_close FROM (
+                 SELECT security_id, trade_date, open, close, lag(close) OVER w AS last_close
+                 FROM prices_latest WHERE exchange = ? AND trade_date BETWEEN ? AND ?
+                 WINDOW w AS (PARTITION BY security_id ORDER BY trade_date))
+               WHERE trade_date >= ?""",
+            [exchange, dmin - timedelta(days=40), dmax, dmin]).fetchall()
+        gaps = {(int(a), pd.Timestamp(b).date()): (o, c, l) for a, b, o, c, l in g}
     ca_keys = set()
     for sid, ex, factor, known_on in ca:
         key = (int(sid), pd.Timestamp(ex).date())
+        if not confirmed_by_prices(factor, gaps.get(key)):
+            res.unconfirmed_actions = getattr(res, "unconfirmed_actions", 0) + 1
+            continue
         ca_keys.add(key)
         prev = have.get(key + ("nse_bc",))
         if prev is None or not np.isclose(prev, factor, rtol=1e-9):

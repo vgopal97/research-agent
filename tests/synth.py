@@ -158,6 +158,9 @@ class FakeClient:
             for series in ("BE", "EQ"):
                 lines.append(f"{series},ALPHA,Alpha Industries Ltd,{ex:%d/%m/%Y}, , ,{ex:%d/%m/%Y}, , ,"
                              "FVSPLT FRM RS 10 TO RS 5   ")
+        if i == 60:  # a listed bonus for BETA whose ex-date never shows in prices (postponed)
+            lines.append(f"EQ,BETA,Beta Textiles Ltd,{self.mkt.days[64]:%d/%m/%Y}, , ,"
+                         f"{self.mkt.days[64]:%d/%m/%Y}, , ,BONUS 1:1")
         if i == 30:
             lines.append(f"EQ,BETA,Beta Textiles Ltd,{self.mkt.days[33]:%d/%m/%Y}, , ,"
                          f"{self.mkt.days[33]:%d/%m/%Y}, , ,DIV - RS 4 PER SH       ")

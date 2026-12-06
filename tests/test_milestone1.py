@@ -79,6 +79,14 @@ def test_split_from_exchange_corporate_action_list(loaded, mkt):
     assert known.date() == mkt.days[mkt.stocks["ALPHA"]["split_day"] - 5]
 
 
+def test_listed_bonus_without_price_gap_not_applied(loaded, mkt):
+    con = ro(loaded)
+    assert _adj(con, "BETA") == []
+    res = checks.run_checks(con)
+    item = next(r for r in res if r["check"].startswith("listed splits/bonuses not applied"))
+    assert item["count"] == 1
+
+
 def test_unlisted_bonus_inferred_from_gap(loaded, mkt):
     con = ro(loaded)
     adj = _adj(con, "GAMMA")
@@ -149,7 +157,8 @@ def test_gap_in_loaded_history_creates_no_false_adjustment(tmp_path, mkt):
     client = FakeClient(mkt, skip=set(mkt.days[30:45]))
     ingest.ingest_nse_equities(con, mkt.days[0], mkt.days[80], client)
     assert con.execute("SELECT count(*) FROM price_adjustments").fetchall()[0][0] == 0
-    assert con.execute("SELECT count(*) FROM corporate_actions").fetchall()[0][0] == 0
+    # only the postponed BETA bonus is listed in this range, and it must not be applied
+    assert con.execute("SELECT count(*) FROM corporate_actions WHERE factor IS NOT NULL").fetchall()[0][0] == 1
 
 
 def test_bad_rows_rejected(tmp_path, mkt):

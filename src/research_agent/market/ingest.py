@@ -43,6 +43,9 @@ def ingest_nse_equities(con, start: date, end: date, client: nse.NSEClient | Non
         if pr_missing:
             ca_res.messages.append(f"corporate-action file missing for {pr_missing} trading days")
         ca.derive_adjustments(con, nse.EXCHANGE, start, end, res, nse.publish_time)
+        if getattr(res, "unconfirmed_actions", 0):
+            res.messages.append(f"{res.unconfirmed_actions} listed splits/bonuses not applied: "
+                                "prices on the listed ex-date show no such gap (see ra check)")
         loader.finish_load(con, ca_res)
         loader.finish_load(con, res)
     except Exception as e:

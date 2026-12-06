@@ -11,7 +11,7 @@ def run_checks(con, exchange: str = "NSE") -> list[dict]:
         item = {"check": name, "count": int(n), "ok": n <= threshold}
         if n and detail_sql:
             dp = list(params) + ([exchange] if detail_sql.count("?") > len(params) else [])
-            item["examples"] = con.execute(detail_sql, dp).fetchall()[:5]
+            item["examples"] = con.execute(detail_sql, dp).fetchall()[:10]
         results.append(item)
 
     check("prices with high < low",
@@ -37,7 +37,7 @@ def run_checks(con, exchange: str = "NSE") -> list[dict]:
     check("exchange-listed factors that disagree with the price gap by over 15%",
           big_moves + "SELECT count(*) FROM a WHERE source = 'nse_bc' AND abs(adj_move) > 0.15", [exchange, exchange],
           detail_sql=big_moves + """SELECT i.value AS symbol, a.trade_date, a.last_close, a.close,
-                 round(a.factor, 4), round(a.adj_move, 3) FROM a
+                 round(a.factor, 4), round(a.close / a.last_close, 4) AS raw_ratio, round(a.adj_move, 3) FROM a
                  LEFT JOIN security_ids i ON i.security_id = a.security_id AND i.id_type = ?
                  WHERE a.source = 'nse_bc' AND abs(adj_move) > 0.15 ORDER BY abs(adj_move) DESC""")
     check("factors inferred from price gaps only (review)",
@@ -46,6 +46,18 @@ def run_checks(con, exchange: str = "NSE") -> list[dict]:
           detail_sql="""SELECT i.value, f.ex_date, round(f.factor, 4) FROM price_adjustments_latest f
                         LEFT JOIN security_ids i ON i.security_id = f.security_id AND i.id_type = f.exchange
                         WHERE f.exchange = ? AND f.source = 'gap_inferred'""")
+    check("listed splits/bonuses not applied because prices show no gap on the ex-date (review)",
+          """SELECT count(*) FROM corporate_actions c WHERE c.exchange = ? AND c.factor IS NOT NULL
+             AND c.ex_date <= (SELECT max(trade_date) FROM trading_days WHERE exchange = c.exchange)
+             AND NOT EXISTS (SELECT 1 FROM price_adjustments_latest f WHERE f.security_id = c.security_id
+                             AND f.exchange = c.exchange AND f.ex_date = c.ex_date)""",
+          [exchange], threshold=10**9,
+          detail_sql="""SELECT i.value, c.ex_date, c.purpose FROM corporate_actions c
+             LEFT JOIN security_ids i ON i.security_id = c.security_id AND i.id_type = c.exchange
+             WHERE c.exchange = ? AND c.factor IS NOT NULL
+             AND c.ex_date <= (SELECT max(trade_date) FROM trading_days WHERE exchange = c.exchange)
+             AND NOT EXISTS (SELECT 1 FROM price_adjustments_latest f WHERE f.security_id = c.security_id
+                             AND f.exchange = c.exchange AND f.ex_date = c.ex_date)""")
     check("demerger factors taken from the ex-date open (review)",
           "SELECT count(*) FROM price_adjustments_latest WHERE exchange = ? AND source = 'demerger'",
           [exchange], threshold=10**9,
