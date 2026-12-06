@@ -58,16 +58,64 @@ def test_isin_change_keeps_one_security(loaded, mkt):
     ids = con.execute("""SELECT security_id, value FROM security_ids WHERE id_type='ISIN'
                          AND value IN ('INE000A01011','INE000A01029')""").fetchall()
     assert len(ids) == 2 and ids[0][0] == ids[1][0]
-    assert con.execute("SELECT count(*) FROM securities").fetchall()[0][0] == 2
+    assert con.execute("SELECT count(*) FROM securities").fetchall()[0][0] == 4
 
 
-def test_split_detected_and_adjusted(loaded, mkt):
+def _adj(con, sym):
+    return con.execute("""SELECT ex_date, factor, source FROM price_adjustments_latest f
+        JOIN security_ids i ON i.security_id = f.security_id AND i.id_type = 'NSE' WHERE i.value = ?""",
+                       [sym]).fetchall()
+
+
+def test_split_from_exchange_corporate_action_list(loaded, mkt):
     con = ro(loaded)
-    adj = con.execute("SELECT ex_date, factor FROM price_adjustments").fetchall()
+    adj = _adj(con, "ALPHA")
     assert len(adj) == 1
-    ex_date, factor = adj[0]
+    ex_date, factor, source = adj[0]
     assert ex_date == mkt.days[mkt.stocks["ALPHA"]["split_day"]]
-    assert factor == pytest.approx(0.5, rel=1e-3)
+    assert factor == pytest.approx(0.5) and source == "nse_bc"
+    # known from its first listing, 5 trading days before the ex-date
+    known = con.execute("SELECT min(known_on) FROM corporate_actions WHERE action_type = 'SPLIT'").fetchall()[0][0]
+    assert known.date() == mkt.days[mkt.stocks["ALPHA"]["split_day"] - 5]
+
+
+def test_unlisted_bonus_inferred_from_gap(loaded, mkt):
+    con = ro(loaded)
+    adj = _adj(con, "GAMMA")
+    assert [(a[0], round(a[1], 4), a[2]) for a in adj] == [(mkt.days[250], 0.5, "gap_inferred")]
+    out = price_stats(con, "GAMMA", mkt.days[240], mkt.days[260])
+    assert out["worst_day"]["return"] > -0.1
+
+
+def test_genuine_crash_not_adjusted(loaded, mkt):
+    con = ro(loaded)
+    assert _adj(con, "DELTA") == []
+    out = price_stats(con, "DELTA", mkt.days[100], mkt.days[140])
+    assert out["worst_day"]["return"] == pytest.approx(-0.30, abs=0.01)
+
+
+def test_dividends_recorded_not_adjusted(loaded):
+    con = ro(loaded)
+    rows = con.execute("SELECT action_type, amount, factor FROM corporate_actions WHERE action_type='DIVIDEND'").fetchall()
+    assert rows == [("DIVIDEND", 4.0, None)]
+
+
+@pytest.mark.parametrize("purpose,expected", [
+    ("BONUS 1:1", [("BONUS", 0.5)]),
+    ("BONUS 2:1                ", [("BONUS", 1 / 3)]),
+    ("BONUS 1:2", [("BONUS", 2 / 3)]),
+    ("FVSPLT FRM RS 10 TO RS 2 ", [("SPLIT", 0.2)]),
+    ("FV SPLIT RS.10/- TO RE.1/-", [("SPLIT", 0.1)]),
+    ("FACE VALUE SPLIT (SUB-DIVISION) - FROM RS 5/- PER SHARE TO RE 1/- PER SHARE", [("SPLIT", 0.2)]),
+    ("DIV - RS 60 PER SH", [("DIVIDEND", None)]),
+    ("INTERIM DIVIDEND - RS 5.50 PER SHARE", [("DIVIDEND", None)]),
+    ("RIGHTS 1:5 @ PREMIUM RS 100/-", [("RIGHTS", None)]),
+    ("ANNUAL GENERAL MEETING", [("OTHER", None)]),
+])
+def test_parse_purpose(purpose, expected):
+    from research_agent.market.corporate_actions import parse_purpose
+    got = [(a["action_type"], None if a["factor"] is None else pytest.approx(a["factor"])) for a in parse_purpose(purpose)]
+    assert got == expected
 
 
 def test_correction_is_versioned_and_point_in_time(tmp_path, mkt):
@@ -77,13 +125,14 @@ def test_correction_is_versioned_and_point_in_time(tmp_path, mkt):
     ingest.ingest_nse_equities(con, mkt.days[0], mkt.days[20], client)
     before = db.utcnow()
     rows = [dict(r) for r in mkt.rows[d]]
-    rows[0]["close"] = round(rows[0]["close"] * 1.01, 2)
-    rows[0]["high"] = round(rows[0]["close"] * 1.01, 2)
+    k = next(i for i, r in enumerate(rows) if r["symbol"] == "ALPHA")
+    rows[k]["close"] = round(rows[k]["close"] * 1.01, 2)
+    rows[k]["high"] = round(rows[k]["close"] * 1.01, 2)
     client.overrides[d] = udiff_bytes(rows)
     res = ingest.ingest_nse_equities(con, d, d, client)
     assert res.rows_changed == 1 and res.rows_new == 0
     n = con.execute("SELECT count(*) FROM prices_daily WHERE trade_date = ?", [d]).fetchall()[0][0]
-    assert n == 3  # two stocks + one correction
+    assert n == len(mkt.rows[d]) + 1  # all stocks + one correction
     con.close()
     rcon = ro(tmp_path / "m.duckdb")
     old = price_stats(rcon, "ALPHA", mkt.days[0], d, benchmark="none", as_of=before)
@@ -96,6 +145,7 @@ def test_gap_in_loaded_history_creates_no_false_adjustment(tmp_path, mkt):
     client = FakeClient(mkt, skip=set(mkt.days[30:45]))
     ingest.ingest_nse_equities(con, mkt.days[0], mkt.days[80], client)
     assert con.execute("SELECT count(*) FROM price_adjustments").fetchall()[0][0] == 0
+    assert con.execute("SELECT count(*) FROM corporate_actions").fetchall()[0][0] == 0
 
 
 def test_bad_rows_rejected(tmp_path, mkt):
@@ -113,7 +163,7 @@ def test_non_stock_and_secondary_series_filtered(mkt):
     r = mkt.rows[d][0]
     extra = [dict(r, series="BL"), dict(r, type="FUT")]
     df = nse.parse_bhavcopy(udiff_bytes(mkt.rows[d], extra_rows=extra))
-    assert len(df) == 2 and set(df["series"]) == {"EQ"}
+    assert len(df) == len(mkt.rows[d]) and set(df["series"]) == {"EQ"}
 
 
 def test_legacy_bhavcopy_parses():
@@ -194,8 +244,8 @@ def test_readonly_connection_blocks_writes(loaded):
 
 def test_catalog_search(loaded):
     con = ro(loaded)
-    top = catalog_search(con, "stock splits and bonus issues")["matches"][0]["dataset"]
-    assert top == "price_adjustments"
+    top2 = {m["dataset"] for m in catalog_search(con, "stock splits and bonus issues")["matches"][:2]}
+    assert top2 == {"price_adjustments", "corporate_actions"}
     assert catalog_search(con, "rupee dollar exchange rate")["matches"][0]["dataset"] == "fx_rates"
     assert catalog_search(con, "nifty sector index pe")["matches"][0]["dataset"] == "index_levels"
 
@@ -203,7 +253,7 @@ def test_catalog_search(loaded):
 def test_index_members_snapshot(loaded):
     con = ro(loaded)
     n = con.execute("SELECT count(*) FROM index_members WHERE index_name = 'Nifty 500'").fetchall()[0][0]
-    assert n == 2
+    assert n == 4
 
 
 def test_checks_pass_on_clean_data(loaded):

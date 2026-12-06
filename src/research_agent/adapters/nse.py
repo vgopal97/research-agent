@@ -5,6 +5,8 @@ Sources (free, official):
   https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_YYYYMMDD_F_0000.csv.zip
 - CM bhavcopy, legacy format (before July 2024):
   https://nsearchives.nseindia.com/content/historical/EQUITIES/YYYY/MON/cmDDMONYYYYbhav.csv.zip
+- Daily PR archive (its Bc file lists corporate actions with ex-dates and ratios):
+  https://nsearchives.nseindia.com/archives/equities/bhavcopy/pr/PRDDMMYY.zip
 - All-index daily close: https://nsearchives.nseindia.com/content/indices/ind_close_all_DDMMYYYY.csv
 - Nifty 500 constituents: https://nsearchives.nseindia.com/content/indices/ind_nifty500list.csv
 
@@ -30,6 +32,7 @@ ARCHIVES = "https://nsearchives.nseindia.com"
 BHAVCOPY_URL = ARCHIVES + "/content/cm/BhavCopy_NSE_CM_0_0_0_{ymd}_F_0000.csv.zip"
 LEGACY_BHAVCOPY_URL = ARCHIVES + "/content/historical/EQUITIES/{yyyy}/{mon}/cm{dd}{mon}{yyyy}bhav.csv.zip"
 UDIFF_START = date(2024, 7, 8)
+PR_URL = ARCHIVES + "/archives/equities/bhavcopy/pr/PR{dmy2}.zip"
 INDEX_CLOSE_URL = ARCHIVES + "/content/indices/ind_close_all_{dmy}.csv"
 NIFTY500_URL = ARCHIVES + "/content/indices/ind_nifty500list.csv"
 
@@ -136,6 +139,33 @@ def parse_index_constituents(data: bytes) -> pd.DataFrame:
     })
 
 
+def parse_pr_corporate_actions(data: bytes) -> pd.DataFrame:
+    """Bc file from the daily PR zip -> symbol, ex_date, record_date, purpose.
+
+    Each action is listed once per series (EQ, BE, ...) and for several days before
+    its ex-date; duplicates are dropped here and by the loader.
+    """
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        names = [n for n in zf.namelist() if n.split("/")[-1].lower().startswith("bc") and n.lower().endswith(".csv")]
+        if not names:
+            return pd.DataFrame(columns=["symbol", "ex_date", "record_date", "purpose"])
+        raw = pd.read_csv(io.BytesIO(zf.read(names[0])), dtype=str, keep_default_na=False)
+    raw.columns = [c.strip() for c in raw.columns]
+
+    def dt(col):
+        return pd.to_datetime(raw[col].str.strip(), format="%d/%m/%Y", errors="coerce").dt.date
+
+    df = pd.DataFrame({
+        "symbol": raw["SYMBOL"].str.strip(),
+        "ex_date": dt("EX_DT"),
+        "record_date": dt("RECORD_DT") if "RECORD_DT" in raw else None,
+        "purpose": raw["PURPOSE"].str.strip(),
+    })
+    df = df.dropna(subset=["ex_date"])
+    df = df[df["symbol"] != ""]
+    return df.drop_duplicates(["symbol", "ex_date", "purpose"]).reset_index(drop=True)
+
+
 # ---------------------------------------------------------------------------- fetching
 
 class NSEClient:
@@ -184,6 +214,9 @@ class NSEClient:
             return self.get(BHAVCOPY_URL.format(ymd=d.strftime("%Y%m%d")))
         mon = d.strftime("%b").upper()
         return self.get(LEGACY_BHAVCOPY_URL.format(yyyy=d.year, mon=mon, dd=d.strftime("%d")))
+
+    def pr_archive(self, d: date) -> bytes | None:
+        return self.get(PR_URL.format(dmy2=d.strftime("%d%m%y")))
 
     def index_close(self, d: date) -> bytes | None:
         return self.get(INDEX_CLOSE_URL.format(dmy=d.strftime("%d%m%Y")))

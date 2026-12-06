@@ -71,8 +71,23 @@ CREATE TABLE IF NOT EXISTS prices_daily (
     PRIMARY KEY (security_id, exchange, trade_date, known_on)
 );
 
--- Corporate-action price factors. Adjusted price on day d = raw price on d
--- times the product of factors for ex_date > d.
+-- Corporate actions as announced by the exchange (bonus, split, dividend, rights...).
+CREATE TABLE IF NOT EXISTS corporate_actions (
+    security_id  INTEGER NOT NULL,
+    exchange     VARCHAR NOT NULL,
+    ex_date      DATE NOT NULL,
+    record_date  DATE,
+    action_type  VARCHAR NOT NULL,   -- BONUS, SPLIT, CONSOLIDATION, DIVIDEND, RIGHTS, OTHER
+    factor       DOUBLE,             -- price factor for BONUS/SPLIT/CONSOLIDATION
+    amount       DOUBLE,             -- cash per share for DIVIDEND
+    purpose      VARCHAR NOT NULL,   -- exchange's wording, kept for audit
+    known_on     TIMESTAMP NOT NULL,
+    load_id      VARCHAR NOT NULL
+);
+
+-- Price factors. Adjusted price on day d = raw price on d times the product of
+-- factors for ex_date > d. Sources: nse_bc (exchange corporate-action list),
+-- gap_inferred (large gap matching a common ratio), manual. Best source wins.
 CREATE TABLE IF NOT EXISTS price_adjustments (
     security_id  INTEGER NOT NULL,
     exchange     VARCHAR NOT NULL,
@@ -80,7 +95,7 @@ CREATE TABLE IF NOT EXISTS price_adjustments (
     factor       DOUBLE NOT NULL,
     source       VARCHAR NOT NULL,
     known_on     TIMESTAMP NOT NULL,
-    PRIMARY KEY (security_id, exchange, ex_date, known_on)
+    PRIMARY KEY (security_id, exchange, ex_date, source, known_on)
 );
 
 CREATE TABLE IF NOT EXISTS index_levels (
@@ -147,6 +162,13 @@ CREATE OR REPLACE VIEW prices_latest AS
 SELECT * EXCLUDE (rn) FROM (
     SELECT *, row_number() OVER (PARTITION BY security_id, exchange, trade_date ORDER BY known_on DESC) AS rn
     FROM prices_daily) WHERE rn = 1;
+
+-- Best current factor per ex-date (source preference, then latest version).
+CREATE OR REPLACE VIEW price_adjustments_latest AS
+SELECT * EXCLUDE (rn) FROM (
+    SELECT *, row_number() OVER (PARTITION BY security_id, exchange, ex_date
+        ORDER BY CASE source WHEN 'manual' THEN 0 WHEN 'nse_bc' THEN 1 ELSE 3 END, known_on DESC) AS rn
+    FROM price_adjustments) WHERE rn = 1;
 
 CREATE OR REPLACE VIEW index_levels_latest AS
 SELECT * EXCLUDE (rn) FROM (

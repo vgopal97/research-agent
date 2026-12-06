@@ -60,13 +60,26 @@ def build_market(n_days: int = 320, seed: int = 7) -> Market:
     traded = np.array([i % 7 != 3 for i in range(n_days)])
     mkt.stocks["BETA"] = dict(raw=beta_px, traded=traded, isin="INE000B01015")
 
+    # GAMMA: 1:1 bonus on day 250 that is missing from the corporate-action list.
+    rg = 0.9 * rm + rng.normal(0, 0.01, n_days)
+    rg[0] = 0
+    gamma = 400 * np.cumprod(1 + rg)
+    gamma[250:] /= 2
+    # DELTA: a genuine 30% crash on day 120, which must not be "adjusted" away.
+    rd = 1.0 * rm + rng.normal(0, 0.01, n_days)
+    rd[0] = 0
+    rd[120] = -0.30
+    delta = 600 * np.cumprod(1 + rd)
+    mkt.stocks["GAMMA"] = dict(raw=gamma, bonus_day=250)
+    mkt.stocks["DELTA"] = dict(raw=delta, crash_day=120)
+
     for i, day in enumerate(days):
         rows = []
+        rows.append(_row(day, "INE000C01013", "GAMMA", "Gamma Foods Ltd", gamma[i], gamma[i - 1] if i else gamma[0]))
+        rows.append(_row(day, "INE000D01011", "DELTA", "Delta Realty Ltd", delta[i], delta[i - 1] if i else delta[0]))
         # ALPHA
         isin = mkt.stocks["ALPHA"]["isin_old"] if i < split_day else mkt.stocks["ALPHA"]["isin_new"]
-        prev = raw_alpha[i - 1] if i else raw_alpha[0]
-        if i == split_day:
-            prev = raw_alpha[i - 1] / 2             # exchange restates previous close on ex-date
+        prev = raw_alpha[i - 1] if i else raw_alpha[0]   # NSE does NOT restate prev close on ex-date
         rows.append(_row(day, isin, "ALPHA", "Alpha Industries Ltd", raw_alpha[i], prev))
         # BETA
         if traded[i]:
@@ -133,6 +146,27 @@ class FakeClient:
             return None
         return udiff_bytes(self.mkt.rows[d])
 
+    def pr_archive(self, d):
+        """PR zip with a Bc file listing ALPHA's split from 5 trading days before its ex-date."""
+        if d not in self.mkt.rows or d in self.skip:
+            return None
+        i = self.mkt.days.index(d)
+        sd = self.mkt.stocks["ALPHA"]["split_day"]
+        ex = self.mkt.days[sd]
+        lines = ["SERIES,SYMBOL,SECURITY,RECORD_DT,BC_STRT_DT,BC_END_DT,EX_DT,ND_STRT_DT,ND_END_DT,PURPOSE"]
+        if sd - 5 <= i <= sd:
+            for series in ("BE", "EQ"):
+                lines.append(f"{series},ALPHA,Alpha Industries Ltd,{ex:%d/%m/%Y}, , ,{ex:%d/%m/%Y}, , ,"
+                             "FVSPLT FRM RS 10 TO RS 5   ")
+        if i == 30:
+            lines.append(f"EQ,BETA,Beta Textiles Ltd,{self.mkt.days[33]:%d/%m/%Y}, , ,"
+                         f"{self.mkt.days[33]:%d/%m/%Y}, , ,DIV - RS 4 PER SH       ")
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr(f"Bc{d:%d%m%y}.csv", "\n".join(lines) + "\n")
+            zf.writestr(f"Pd{d:%d%m%y}.csv", "x\n")
+        return buf.getvalue()
+
     def index_close(self, d):
         if d not in self.mkt.rows or d in self.skip:
             return None
@@ -144,5 +178,9 @@ class FakeClient:
              "Series": "EQ", "ISIN Code": "INE000A01029"},
             {"Company Name": "Beta Textiles Ltd", "Industry": "Textiles", "Symbol": "BETA",
              "Series": "EQ", "ISIN Code": "INE000B01015"},
+            {"Company Name": "Gamma Foods Ltd", "Industry": "FMCG", "Symbol": "GAMMA",
+             "Series": "EQ", "ISIN Code": "INE000C01013"},
+            {"Company Name": "Delta Realty Ltd", "Industry": "Realty", "Symbol": "DELTA",
+             "Series": "EQ", "ISIN Code": "INE000D01011"},
         ])
         return df.to_csv(index=False).encode()

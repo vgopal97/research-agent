@@ -82,7 +82,8 @@ def price_series(con, security_id: int, exchange: str, start: date, end: date,
         return px
     adj = con.execute(
         """SELECT ex_date, factor FROM (
-               SELECT *, row_number() OVER (PARTITION BY ex_date ORDER BY known_on DESC) rn
+               SELECT *, row_number() OVER (PARTITION BY ex_date ORDER BY
+                   CASE source WHEN 'manual' THEN 0 WHEN 'nse_bc' THEN 1 ELSE 3 END, known_on DESC) rn
                FROM price_adjustments WHERE security_id = ? AND exchange = ? AND known_on <= ?)
            WHERE rn = 1 AND ex_date > ?""",
         [security_id, exchange, as_of, start]).df()

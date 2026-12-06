@@ -15,7 +15,8 @@ from model arithmetic); **nothing runs continuously**; **the admin sets rules on
 | Market store (DuckDB) with versioned, point-in-time rows (`known_on`) | done |
 | Stock master keyed on internal IDs; ISIN and symbol history, ISIN changes on splits | done |
 | NSE adapter: bhavcopy (UDiFF and legacy), all-index close, Nifty 500 list | done |
-| Corporate-action factors derived from the exchange's adjusted previous close | done |
+| Corporate actions from NSE's daily list (bonus, split, dividend, rights) with announcement dates | done |
+| Split/bonus factors from that list; large unexplained gaps inferred as a fallback and flagged | done |
 | Trading calendar per exchange (observed from exchange files) | done |
 | USD/INR from FRED (DEXINUS) | done |
 | Tools: `price_stats`, `event_study`, read-only `sql`, `catalog_search` | done |
@@ -38,6 +39,10 @@ uv run ra tool event_study INFY   # results dates, announced after close --event
 uv run ra sql "SELECT count(*) FROM prices_latest"
 uv run ra catalog "stock splits and bonus issues"
 ```
+
+On macOS, if `uv run ra` fails with `No module named 'research_agent'`, the editable-install
+`.pth` file has the hidden flag, which Python 3.12+ skips. Fix it once with
+`chflags nohidden .venv/lib/python3.*/site-packages/*.pth` (or use `PYTHONPATH=src`).
 
 The database lives at `data/market.duckdb` (override with `--db` or `RA_DB`).
 A full year of NSE bhavcopies is about 250 requests; the client waits between requests.
@@ -67,7 +72,12 @@ tests/                synthetic market with known answers (split, ISIN change, p
   the source's normal publish time (bhavcopy: 19:30 IST on the trade date; FRED: 7 days later).
 - Tickers are never keys. `security_ids` keeps ISINs and symbols with first/last seen dates.
 - Prices are stored raw in their own currency. Adjusted prices are computed from
-  `price_adjustments` at query time. Returns exclude dividends for now.
+  `price_adjustments` at query time. Returns exclude dividends for now (dividends are stored
+  in `corporate_actions`). Rights issues are recorded but not adjusted.
+- NSE does not restate previous close on an ex-date, so split and bonus factors come from the
+  exchange's corporate-action list (Bc file in the daily PR archive). A gap of more than ~22%
+  that matches a common ratio within 4% is inferred as `gap_inferred` when the list has
+  nothing; `ra check` lists these for review and flags any 40%+ move still unexplained.
 - SQL tool output is capped at 50 rows / ~2,000 tokens, to push summarising into SQL.
 
 ## Tests

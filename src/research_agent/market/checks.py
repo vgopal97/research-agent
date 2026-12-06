@@ -10,22 +10,38 @@ def run_checks(con, exchange: str = "NSE") -> list[dict]:
         n = con.execute(sql, list(params)).fetchall()[0][0]
         item = {"check": name, "count": int(n), "ok": n <= threshold}
         if n and detail_sql:
-            item["examples"] = con.execute(detail_sql, list(params)).fetchall()[:5]
+            dp = list(params) + ([exchange] if detail_sql.count("?") > len(params) else [])
+            item["examples"] = con.execute(detail_sql, dp).fetchall()[:5]
         results.append(item)
 
     check("prices with high < low",
           "SELECT count(*) FROM prices_latest WHERE exchange = ? AND high < low", [exchange])
+    big_moves = """
+        WITH p AS (
+            SELECT p.security_id, p.trade_date, p.close,
+                   lag(p.close) OVER (PARTITION BY p.security_id ORDER BY p.trade_date) AS last_close
+            FROM prices_latest p WHERE p.exchange = ?),
+        a AS (
+            SELECT p.*, coalesce(f.factor, 1) AS factor, f.source,
+                   p.close / (p.last_close * coalesce(f.factor, 1)) - 1 AS adj_move
+            FROM p LEFT JOIN price_adjustments_latest f
+              ON f.security_id = p.security_id AND f.exchange = ? AND f.ex_date = p.trade_date
+            WHERE p.last_close > 0)
+        """
     check("adjusted daily moves over 40% (possible missed corporate action)",
-          """WITH a AS (
-               SELECT p.security_id, p.trade_date, p.close, p.prev_close,
-                      lag(p.close) OVER (PARTITION BY p.security_id ORDER BY p.trade_date) AS last_close
-               FROM prices_latest p WHERE p.exchange = ?)
-             SELECT count(*) FROM a WHERE last_close > 0 AND abs(close / prev_close - 1) > 0.4""",
-          [exchange],
-          detail_sql="""WITH a AS (
-               SELECT p.security_id, p.trade_date, p.close, p.prev_close FROM prices_latest p WHERE p.exchange = ?)
-             SELECT security_id, trade_date, close, prev_close FROM a
-             WHERE prev_close > 0 AND abs(close / prev_close - 1) > 0.4 LIMIT 5""")
+          big_moves + "SELECT count(*) FROM a WHERE abs(adj_move) > 0.4", [exchange, exchange],
+          detail_sql=big_moves + """SELECT i.value AS symbol, a.trade_date, a.last_close, a.close,
+                 round(a.adj_move, 3) FROM a
+                 LEFT JOIN security_ids i ON i.security_id = a.security_id AND i.id_type = ?
+                 WHERE abs(adj_move) > 0.4 ORDER BY abs(adj_move) DESC""")
+    check("exchange-listed factors that disagree with the price gap by over 15%",
+          big_moves + "SELECT count(*) FROM a WHERE source = 'nse_bc' AND abs(adj_move) > 0.15", [exchange, exchange])
+    check("factors inferred from price gaps only (review)",
+          "SELECT count(*) FROM price_adjustments_latest WHERE exchange = ? AND source = 'gap_inferred'",
+          [exchange], threshold=10**9,
+          detail_sql="""SELECT i.value, f.ex_date, round(f.factor, 4) FROM price_adjustments_latest f
+                        LEFT JOIN security_ids i ON i.security_id = f.security_id AND i.id_type = f.exchange
+                        WHERE f.exchange = ? AND f.source = 'gap_inferred'""")
     check("weekdays missing from calendar between first and last loaded day (beyond ~15 holidays/yr)",
           """WITH b AS (SELECT min(trade_date) lo, max(trade_date) hi FROM trading_days WHERE exchange = ?),
                   w AS (SELECT d FROM b, range(b.lo, b.hi + 1, INTERVAL 1 DAY) r(d) WHERE dayofweek(d) BETWEEN 1 AND 5)

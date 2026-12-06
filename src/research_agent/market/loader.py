@@ -27,10 +27,6 @@ VALUE_COLUMNS = ["series", "open", "high", "low", "close", "prev_close", "volume
 
 # How long a symbol can go unseen and still be matched to a new ISIN (ISIN changes on splits).
 ISIN_CHANGE_MAX_GAP_DAYS = 10
-# Ignore |factor - 1| below this (tick rounding).
-ADJ_TOLERANCE = 1e-4
-# Weekdays between two rows that are neither loaded trading days nor plausible holidays.
-MAX_UNEXPLAINED_WEEKDAYS = 3
 
 
 @dataclass
@@ -41,11 +37,14 @@ class LoadResult:
     rows_new: int = 0
     rows_changed: int = 0
     rows_rejected: int = 0
+    adjustments: int = 0
     messages: list[str] = field(default_factory=list)
 
     def summary(self) -> str:
         msg = (f"{self.source}: {self.rows_in} rows in, {self.rows_new} new, "
                f"{self.rows_changed} changed, {self.rows_rejected} rejected")
+        if self.adjustments:
+            msg += f"; {self.adjustments} corporate-action adjustments recorded"
         return msg + ("; " + "; ".join(self.messages) if self.messages else "")
 
 
@@ -232,61 +231,6 @@ def load_equity_eod(
     con.register("days_df", days)
     run(con, "INSERT INTO trading_days SELECT * FROM days_df ON CONFLICT DO NOTHING")
     con.unregister("days_df")
-
-    derive_adjustments(con, exchange, dmin, dmax, res)
-
-
-def derive_adjustments(con, exchange: str, dmin: date, dmax: date, res: LoadResult) -> None:
-    """Corporate-action factors from the exchange's adjusted previous close.
-
-    On an ex-date the exchange restates previous close for the action, so
-    factor = prev_close(t) / close(previous traded day). Skipped across gaps in our
-    own loaded history, where the previous row would not be the real previous close.
-    """
-    lo = dmin - timedelta(days=30)
-    hi = dmax + timedelta(days=30)  # a later day's prev_close may refer back into this range
-    found = con.execute(
-        """
-        WITH p AS (
-            SELECT security_id, trade_date, close, prev_close,
-                   lag(close) OVER w AS last_close, lag(trade_date) OVER w AS last_date
-            FROM prices_latest WHERE exchange = $ex AND trade_date BETWEEN $lo AND $hi
-            WINDOW w AS (PARTITION BY security_id ORDER BY trade_date)
-        ),
-        cand AS (
-            SELECT security_id, trade_date AS ex_date, last_date, prev_close / last_close AS factor
-            FROM p WHERE last_close > 0 AND prev_close > 0
-              AND abs(prev_close / last_close - 1) > $tol
-        )
-        SELECT c.security_id, c.ex_date, c.factor
-        FROM cand c
-        WHERE (
-            -- weekdays strictly between the two rows that are not loaded trading days
-            (SELECT count(*) FROM range(c.last_date + 1, c.ex_date, INTERVAL 1 DAY) r(d)
-              WHERE dayofweek(d) BETWEEN 1 AND 5)
-            - (SELECT count(*) FROM trading_days t
-               WHERE t.exchange = $ex AND t.trade_date > c.last_date AND t.trade_date < c.ex_date)
-        ) <= $gap
-        """,
-        {"ex": exchange, "lo": lo, "hi": hi, "tol": ADJ_TOLERANCE, "gap": MAX_UNEXPLAINED_WEEKDAYS},
-    ).df()
-    if found.empty:
-        return
-    existing = con.execute(
-        """SELECT security_id, ex_date, factor FROM (
-              SELECT *, row_number() OVER (PARTITION BY security_id, exchange, ex_date ORDER BY known_on DESC) rn
-              FROM price_adjustments WHERE exchange = ?) WHERE rn = 1""", [exchange]).df()
-    seen = {(int(r.security_id), pd.Timestamp(r.ex_date).date()): r.factor for r in existing.itertuples()}
-    now = utcnow()
-    rows = []
-    for r in found.itertuples():
-        key = (int(r.security_id), pd.Timestamp(r.ex_date).date())
-        if key in seen and np.isclose(seen[key], r.factor, rtol=1e-9):
-            continue
-        rows.append((key[0], exchange, key[1], float(r.factor), "prev_close", now))
-    if rows:
-        run_many(con, "INSERT INTO price_adjustments VALUES (?, ?, ?, ?, ?, ?)", rows)
-        res.messages.append(f"{len(rows)} corporate-action adjustments recorded")
 
 
 # ---------------------------------------------------------------------------- indices, fx

@@ -1,0 +1,176 @@
+"""Corporate actions and the price-adjustment factors derived from them.
+
+Primary source: the exchange's corporate-action list (NSE: the Bc file in the daily PR
+archive), which names each action with its ex-date and ratio. Fallback: a large overnight
+gap that snaps to a common split/bonus ratio, recorded as ``gap_inferred`` so it is never
+mistaken for exchange data. Data checks flag big moves neither source explains.
+
+Adjusted price on day d = raw price x product of factors for ex_date > d.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from datetime import date, datetime, timedelta
+
+import numpy as np
+import pandas as pd
+
+from research_agent.db import run_many, utcnow
+
+# Preference when several sources give a factor for the same ex-date (lower wins).
+SOURCE_RANK = {"manual": 0, "nse_bc": 1, "gap_inferred": 3}
+
+# Ratios that splits, bonuses and consolidations actually produce in practice.
+COMMON_FACTORS = sorted({1 / 10, 1 / 5, 1 / 4, 1 / 3, 2 / 5, 1 / 2, 3 / 5, 2 / 3, 3 / 4, 2.0, 5.0, 10.0})
+INFER_MIN_LOG_MOVE = 0.25     # only gaps bigger than ~22% down / 28% up are considered
+INFER_LOG_TOL = 0.04          # observed ratio must be within ~4% of a common factor
+INFER_LOG_TOL_ISIN = 0.08     # looser when the ISIN changed that day (strong sign of a split)
+MAX_UNEXPLAINED_WEEKDAYS = 3
+
+_NUM = r"(\d+(?:\.\d+)?)"
+_RS = r"(?:RS|RE|INR)\.?\s*"
+RE_BONUS = re.compile(r"BONUS\s*(?:ISSUE)?\s*" + _NUM + r"\s*:\s*" + _NUM)
+RE_SPLIT = re.compile(r"(?:F\.?\s*V\.?|FACE\s*VALUE)\s*(?:SPLT|SPLIT|SUB)\D*?" + _RS + _NUM
+                      + r".*?\bTO\s*" + _RS + _NUM)
+RE_CONSOL = re.compile(r"(?:CONSOLIDATION|CONSOL)\w*.*?" + _RS + _NUM + r"\s*(?:/-)?\s*(?:TO|-)\s*" + _RS + _NUM)
+RE_DIV = re.compile(r"DIV(?:IDEND)?\b[^/]*?" + _RS + _NUM)
+RE_RIGHTS = re.compile(r"RIGHTS?\b")
+
+
+def parse_purpose(purpose: str) -> list[dict]:
+    """'BONUS 1:1', 'FVSPLT FRM RS 10 TO RS 2', 'DIV - RS 60 PER SH' -> list of actions.
+
+    Bonus a:b means a new shares for every b held: factor b / (a + b).
+    Split from face value x to y: factor y / x. Consolidation likewise (factor > 1).
+    """
+    text = re.sub(r"\s+", " ", (purpose or "").upper()).strip()
+    out = []
+    for part in re.split(r"\s*/\s*(?!-)|\s+AND\s+", text):
+        if not part:
+            continue
+        if m := RE_BONUS.search(part):
+            a, b = float(m[1]), float(m[2])
+            out.append({"action_type": "BONUS", "factor": b / (a + b), "amount": None})
+        elif m := RE_SPLIT.search(part):
+            x, y = float(m[1]), float(m[2])
+            if x > 0 and y > 0:
+                out.append({"action_type": "SPLIT", "factor": y / x, "amount": None})
+        elif m := RE_CONSOL.search(part):
+            x, y = float(m[1]), float(m[2])
+            if x > 0 and y > 0:
+                out.append({"action_type": "CONSOLIDATION", "factor": y / x, "amount": None})
+        elif RE_RIGHTS.search(part):
+            out.append({"action_type": "RIGHTS", "factor": None, "amount": None})
+        elif m := RE_DIV.search(part):
+            out.append({"action_type": "DIVIDEND", "factor": None, "amount": float(m[1])})
+        elif "DIV" in part:
+            out.append({"action_type": "DIVIDEND", "factor": None, "amount": None})
+        else:
+            out.append({"action_type": "OTHER", "factor": None, "amount": None})
+    return out
+
+
+def load_corporate_actions(con, df: pd.DataFrame, exchange: str, res, known_on: datetime) -> None:
+    """df columns: symbol, ex_date, record_date, purpose (one exchange file).
+
+    An action keeps the known_on of the first file that listed it, so backtests know an
+    action only from its announcement onward.
+    """
+    if df.empty:
+        return
+    df = df.drop_duplicates(["symbol", "ex_date", "purpose"])
+    sym = con.execute(
+        "SELECT value, security_id, first_seen, last_seen FROM security_ids WHERE id_type = ?", [exchange]).df()
+    existing = {(int(a), pd.Timestamp(b).date(), c) for a, b, c in con.execute(
+        "SELECT security_id, ex_date, purpose FROM corporate_actions WHERE exchange = ?", [exchange]).fetchall()}
+    rows, unknown = [], 0
+    for r in df.itertuples(index=False):
+        cands = sym[sym["value"] == r.symbol]
+        if cands.empty:
+            unknown += 1
+            continue
+        sid = int(cands.sort_values("last_seen").iloc[-1]["security_id"])
+        for a in parse_purpose(r.purpose):
+            key = (sid, r.ex_date, r.purpose)
+            if key in existing:
+                continue
+            existing.add(key)
+            rows.append((sid, exchange, r.ex_date, r.record_date, a["action_type"], a["factor"], a["amount"],
+                         r.purpose, known_on, res.load_id))
+            res.rows_new += 1
+    run_many(con, "INSERT INTO corporate_actions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+    res.rows_in += len(df)
+    if unknown:
+        res.messages.append(f"{unknown} actions for symbols not in price history skipped")
+
+
+def snap_factor(ratio: float, tol: float) -> float | None:
+    if not ratio or ratio <= 0 or not math.isfinite(ratio):
+        return None
+    best = min(COMMON_FACTORS, key=lambda f: abs(math.log(ratio / f)))
+    return best if abs(math.log(ratio / best)) <= tol else None
+
+
+def derive_adjustments(con, exchange: str, dmin: date, dmax: date, res, publish_time) -> None:
+    """Write price_adjustments for ex-dates in [dmin, dmax] from corporate actions, then
+    infer factors for large unexplained gaps. Safe to re-run."""
+    now = utcnow()
+    existing = con.execute(
+        "SELECT security_id, ex_date, source, factor FROM price_adjustments WHERE exchange = ?", [exchange]).fetchall()
+    have = {(int(s), pd.Timestamp(d).date(), src): f for s, d, src, f in existing}
+    rows = []
+
+    # 1. From corporate actions: combine all factor-bearing actions on one ex-date.
+    ca = con.execute(
+        """SELECT security_id, ex_date, exp(sum(ln(factor))) AS factor, min(known_on) AS known_on
+           FROM corporate_actions WHERE exchange = ? AND factor IS NOT NULL AND ex_date BETWEEN ? AND ?
+           GROUP BY security_id, ex_date""", [exchange, dmin, dmax]).fetchall()
+    ca_keys = set()
+    for sid, ex, factor, known_on in ca:
+        key = (int(sid), pd.Timestamp(ex).date())
+        ca_keys.add(key)
+        prev = have.get(key + ("nse_bc",))
+        if prev is None or not np.isclose(prev, factor, rtol=1e-9):
+            rows.append((key[0], exchange, key[1], float(factor), "nse_bc", known_on if prev is None else now))
+
+    # 2. Inferred from gaps where no corporate action explains them.
+    px = con.execute(
+        """SELECT * FROM (
+             SELECT security_id, trade_date, open, close,
+                    lag(close) OVER w AS last_close, lag(trade_date) OVER w AS last_date
+             FROM prices_latest WHERE exchange = ? AND trade_date BETWEEN ? AND ?
+             WINDOW w AS (PARTITION BY security_id ORDER BY trade_date))
+           WHERE trade_date >= ? AND last_close > 0
+             AND (abs(ln(open / last_close)) > ? OR abs(ln(close / last_close)) > ?)""",
+        [exchange, dmin - timedelta(days=40), dmax, dmin, INFER_MIN_LOG_MOVE, INFER_MIN_LOG_MOVE]).df()
+    if not px.empty:
+        tdays = {pd.Timestamp(d).date() for (d,) in con.execute(
+            "SELECT trade_date FROM trading_days WHERE exchange = ?", [exchange]).fetchall()}
+        new_isin = {(int(s), pd.Timestamp(d).date()) for s, d in con.execute(
+            """SELECT a.security_id, a.first_seen FROM security_ids a
+               WHERE a.id_type = 'ISIN' AND EXISTS (
+                 SELECT 1 FROM security_ids b WHERE b.security_id = a.security_id AND b.id_type = 'ISIN'
+                 AND b.first_seen < a.first_seen)""").fetchall()}
+        for r in px.itertuples(index=False):
+            sid, ex = int(r.security_id), pd.Timestamp(r.trade_date).date()
+            last = pd.Timestamp(r.last_date).date()
+            if (sid, ex) in ca_keys:
+                continue
+            between = pd.bdate_range(last + timedelta(days=1), ex - timedelta(days=1))
+            if sum(1 for d in between if d.date() not in tdays) > MAX_UNEXPLAINED_WEEKDAYS:
+                continue  # gap in our own loaded history
+            tol = INFER_LOG_TOL_ISIN if (sid, ex) in new_isin else INFER_LOG_TOL
+            f_open = snap_factor(r.open / r.last_close, tol) if r.open else None
+            f_close = snap_factor(r.close / r.last_close, tol)
+            factor = f_open or f_close
+            if factor is None:
+                continue
+            if (sid, ex, "gap_inferred") in have:
+                continue
+            rows.append((sid, exchange, ex, float(factor), "gap_inferred", publish_time(ex)))
+
+    if rows:
+        run_many(con, "INSERT INTO price_adjustments VALUES (?, ?, ?, ?, ?, ?)", rows)
+        res.adjustments += len(rows)
