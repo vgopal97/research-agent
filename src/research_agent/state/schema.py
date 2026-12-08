@@ -1,0 +1,133 @@
+"""Topic state: research topics, stakeholders, drops, ledger, backlog, budgets, audit log.
+
+Kept in its own database, apart from the market store (market.duckdb), because it is
+read-write application state rather than versioned market facts. SQLAlchemy Core keeps the
+SQL portable: SQLite on the admin's machine now, Postgres later (see the design doc).
+
+Conventions shared with the market side:
+- Market codes are "NSE" and "US" (research_agent.markets).
+- Stocks are (exchange, security_id) from market.duckdb; the symbol is a display label only.
+- All timestamps are naive UTC.
+"""
+
+from __future__ import annotations
+
+from sqlalchemy import (JSON, Boolean, Column, DateTime, Float, ForeignKey, Integer, MetaData, String,
+                        Table, Text, UniqueConstraint)
+
+metadata = MetaData()
+
+# Topic status. The engine must call store.can_run() before any LLM work; only "active" runs.
+DRAFT, ACTIVE, PAUSED, CLOSED, ARCHIVED = "draft", "active", "paused", "closed", "archived"
+STATUSES = (DRAFT, ACTIVE, PAUSED, CLOSED, ARCHIVED)
+
+topics = Table(
+    "topics", metadata,
+    Column("topic_id", Integer, primary_key=True),
+    Column("title", String(200), nullable=False),
+    Column("question", Text, nullable=False),            # the brief's research question
+    Column("markets", JSON, nullable=False),             # ["NSE"], ["US"] or ["NSE", "US"]
+    Column("horizon", String(100)),                      # e.g. "3 months"
+    Column("out_of_scope", Text),
+    Column("status", String(20), nullable=False),
+    Column("config", JSON, nullable=False),              # admin rules; see config.TopicConfig
+    Column("created_at", DateTime, nullable=False),
+    Column("updated_at", DateTime, nullable=False),
+    Column("status_changed_at", DateTime, nullable=False),
+    Column("closed_reason", String(200)),
+)
+
+# Stocks in the brief. security_id is NULL when the market store couldn't resolve the symbol yet.
+topic_stocks = Table(
+    "topic_stocks", metadata,
+    Column("topic_id", Integer, ForeignKey("topics.topic_id", ondelete="CASCADE"), primary_key=True),
+    Column("exchange", String(10), primary_key=True),
+    Column("symbol", String(40), primary_key=True),      # display label as the admin typed it
+    Column("security_id", Integer),
+    Column("name", String(200)),
+)
+
+stakeholders = Table(
+    "stakeholders", metadata,
+    Column("stakeholder_id", Integer, primary_key=True),
+    Column("topic_id", Integer, ForeignKey("topics.topic_id", ondelete="CASCADE"), nullable=False),
+    Column("name", String(200)),
+    Column("email", String(320), nullable=False),
+    Column("active", Boolean, nullable=False, default=True),
+    Column("joined_at", DateTime, nullable=False),
+    UniqueConstraint("topic_id", "email"),
+)
+
+# A drop is one research run. trigger: schedule | event | admin. status: pending | running |
+# done | failed | cancelled. The scheduler picks up pending drops of active topics.
+drops = Table(
+    "drops", metadata,
+    Column("drop_id", Integer, primary_key=True),
+    Column("topic_id", Integer, ForeignKey("topics.topic_id", ondelete="CASCADE"), nullable=False),
+    Column("trigger", String(20), nullable=False),
+    Column("status", String(20), nullable=False),
+    Column("requested_at", DateTime, nullable=False),
+    Column("started_at", DateTime),
+    Column("finished_at", DateTime),
+    Column("summary", Text),
+    Column("email_html", Text),                          # rendered drop email
+    Column("cost_usd", Float, nullable=False, default=0.0),
+    Column("tokens", Integer, nullable=False, default=0),
+    Column("error", Text),
+)
+
+# Evidence store: passages and data results, each with a global ID.
+evidence = Table(
+    "evidence", metadata,
+    Column("evidence_id", Integer, primary_key=True),
+    Column("topic_id", Integer, ForeignKey("topics.topic_id", ondelete="CASCADE"), nullable=False),
+    Column("drop_id", Integer, ForeignKey("drops.drop_id", ondelete="SET NULL")),
+    Column("source_type", String(40), nullable=False),   # tool | filing | news | sql | ...
+    Column("source_ref", Text, nullable=False),          # tool call id, URL, accession, ...
+    Column("content", Text),
+    Column("created_at", DateTime, nullable=False),
+)
+
+# Findings ledger: each claim with log-odds confidence, as-of date and evidence IDs.
+findings = Table(
+    "findings", metadata,
+    Column("finding_id", Integer, primary_key=True),
+    Column("topic_id", Integer, ForeignKey("topics.topic_id", ondelete="CASCADE"), nullable=False),
+    Column("claim", Text, nullable=False),
+    Column("log_odds", Float, nullable=False, default=0.0),
+    Column("as_of", DateTime, nullable=False),
+    Column("evidence_ids", JSON, nullable=False),
+    Column("status", String(20), nullable=False),        # open | settled | reopened | dropped
+    Column("updated_at", DateTime, nullable=False),
+)
+
+# Backlog: open questions from stakeholders and the agent.
+backlog = Table(
+    "backlog", metadata,
+    Column("item_id", Integer, primary_key=True),
+    Column("topic_id", Integer, ForeignKey("topics.topic_id", ondelete="CASCADE"), nullable=False),
+    Column("question", Text, nullable=False),
+    Column("source", String(20), nullable=False),        # stakeholder | agent | admin
+    Column("stakeholder_id", Integer, ForeignKey("stakeholders.stakeholder_id", ondelete="SET NULL")),
+    Column("status", String(20), nullable=False),        # open | planned | answered | rejected
+    Column("created_at", DateTime, nullable=False),
+)
+
+# Admin actions and system events, for the activity log.
+audit_log = Table(
+    "audit_log", metadata,
+    Column("entry_id", Integer, primary_key=True),
+    Column("topic_id", Integer, ForeignKey("topics.topic_id", ondelete="CASCADE")),
+    Column("at", DateTime, nullable=False),
+    Column("actor", String(40), nullable=False),         # admin | engine | scheduler
+    Column("action", String(40), nullable=False),
+    Column("detail", Text),
+)
+
+# Global settings (budgets per call, worker, drop, global day; defaults for new topics).
+settings = Table(
+    "settings", metadata,
+    Column("key", String(80), primary_key=True),
+    Column("value", JSON, nullable=False),
+    Column("updated_at", DateTime, nullable=False),
+)

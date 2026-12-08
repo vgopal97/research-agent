@@ -1,0 +1,150 @@
+{% extends "base.html" %}
+{% block title %}{{ t.title }}{% endblock %}
+{% block body %}
+{% set c = t.config %}
+<div class="actions" style="justify-content:space-between; align-items:flex-start">
+  <div>
+    <h1>{{ t.title }} <span class="badge s-{{ t.status }}">{{ "deleted" if t.status == "archived" else t.status }}</span></h1>
+    <div class="muted small">{{ t.markets|join(" + ") }} · created {{ ist(t.created_at) }} · status since {{ ist(t.status_changed_at) }}{% if t.closed_reason and t.status == "closed" %} · {{ t.closed_reason }}{% endif %}</div>
+  </div>
+  <div class="actions">
+    {% if t.status == "active" %}
+    <form class="inline" method="post" action="/topics/{{ t.topic_id }}/drops"><button class="btn primary">Run a drop now</button></form>
+    {% endif %}
+    {% for a in actions if a not in ("archive", "close") %}
+    <form class="inline" method="post" action="/topics/{{ t.topic_id }}/action/{{ a }}"><button class="btn">{{ labels[a] }}</button></form>
+    {% endfor %}
+    {% if t.status != "archived" %}<a class="btn" href="/topics/{{ t.topic_id }}/edit">Edit</a>{% endif %}
+  </div>
+</div>
+
+<div class="tiles">
+  <div class="tile"><div class="n">{{ drops|selectattr("status","equalto","done")|list|length }}</div><div class="l">Drops sent</div></div>
+  <div class="tile"><div class="n small" style="font-size:15px">{{ ist(t.last_drop) }}</div><div class="l">Last drop</div></div>
+  <div class="tile"><div class="n small" style="font-size:15px">{% if t.next_drop %}{{ ist(t.next_drop) }}{% elif t.status == "active" %}On request{% else %}Not scheduled{% endif %}</div><div class="l">Next scheduled drop</div></div>
+  <div class="tile"><div class="n">${{ "%.2f"|format(t.month_spend) }}</div><div class="l">of ${{ "%.0f"|format(c.monthly_budget_usd) }} this month</div>
+    <div class="meter {{ 'over' if c.monthly_budget_usd and t.month_spend > c.monthly_budget_usd }}"><span style="width:{{ [100, (100 * t.month_spend / c.monthly_budget_usd) if c.monthly_budget_usd else 0]|min }}%"></span></div></div>
+  <div class="tile"><div class="n">{{ findings|length }}</div><div class="l">Findings</div></div>
+  <div class="tile"><div class="n">{{ backlog|selectattr("status","equalto","open")|list|length }}</div><div class="l">Open questions</div></div>
+</div>
+
+<div class="grid">
+<div class="card">
+  <h2>Brief</h2>
+  <p style="white-space:pre-wrap; margin-top:0">{{ t.question }}</p>
+  <table class="small">
+    <tr><th>Stocks</th><td>{% for s in t.stocks %}<span class="chip" title="{{ s.name or '' }}{{ '' if s.security_id else ' (not found in market data yet)' }}">{{ s.exchange }}:{{ s.symbol }}{{ '' if s.security_id else ' ?' }}</span>{% else %}<span class="muted">none named</span>{% endfor %}</td></tr>
+    <tr><th>Horizon</th><td>{{ t.horizon or "—" }}</td></tr>
+    <tr><th>Out of scope</th><td style="white-space:pre-wrap">{{ t.out_of_scope or "—" }}</td></tr>
+  </table>
+</div>
+<div class="card">
+  <h2>Rules</h2>
+  <table class="small">
+    <tr><th>Schedule</th><td>{{ c.cadence }}{% if c.cadence in ("weekly","fortnightly") %} on {{ c.drop_weekday }}{% endif %}{% if c.cadence != "manual" %} at {{ c.drop_time_ist }} IST{% endif %}; at most {{ c.max_drops_per_day }} per day</td></tr>
+    <tr><th>Event triggers</th><td>{{ "on, merged within %d h"|format(c.event_merge_hours) if c.event_triggers else "off" }}</td></tr>
+    <tr><th>Scope</th><td>{{ c.scope_width }}{{ "; adds free feeds without asking" if c.auto_free_feeds }}</td></tr>
+    <tr><th>Sources</th><td>{% for s in c.approved_sources %}<span class="chip" title="{{ sources.get(s, s) }}">{{ s }}</span>{% endfor %}</td></tr>
+    <tr><th>Budget</th><td>${{ "%.2f"|format(c.monthly_budget_usd) }} a month; {{ "{:,}".format(c.drop_token_budget) }} tokens and {{ c.max_workers }} workers per drop</td></tr>
+    <tr><th>Approvals</th><td>plans for the first {{ c.plan_approval_drops }} drop(s); proceeds after {{ c.approval_timeout_hours }} h without reply</td></tr>
+    <tr><th>Ends</th><td>after {{ c.time_limit_days }} days{{ ", or when uncertainty stops falling" if c.auto_close_on_convergence }}</td></tr>
+  </table>
+</div>
+</div>
+
+<div class="card">
+  <h2>Drops</h2>
+  {% if drops %}
+  <table><tr><th>#</th><th>Trigger</th><th>Status</th><th>Requested</th><th>Finished</th><th>Cost</th><th>Summary</th><th></th></tr>
+  {% for d in drops %}
+  <tr><td><a href="/topics/{{ t.topic_id }}/drops/{{ d.drop_id }}">{{ d.drop_id }}</a></td><td>{{ d.trigger }}</td>
+  <td><span class="badge s-{{ d.status }}">{{ d.status }}</span></td><td class="small">{{ ist(d.requested_at) }}</td>
+  <td class="small">{{ ist(d.finished_at) }}</td><td class="small">${{ "%.2f"|format(d.cost_usd or 0) }}</td>
+  <td class="small">{{ (d.summary or d.error or "")|truncate(140) }}</td>
+  <td>{% if d.status == "pending" %}<form class="inline" method="post" action="/topics/{{ t.topic_id }}/drops/{{ d.drop_id }}/cancel"><button class="btn small">Cancel</button></form>{% endif %}</td></tr>
+  {% endfor %}</table>
+  {% else %}<p class="empty">No drops yet.{% if t.status == "draft" %} Start the topic to schedule the first one.{% endif %}</p>{% endif %}
+</div>
+
+<div class="grid">
+<div class="card">
+  <h2>Findings</h2>
+  {% if findings %}
+  <table><tr><th>Claim</th><th>Confidence</th><th>Status</th><th>As of</th></tr>
+  {% for f in findings %}
+  {% set p = f.log_odds|prob %}
+  <tr><td>{{ f.claim }}<div class="small muted">evidence {{ f.evidence_ids|join(", ") }}</div></td>
+  <td>{{ "%.0f"|format(100 * p) }}%<div class="meter"><span style="width:{{ 100 * p }}%"></span></div></td>
+  <td><span class="badge">{{ f.status }}</span></td><td class="small">{{ ist(f.as_of, "%d %b %Y") }}</td></tr>
+  {% endfor %}</table>
+  {% else %}<p class="empty">No findings yet. They appear after the first drop.</p>{% endif %}
+</div>
+<div class="card">
+  <h2>Backlog</h2>
+  {% if backlog %}
+  <table><tr><th>Question</th><th>From</th><th>Status</th></tr>
+  {% for b in backlog %}
+  <tr><td>{{ b.question }}<div class="small muted">{{ ist(b.created_at) }}</div></td>
+  <td class="small">{{ b.email or b.source }}</td><td><span class="badge">{{ b.status }}</span></td></tr>
+  {% endfor %}</table>
+  {% else %}<p class="empty">No open questions.</p>{% endif %}
+  {% if t.status != "archived" %}
+  <form method="post" action="/topics/{{ t.topic_id }}/backlog">
+    <label>Add a question for the next drop</label><textarea name="question" required></textarea>
+    <button class="btn" style="margin-top:8px">Add to backlog</button>
+  </form>
+  {% endif %}
+</div>
+</div>
+
+<div class="grid">
+<div class="card">
+  <h2>Stakeholders</h2>
+  {% if t.stakeholders %}
+  <table>
+  {% for s in t.stakeholders %}
+  <tr><td>{{ s.name or "" }} <span class="muted">&lt;{{ s.email }}&gt;</span>{% if not s.active %} <span class="badge">removed</span>{% endif %}<div class="small muted">joined {{ ist(s.joined_at, "%d %b %Y") }}</div></td>
+  <td style="text-align:right">{% if t.status != "archived" %}<form class="inline" method="post" action="/topics/{{ t.topic_id }}/stakeholders/{{ s.stakeholder_id }}/{{ 'off' if s.active else 'on' }}"><button class="btn small">{{ "Remove" if s.active else "Re-add" }}</button></form>{% endif %}</td></tr>
+  {% endfor %}</table>
+  {% else %}<p class="empty">No stakeholders yet.</p>{% endif %}
+  {% if t.status != "archived" %}
+  <form method="post" action="/topics/{{ t.topic_id }}/stakeholders">
+    <label>Add stakeholders</label><textarea name="stakeholders" placeholder="Name <email>, one per line" required></textarea>
+    <button class="btn" style="margin-top:8px">Add</button>
+  </form>
+  {% endif %}
+</div>
+<div class="card">
+  <h2>Activity</h2>
+  {% if activity %}
+  <table class="small">{% for e in activity[:15] %}<tr><td>{{ ist(e.at) }}</td><td>{{ e.actor }}</td><td>{{ e.action }}</td><td>{{ e.detail }}</td></tr>{% endfor %}</table>
+  {% else %}<p class="empty">Nothing yet.</p>{% endif %}
+</div>
+</div>
+
+<div class="card">
+  <h2>Close or delete</h2>
+  {% if "close" in actions %}
+  <details><summary>Close this topic</summary>
+    <form method="post" action="/topics/{{ t.topic_id }}/action/close">
+      <label>Reason (shown in the activity log)</label><input type="text" name="reason" placeholder="e.g. brief answered">
+      <button class="btn" style="margin-top:8px">Close topic</button>
+    </form>
+  </details>
+  {% endif %}
+  {% if "archive" in actions %}
+  <details><summary>Delete this topic</summary>
+    <p class="small">Stops all drops and hides the topic. Findings are kept in the archive, where you can restore the topic or delete it permanently.</p>
+    <form method="post" action="/topics/{{ t.topic_id }}/action/archive"><button class="btn danger">Delete topic</button></form>
+  </details>
+  {% endif %}
+  {% if t.status == "archived" %}
+  <p class="small">This topic is deleted and kept in the archive. Restore it (it comes back paused) or delete it permanently.</p>
+  <form method="post" action="/topics/{{ t.topic_id }}/purge">
+    <label>Type the title “{{ t.title }}” to delete it permanently, with all drops, findings and emails</label>
+    <input type="text" name="confirm_title" autocomplete="off" required>
+    <button class="btn danger" style="margin-top:8px">Delete permanently</button>
+  </form>
+  {% endif %}
+</div>
+{% endblock %}

@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block title %}{{ "New topic" if is_new else "Edit " ~ t.title }}{% endblock %}
+{% block body %}
+<h1>{{ "New research topic" if is_new else "Edit topic" }}</h1>
+<p class="muted small">{% if not is_new %}<a href="/topics/{{ t.topic_id }}">← back to {{ t.title }}</a>{% else %}Set the rules once; the agent applies them on every drop.{% endif %}</p>
+<form method="post" action="{{ '/topics' if is_new else '/topics/' ~ t.topic_id ~ '/edit' }}">
+<div class="grid">
+<div class="card">
+  <h2>Brief</h2>
+  <label>Title</label><input type="text" name="title" value="{{ t.title }}" required maxlength="200">
+  <label>Research question</label><textarea name="question" required>{{ t.question }}</textarea>
+  <label>Markets</label>
+  {% for code, m in markets.items() %}<label class="check"><input type="checkbox" name="markets" value="{{ code }}" {{ "checked" if code in t.markets }}> {{ m.name }}</label>{% endfor %}
+  <label>Stocks</label><textarea name="stocks" placeholder="NSE:RELIANCE, NSE:INFY, US:NVDA">{{ t.stocks_text }}</textarea>
+  <div class="hint">Comma or one per line, as MARKET:SYMBOL. With one market picked, the prefix is optional.</div>
+  <label>Horizon</label><input type="text" name="horizon" value="{{ t.horizon }}" placeholder="e.g. next 2 quarters">
+  <label>Out of scope</label><textarea name="out_of_scope" placeholder="Things the agent should not research">{{ t.out_of_scope }}</textarea>
+  {% if is_new %}
+  <label>Stakeholders</label><textarea name="stakeholders" placeholder="Asha Rao <asha@example.com>&#10;ravi@example.com">{{ t.stakeholders_text }}</textarea>
+  <div class="hint">One per line. Each gets their own private email thread.</div>
+  {% endif %}
+</div>
+<div class="card">
+  {% set cfg = t.config %}
+  {% include "_config_fields.html" %}
+</div>
+</div>
+<div class="actions">
+  {% if is_new %}
+  <label class="check"><input type="checkbox" name="start_now"> Start now (otherwise saved as a draft)</label>
+  <button class="btn primary" type="submit">Create topic</button>
+  {% else %}
+  <button class="btn primary" type="submit">Save changes</button>
+  <a class="btn" href="/topics/{{ t.topic_id }}">Cancel</a>
+  {% endif %}
+</div>
+</form>
+{% endblock %}

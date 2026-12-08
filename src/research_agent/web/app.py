@@ -1,0 +1,389 @@
+"""Admin dashboard: see each research topic, and create, edit, pause, resume, close or delete it.
+
+Server-rendered pages with plain HTML forms (no JavaScript build). Run with `ra web`; it
+listens on localhost and asks for the admin password (HTTP Basic, user "admin").
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import secrets
+from datetime import datetime, timedelta
+from pathlib import Path
+from urllib.parse import urlencode, urlparse
+from zoneinfo import ZoneInfo
+
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from fastapi.templating import Jinja2Templates
+from pydantic import ValidationError
+
+from research_agent.markets import MARKETS
+from research_agent.state import schema as S
+from research_agent.state.config import CADENCES, SOURCES, WEEKDAYS, GlobalSettings, TopicConfig
+from research_agent.state.store import TRANSITIONS, StateError, Store, resolve_stocks, utcnow
+
+IST = ZoneInfo("Asia/Kolkata")
+TEMPLATES = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
+TEMPLATES.env.filters["prob"] = lambda lo: 1.0 / (1.0 + math.exp(-(lo or 0.0)))
+
+# Which buttons a topic shows in each status.
+ACTIONS_BY_STATUS = {st: [a for a, (frm, _) in TRANSITIONS.items() if st in frm] for st in S.STATUSES}
+ACTION_LABELS = {"start": "Start", "pause": "Pause", "resume": "Resume", "close": "Close", "reopen": "Reopen",
+                 "archive": "Delete", "restore": "Restore"}
+
+
+def ist(dt: datetime | None, fmt: str = "%d %b %Y, %H:%M") -> str:
+    """Naive UTC -> IST display string."""
+    if dt is None:
+        return "—"
+    return dt.replace(tzinfo=ZoneInfo("UTC")).astimezone(IST).strftime(fmt) + " IST"
+
+
+def next_scheduled_drop(t: dict, now_utc: datetime) -> datetime | None:
+    """Next scheduled drop time (naive UTC) from the topic's cadence, or None."""
+    if t["status"] != S.ACTIVE:
+        return None
+    cfg = t["config"]
+    if cfg["cadence"] == "manual":
+        return None
+    hh, mm = map(int, cfg["drop_time_ist"].split(":"))
+    now = now_utc.replace(tzinfo=ZoneInfo("UTC")).astimezone(IST)
+    cand = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    if cfg["cadence"] == "daily":
+        if cand <= now:
+            cand += timedelta(days=1)
+    elif cfg["cadence"] == "monthly":
+        cand = cand.replace(day=1)
+        if cand <= now:
+            cand = (cand + timedelta(days=32)).replace(day=1)
+    else:  # weekly / fortnightly on drop_weekday
+        wd = WEEKDAYS.index(cfg["drop_weekday"])
+        cand += timedelta(days=(wd - cand.weekday()) % 7)
+        if cand <= now:
+            cand += timedelta(days=7)
+        last = t.get("last_drop")
+        if cfg["cadence"] == "fortnightly" and last is not None:
+            while cand.astimezone(ZoneInfo("UTC")).replace(tzinfo=None) - last < timedelta(days=13):
+                cand += timedelta(days=7)
+    return cand.astimezone(ZoneInfo("UTC")).replace(tzinfo=None)
+
+
+def parse_stocks(text: str, markets: list[str]) -> list[tuple[str, str]]:
+    """'NSE:RELIANCE, US:NVDA' or one per line. A bare symbol goes to the only market, if there is one."""
+    out = []
+    for tok in text.replace("\n", ",").split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        if ":" in tok:
+            exch, sym = (x.strip().upper() for x in tok.split(":", 1))
+        elif len(markets) == 1:
+            exch, sym = markets[0], tok.upper()
+        else:
+            raise StateError(f"say which market {tok!r} is on, e.g. NSE:{tok.upper()} or US:{tok.upper()}")
+        if exch not in MARKETS:
+            raise StateError(f"unknown market {exch!r} in {tok!r}")
+        out.append((exch, sym))
+    return out
+
+
+def parse_stakeholders(text: str) -> list[tuple[str, str]]:
+    """One per line: 'Name <email>' or just 'email'."""
+    out = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if "<" in line and line.endswith(">"):
+            name, email = line[:-1].split("<", 1)
+            out.append((name.strip(), email.strip()))
+        else:
+            out.append(("", line))
+    return out
+
+
+def _bool(form, key) -> bool:
+    return form.get(key) in ("on", "true", "1", "yes")
+
+
+def parse_config(form) -> TopicConfig:
+    return TopicConfig(
+        cadence=form.get("cadence", "weekly"),
+        drop_weekday=form.get("drop_weekday", "Mon"),
+        drop_time_ist=form.get("drop_time_ist", "08:00"),
+        event_triggers=_bool(form, "event_triggers"),
+        event_merge_hours=form.get("event_merge_hours") or 2,
+        max_drops_per_day=form.get("max_drops_per_day") or 2,
+        scope_width=form.get("scope_width", "standard"),
+        monthly_budget_usd=form.get("monthly_budget_usd") or 0,
+        drop_token_budget=form.get("drop_token_budget") or 1_500_000,
+        max_workers=form.get("max_workers") or 6,
+        approved_sources=[s for s in form.getlist("approved_sources") if s in SOURCES],
+        auto_free_feeds=_bool(form, "auto_free_feeds"),
+        plan_approval_drops=form.get("plan_approval_drops") or 0,
+        approval_timeout_hours=form.get("approval_timeout_hours") or 24,
+        time_limit_days=form.get("time_limit_days") or 90,
+        auto_close_on_convergence=_bool(form, "auto_close_on_convergence"),
+    )
+
+
+def _err_text(e: Exception) -> str:
+    if isinstance(e, ValidationError):
+        return "; ".join(f"{'.'.join(map(str, x['loc']))}: {x['msg']}" for x in e.errors())
+    return str(e)
+
+
+def create_app(store: Store, password: str, market_db: str | Path | None = None) -> FastAPI:
+    app = FastAPI(title="Research agent admin", docs_url=None, redoc_url=None, openapi_url=None)
+    security = HTTPBasic(realm="research-agent")
+
+    def admin(creds: HTTPBasicCredentials = Depends(security)) -> str:
+        ok_user = secrets.compare_digest(creds.username.encode(), b"admin")
+        ok_pw = secrets.compare_digest(creds.password.encode(), password.encode())
+        if not (ok_user and ok_pw):
+            raise HTTPException(401, "wrong password", headers={"WWW-Authenticate": 'Basic realm="research-agent"'})
+        return "admin"
+
+    @app.middleware("http")
+    async def same_origin_posts(request: Request, call_next):
+        # Browsers resend Basic credentials on cross-site form posts; refuse posts from other origins.
+        if request.method == "POST":
+            src = request.headers.get("origin") or request.headers.get("referer")
+            if src and urlparse(src).netloc != request.headers.get("host"):
+                return HTMLResponse("cross-origin request refused", status_code=403)
+        resp = await call_next(request)
+        resp.headers["X-Frame-Options"] = "DENY"
+        resp.headers["Referrer-Policy"] = "same-origin"
+        return resp
+
+    def render(request: Request, name: str, **ctx):
+        base = dict(request=request, ist=ist, msg=request.query_params.get("msg"),
+                    err=request.query_params.get("err"), spend=store.spend(), settings=store.get_settings())
+        return TEMPLATES.TemplateResponse(request, name, {**base, **ctx}, status_code=400 if ctx.get("err") else 200)
+
+    def back(url: str, msg: str = "", err: str = "") -> RedirectResponse:
+        q = {k: v for k, v in (("msg", msg), ("err", err)) if v}
+        return RedirectResponse(url + ("?" + urlencode(q) if q else ""), status_code=303)
+
+    def topic_or_404(tid: int) -> dict:
+        try:
+            return store.get_topic(tid)
+        except StateError:
+            raise HTTPException(404, "no such topic") from None
+
+    form_ctx = dict(markets=MARKETS, cadences=CADENCES, weekdays=WEEKDAYS, sources=SOURCES)
+
+    @app.get("/", response_class=HTMLResponse)
+    def index(request: Request, archived: int = 0, _=Depends(admin)):
+        now = utcnow()
+        topics = store.list_topics(include_archived=bool(archived))
+        for t in topics:
+            t["next_drop"] = next_scheduled_drop(t, now)
+        counts = {st: sum(1 for t in topics if t["status"] == st) for st in S.STATUSES}
+        return render(request, "index.html", topics=topics, counts=counts, archived=archived)
+
+    @app.get("/topics/new", response_class=HTMLResponse)
+    def new_topic(request: Request, _=Depends(admin)):
+        t = {"title": "", "question": "", "markets": ["NSE"], "horizon": "", "out_of_scope": "",
+             "stocks_text": "", "stakeholders_text": "", "config": store.get_settings().default_topic.model_dump()}
+        return render(request, "topic_form.html", t=t, is_new=True, **form_ctx)
+
+    async def _topic_fields(request: Request):
+        form = await request.form()
+        markets = [m for m in form.getlist("markets") if m in MARKETS]
+        stocks_text = form.get("stocks", "")
+        return form, markets, stocks_text
+
+    @app.post("/topics", response_class=HTMLResponse)
+    async def create_topic(request: Request, _=Depends(admin)):
+        form, markets, stocks_text = await _topic_fields(request)
+        try:
+            cfg = parse_config(form)
+            refs, warnings = resolve_stocks(parse_stocks(stocks_text, markets), market_db)
+            tid = store.create_topic(
+                title=form.get("title", ""), question=form.get("question", ""), markets=markets,
+                horizon=form.get("horizon", ""), out_of_scope=form.get("out_of_scope", ""), stocks=refs,
+                stakeholders=parse_stakeholders(form.get("stakeholders", "")), config=cfg,
+                start=form.get("start_now") == "on")
+        except (StateError, ValidationError) as e:
+            t = {"title": form.get("title", ""), "question": form.get("question", ""), "markets": markets,
+                 "horizon": form.get("horizon", ""), "out_of_scope": form.get("out_of_scope", ""),
+                 "stocks_text": stocks_text, "stakeholders_text": form.get("stakeholders", ""),
+                 "config": _safe_config(form)}
+            return render(request, "topic_form.html", t=t, is_new=True, err=_err_text(e), **form_ctx)
+        return back(f"/topics/{tid}", msg="Topic created." + (" " + " ".join(warnings) if warnings else ""))
+
+    @app.get("/topics/{tid}", response_class=HTMLResponse)
+    def topic_detail(request: Request, tid: int, _=Depends(admin)):
+        t = topic_or_404(tid)
+        drops = store.drops(tid)
+        done = [d for d in drops if d["status"] == "done"]
+        t["last_drop"] = max((d["finished_at"] for d in done if d["finished_at"]), default=None)
+        t["next_drop"] = next_scheduled_drop(t, utcnow())
+        month_start = utcnow().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        t["month_spend"] = sum(d["cost_usd"] or 0 for d in drops if d["requested_at"] >= month_start)
+        return render(request, "topic.html", t=t, drops=drops, findings=store.findings(tid),
+                      backlog=store.backlog(tid), activity=store.activity(tid, 50),
+                      actions=ACTIONS_BY_STATUS[t["status"]], labels=ACTION_LABELS, sources=SOURCES)
+
+    @app.get("/topics/{tid}/edit", response_class=HTMLResponse)
+    def edit_topic(request: Request, tid: int, _=Depends(admin)):
+        t = topic_or_404(tid)
+        t["stocks_text"] = ", ".join(f"{s['exchange']}:{s['symbol']}" for s in t["stocks"])
+        return render(request, "topic_form.html", t=t, is_new=False, **form_ctx)
+
+    @app.post("/topics/{tid}/edit", response_class=HTMLResponse)
+    async def save_topic(request: Request, tid: int, _=Depends(admin)):
+        t = topic_or_404(tid)
+        form, markets, stocks_text = await _topic_fields(request)
+        try:
+            cfg = parse_config(form)
+            refs, warnings = resolve_stocks(parse_stocks(stocks_text, markets), market_db)
+            store.update_topic(tid, title=form.get("title", ""), question=form.get("question", ""),
+                               markets=markets, horizon=form.get("horizon", ""),
+                               out_of_scope=form.get("out_of_scope", ""), stocks=refs, config=cfg)
+        except (StateError, ValidationError) as e:
+            t.update(title=form.get("title", ""), question=form.get("question", ""), markets=markets,
+                     horizon=form.get("horizon", ""), out_of_scope=form.get("out_of_scope", ""),
+                     stocks_text=stocks_text, config=_safe_config(form))
+            return render(request, "topic_form.html", t=t, is_new=False, err=_err_text(e), **form_ctx)
+        return back(f"/topics/{tid}", msg="Saved." + (" " + " ".join(warnings) if warnings else ""))
+
+    @app.post("/topics/{tid}/action/{action}")
+    async def topic_action(request: Request, tid: int, action: str, _=Depends(admin)):
+        topic_or_404(tid)
+        form = await request.form()
+        try:
+            to = store.transition(tid, action, reason=form.get("reason", ""))
+        except StateError as e:
+            return back(f"/topics/{tid}", err=str(e))
+        if to == S.ARCHIVED:
+            return back("/", msg="Topic deleted. It is kept in the archive and can be restored or purged there.")
+        return back(f"/topics/{tid}", msg=f"Topic is now {to}.")
+
+    @app.post("/topics/{tid}/purge")
+    async def purge(request: Request, tid: int, _=Depends(admin)):
+        topic_or_404(tid)
+        form = await request.form()
+        try:
+            store.purge_topic(tid, form.get("confirm_title", ""))
+        except StateError as e:
+            return back(f"/topics/{tid}", err=str(e))
+        return back("/?archived=1", msg="Topic permanently deleted.")
+
+    @app.post("/topics/{tid}/drops")
+    def run_drop(tid: int, _=Depends(admin)):
+        topic_or_404(tid)
+        try:
+            did = store.request_drop(tid)
+        except StateError as e:
+            return back(f"/topics/{tid}", err=str(e))
+        return back(f"/topics/{tid}", msg=f"Drop {did} queued. It runs when the scheduler next picks it up.")
+
+    @app.post("/topics/{tid}/drops/{did}/cancel")
+    def cancel_drop(tid: int, did: int, _=Depends(admin)):
+        try:
+            store.cancel_drop(tid, did)
+        except StateError as e:
+            return back(f"/topics/{tid}", err=str(e))
+        return back(f"/topics/{tid}", msg=f"Drop {did} cancelled.")
+
+    @app.get("/topics/{tid}/drops/{did}", response_class=HTMLResponse)
+    def drop_detail(request: Request, tid: int, did: int, _=Depends(admin)):
+        t = topic_or_404(tid)
+        try:
+            d = store.get_drop(tid, did)
+        except StateError:
+            raise HTTPException(404, "no such drop") from None
+        return render(request, "drop.html", t=t, d=d)
+
+    @app.post("/topics/{tid}/stakeholders")
+    async def add_stakeholder(request: Request, tid: int, _=Depends(admin)):
+        topic_or_404(tid)
+        form = await request.form()
+        try:
+            for name, email in parse_stakeholders(form.get("stakeholders", "")):
+                store.add_stakeholder(tid, name, email)
+        except StateError as e:
+            return back(f"/topics/{tid}", err=str(e))
+        return back(f"/topics/{tid}", msg="Stakeholders updated.")
+
+    @app.post("/topics/{tid}/stakeholders/{sid}/{onoff}")
+    def toggle_stakeholder(tid: int, sid: int, onoff: str, _=Depends(admin)):
+        if onoff not in ("on", "off"):
+            raise HTTPException(404)
+        try:
+            store.set_stakeholder_active(tid, sid, onoff == "on")
+        except StateError as e:
+            return back(f"/topics/{tid}", err=str(e))
+        return back(f"/topics/{tid}", msg="Stakeholder " + ("re-added." if onoff == "on" else "removed."))
+
+    @app.post("/topics/{tid}/backlog")
+    async def add_backlog(request: Request, tid: int, _=Depends(admin)):
+        topic_or_404(tid)
+        form = await request.form()
+        try:
+            store.add_backlog(tid, form.get("question", ""))
+        except StateError as e:
+            return back(f"/topics/{tid}", err=str(e))
+        return back(f"/topics/{tid}", msg="Question added to the backlog for the next drop.")
+
+    @app.get("/settings", response_class=HTMLResponse)
+    def settings_page(request: Request, _=Depends(admin)):
+        return render(request, "settings.html", gs=store.get_settings().model_dump(), **form_ctx)
+
+    @app.post("/settings", response_class=HTMLResponse)
+    async def save_settings(request: Request, _=Depends(admin)):
+        form = await request.form()
+        try:
+            gs = GlobalSettings(
+                global_daily_budget_usd=form.get("global_daily_budget_usd") or 0,
+                worker_token_budget=form.get("worker_token_budget") or 150_000,
+                lead_max_turns=form.get("lead_max_turns") or 30,
+                worker_max_turns=form.get("worker_max_turns") or 15,
+                worker_max_tool_calls=form.get("worker_max_tool_calls") or 15,
+                worker_time_limit_min=form.get("worker_time_limit_min") or 10,
+                drop_time_limit_min=form.get("drop_time_limit_min") or 60,
+                default_topic=parse_config(form),
+            )
+            store.save_settings(gs)
+        except ValidationError as e:
+            return back("/settings", err=_err_text(e))
+        return back("/settings", msg="Settings saved.")
+
+    @app.get("/activity", response_class=HTMLResponse)
+    def activity(request: Request, _=Depends(admin)):
+        titles = {t["topic_id"]: t["title"] for t in store.list_topics(include_archived=True)}
+        return render(request, "activity.html", entries=store.activity(None, 300), titles=titles)
+
+    return app
+
+
+def _safe_config(form) -> dict:
+    """Echo what the admin typed back into the form after a validation error."""
+    try:
+        return parse_config(form).model_dump()
+    except ValidationError:
+        d = TopicConfig().model_dump()
+        for k in d:
+            if k == "approved_sources":
+                d[k] = form.getlist(k)
+            elif isinstance(d[k], bool):
+                d[k] = _bool(form, k)
+            elif form.get(k) is not None:
+                d[k] = form.get(k)
+        return d
+
+
+def app_from_env() -> FastAPI:
+    """For `uvicorn research_agent.web.app:app_from_env --factory`."""
+    from research_agent import db
+    from research_agent.state.store import DEFAULT_STATE_DB, make_engine
+
+    pw = os.environ.get("RA_ADMIN_PASSWORD")
+    if not pw:
+        raise RuntimeError("set RA_ADMIN_PASSWORD")
+    return create_app(Store(make_engine(os.environ.get("RA_STATE_DB", DEFAULT_STATE_DB))), pw, db.DEFAULT_DB)

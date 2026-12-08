@@ -72,9 +72,17 @@ def main(argv: list[str] | None = None) -> int:
     c = sub.add_parser("catalog", help="search the dataset catalog")
     c.add_argument("query")
     sub.add_parser("check", help="run data quality checks")
+    w = sub.add_parser("web", help="admin dashboard for research topics (localhost)")
+    w.add_argument("--state-db", default=None, help="topic state DB: SQLite path or SQLAlchemy URL "
+                                                    "(default: $RA_STATE_DB or data/state.sqlite)")
+    w.add_argument("--host", default="127.0.0.1")
+    w.add_argument("--port", type=int, default=8765)
 
     a = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO if a.verbose else logging.WARNING, format="%(levelname)s %(message)s")
+
+    if a.cmd == "web":
+        return _web(a)
 
     try:
         if a.cmd in ("init", "load", "check"):
@@ -146,6 +154,27 @@ def main(argv: list[str] | None = None) -> int:
     except (ToolError, RuntimeError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
+
+
+def _web(a) -> int:
+    import os
+    import secrets
+
+    import uvicorn
+
+    from research_agent.state.store import DEFAULT_STATE_DB, Store, make_engine
+    from research_agent.web.app import create_app
+
+    pw = os.environ.get("RA_ADMIN_PASSWORD")
+    if not pw:
+        pw = secrets.token_urlsafe(12)
+        print(f"RA_ADMIN_PASSWORD not set; using a one-time password for this run: {pw}")
+    if a.host not in ("127.0.0.1", "localhost", "::1"):
+        print(f"warning: listening on {a.host}, reachable from other machines", file=sys.stderr)
+    store = Store(make_engine(a.state_db or DEFAULT_STATE_DB))
+    print(f"admin dashboard on http://{a.host}:{a.port}  (user: admin)")
+    uvicorn.run(create_app(store, pw, a.db), host=a.host, port=a.port, log_level="warning")
+    return 0
 
 
 if __name__ == "__main__":

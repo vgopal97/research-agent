@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Drop {{ d.drop_id }}{% endblock %}
+{% block body %}
+<p class="small"><a href="/topics/{{ t.topic_id }}">← {{ t.title }}</a></p>
+<h1>Drop {{ d.drop_id }} <span class="badge s-{{ d.status }}">{{ d.status }}</span></h1>
+<p class="muted small">Trigger: {{ d.trigger }} · requested {{ ist(d.requested_at) }} · started {{ ist(d.started_at) }} · finished {{ ist(d.finished_at) }} · ${{ "%.2f"|format(d.cost_usd or 0) }} · {{ "{:,}".format(d.tokens or 0) }} tokens</p>
+{% if d.error %}<div class="flash err">{{ d.error }}</div>{% endif %}
+{% if d.summary %}<div class="card"><h2>Summary</h2><p>{{ d.summary }}</p></div>{% endif %}
+<div class="card">
+  <h2>Email as sent</h2>
+  {% if d.email_html %}
+  <iframe sandbox="" srcdoc="{{ d.email_html }}" style="width:100%; height:70vh; border:1px solid var(--line); border-radius:8px; background:#fff"></iframe>
+  {% else %}<p class="empty">No email for this drop yet.</p>{% endif %}
+</div>
+{% endblock %}
