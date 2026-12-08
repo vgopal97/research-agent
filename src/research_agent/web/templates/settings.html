@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% block title %}Settings{% endblock %}
+{% block body %}
+<h1>Settings</h1>
+<p class="muted small">Platform-wide limits, checked before every model call, and the defaults for new topics.</p>
+<form method="post" action="/settings">
+<div class="grid">
+<div class="card">
+  <h2>Global limits</h2>
+  <label>Daily spend cap, all topics (USD)</label><input type="number" step="0.5" min="0" name="global_daily_budget_usd" value="{{ gs.global_daily_budget_usd }}">
+  <div class="hint">At the cap, all model calls are refused until the next day.</div>
+  <div class="row">
+    <div><label>Lead max turns</label><input type="number" min="1" name="lead_max_turns" value="{{ gs.lead_max_turns }}"></div>
+    <div><label>Worker max turns</label><input type="number" min="1" name="worker_max_turns" value="{{ gs.worker_max_turns }}"></div>
+    <div><label>Worker max tool calls</label><input type="number" min="1" name="worker_max_tool_calls" value="{{ gs.worker_max_tool_calls }}"></div>
+    <div><label>Worker token budget</label><input type="number" min="1000" step="1000" name="worker_token_budget" value="{{ gs.worker_token_budget }}"></div>
+    <div><label>Worker time limit (min)</label><input type="number" min="1" name="worker_time_limit_min" value="{{ gs.worker_time_limit_min }}"></div>
+    <div><label>Drop time limit (min)</label><input type="number" min="1" name="drop_time_limit_min" value="{{ gs.drop_time_limit_min }}"></div>
+  </div>
+</div>
+<div class="card">
+  <h2 class="muted" style="font-size:14px">DEFAULTS FOR NEW TOPICS</h2>
+  {% set cfg = gs.default_topic %}
+  {% include "_config_fields.html" %}
+</div>
+</div>
+<button class="btn primary" type="submit">Save settings</button>
+</form>
+{% endblock %}

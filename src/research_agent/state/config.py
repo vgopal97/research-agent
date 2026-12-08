@@ -1,0 +1,57 @@
+"""Admin rules per topic and global settings, with defaults from the design doc."""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+CADENCES = ("daily", "weekly", "fortnightly", "monthly", "manual")
+WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+# Data sources the admin can approve per topic. Keys match load jobs / adapters where they exist.
+SOURCES = {
+    "nse_bhavcopy": "NSE bhavcopy and indices (free, official)",
+    "nse_corporate_actions": "NSE corporate actions (free, official)",
+    "massive": "Massive US prices, splits, dividends (API key)",
+    "edgar": "SEC EDGAR filings (free, official)",
+    "fred": "FRED macro and USD/INR (free, official)",
+    "news_rss": "News feeds: summary and link only (free)",
+    "scraping": "Web scraping (needs approval per source)",
+}
+
+
+class TopicConfig(BaseModel):
+    """Rules the admin sets once at topic creation (design doc: governance)."""
+
+    cadence: Literal[CADENCES] = "weekly"  # type: ignore[valid-type]
+    drop_weekday: Literal[WEEKDAYS] = "Mon"  # type: ignore[valid-type]
+    drop_time_ist: str = Field("08:00", pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    event_triggers: bool = True           # results, filings, unusual moves
+    event_merge_hours: int = Field(2, ge=0, le=48)
+    max_drops_per_day: int = Field(2, ge=1, le=10)  # 1 scheduled + 1 event-triggered
+    scope_width: Literal["narrow", "standard", "wide"] = "standard"
+    monthly_budget_usd: float = Field(50.0, ge=0)
+    drop_token_budget: int = Field(1_500_000, ge=10_000)
+    max_workers: int = Field(6, ge=1, le=12)
+    approved_sources: list[str] = Field(default_factory=lambda: [
+        "nse_bhavcopy", "nse_corporate_actions", "massive", "edgar", "fred", "news_rss"])
+    auto_free_feeds: bool = True          # free feeds from approved sources without asking
+    plan_approval_drops: int = Field(2, ge=0, le=20)  # admin approves plans for the first N drops
+    approval_timeout_hours: int = Field(24, ge=1, le=168)  # proceed without reply after this
+    time_limit_days: int = Field(90, ge=1, le=730)
+    auto_close_on_convergence: bool = True  # propose closing when uncertainty stops falling
+
+
+class GlobalSettings(BaseModel):
+    """Platform-wide budgets (design doc: hard limits and guardrails)."""
+
+    global_daily_budget_usd: float = Field(20.0, ge=0)
+    worker_token_budget: int = Field(150_000, ge=1_000)
+    lead_max_turns: int = Field(30, ge=1)
+    worker_max_turns: int = Field(15, ge=1)
+    worker_max_tool_calls: int = Field(15, ge=1)
+    worker_time_limit_min: int = Field(10, ge=1)
+    drop_time_limit_min: int = Field(60, ge=1)
+    alert_thresholds_pct: list[int] = Field(default_factory=lambda: [50, 80, 100])
+    default_topic: TopicConfig = Field(default_factory=TopicConfig)

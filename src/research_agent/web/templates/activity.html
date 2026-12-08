@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block title %}Activity{% endblock %}
+{% block body %}
+<h1>Activity</h1>
+<p class="muted small">Admin actions and system events, newest first. Times IST.</p>
+<div class="card" style="padding:0 0 4px">
+{% if entries %}
+<table><tr><th>When</th><th>Topic</th><th>Who</th><th>What</th><th>Detail</th></tr>
+{% for e in entries %}
+<tr><td class="small">{{ ist(e.at) }}</td>
+<td>{% if e.topic_id %}<a href="/topics/{{ e.topic_id }}">{{ titles.get(e.topic_id, "#" ~ e.topic_id) }}</a>{% else %}—{% endif %}</td>
+<td>{{ e.actor }}</td><td>{{ e.action }}</td><td class="small">{{ e.detail }}</td></tr>
+{% endfor %}</table>
+{% else %}<p class="empty" style="padding:16px 20px">Nothing yet.</p>{% endif %}
+</div>
+{% endblock %}

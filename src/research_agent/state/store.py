@@ -1,0 +1,379 @@
+"""Topic state store: the only code that writes topic state.
+
+The web dashboard and (later) the research engine and scheduler both go through here.
+The engine's contract: call ``can_run(topic_id)`` before every drop step and LLM call, and
+stop if it returns False (the admin paused, closed or deleted the topic).
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from sqlalchemy import Engine, create_engine, delete, event, func, insert, select, update
+
+from research_agent.state import schema as S
+from research_agent.state.config import GlobalSettings, TopicConfig
+
+DEFAULT_STATE_DB = os.environ.get("RA_STATE_DB", "data/state.sqlite")
+
+# Allowed status changes: action -> (from statuses, to status)
+TRANSITIONS = {
+    "start": ((S.DRAFT,), S.ACTIVE),
+    "pause": ((S.ACTIVE,), S.PAUSED),
+    "resume": ((S.PAUSED,), S.ACTIVE),
+    "close": ((S.DRAFT, S.ACTIVE, S.PAUSED), S.CLOSED),
+    "reopen": ((S.CLOSED,), S.ACTIVE),
+    "archive": ((S.DRAFT, S.ACTIVE, S.PAUSED, S.CLOSED), S.ARCHIVED),
+    "restore": ((S.ARCHIVED,), S.PAUSED),
+}
+
+
+class StateError(ValueError):
+    pass
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def make_engine(url_or_path: str | Path = DEFAULT_STATE_DB) -> Engine:
+    """SQLite file path or a full SQLAlchemy URL (e.g. postgresql+psycopg://...)."""
+    s = str(url_or_path)
+    if "://" not in s:
+        if s != ":memory:":
+            Path(s).parent.mkdir(parents=True, exist_ok=True)
+        s = f"sqlite:///{s}"
+    eng = create_engine(s, future=True)
+    if eng.dialect.name == "sqlite":
+        @event.listens_for(eng, "connect")
+        def _fk_on(dbapi_con, _):
+            dbapi_con.execute("PRAGMA foreign_keys = ON")
+    S.metadata.create_all(eng)
+    return eng
+
+
+@dataclass
+class StockRef:
+    exchange: str
+    symbol: str
+    security_id: int | None = None
+    name: str | None = None
+
+
+class Store:
+    def __init__(self, engine: Engine):
+        self.eng = engine
+
+    # ---- settings ---------------------------------------------------------------------
+    def get_settings(self) -> GlobalSettings:
+        with self.eng.connect() as c:
+            row = c.execute(select(S.settings.c.value).where(S.settings.c.key == "global")).first()
+        return GlobalSettings.model_validate(row[0]) if row else GlobalSettings()
+
+    def save_settings(self, gs: GlobalSettings, actor: str = "admin") -> None:
+        now = utcnow()
+        with self.eng.begin() as c:
+            c.execute(delete(S.settings).where(S.settings.c.key == "global"))
+            c.execute(insert(S.settings).values(key="global", value=gs.model_dump(), updated_at=now))
+            self._log(c, None, actor, "settings", "global settings updated")
+
+    # ---- topics -----------------------------------------------------------------------
+    def create_topic(self, *, title: str, question: str, markets: list[str], horizon: str = "",
+                     out_of_scope: str = "", stocks: list[StockRef] = (), stakeholders: list[tuple[str, str]] = (),
+                     config: TopicConfig | None = None, start: bool = False, actor: str = "admin") -> int:
+        title, question = title.strip(), question.strip()
+        if not title or not question:
+            raise StateError("title and question are required")
+        markets = _check_markets(markets)
+        for s in stocks:
+            if s.exchange not in markets:
+                raise StateError(f"{s.symbol} is on {s.exchange}, which is not in this topic's markets")
+        cfg = config or self.get_settings().default_topic
+        now = utcnow()
+        with self.eng.begin() as c:
+            tid = c.execute(insert(S.topics).values(
+                title=title, question=question, markets=markets, horizon=horizon.strip(),
+                out_of_scope=out_of_scope.strip(), status=S.ACTIVE if start else S.DRAFT,
+                config=cfg.model_dump(), created_at=now, updated_at=now, status_changed_at=now,
+            )).inserted_primary_key[0]
+            self._set_stocks(c, tid, stocks)
+            for name, email in stakeholders:
+                self._add_stakeholder(c, tid, name, email, now)
+            self._log(c, tid, actor, "create", f"created as {'active' if start else 'draft'}")
+        return tid
+
+    def update_topic(self, topic_id: int, *, title: str, question: str, markets: list[str], horizon: str,
+                     out_of_scope: str, stocks: list[StockRef], config: TopicConfig, actor: str = "admin") -> None:
+        t = self.get_topic(topic_id)
+        if t["status"] == S.ARCHIVED:
+            raise StateError("restore the topic before editing it")
+        markets = _check_markets(markets)
+        for s in stocks:
+            if s.exchange not in markets:
+                raise StateError(f"{s.symbol} is on {s.exchange}, which is not in this topic's markets")
+        if not title.strip() or not question.strip():
+            raise StateError("title and question are required")
+        changed = [k for k, new in (("title", title.strip()), ("question", question.strip()), ("markets", markets),
+                                    ("horizon", horizon.strip()), ("out_of_scope", out_of_scope.strip()),
+                                    ("config", config.model_dump())) if t[k] != new]
+        old_stocks = {(s["exchange"], s["symbol"]) for s in t["stocks"]}
+        if old_stocks != {(s.exchange, s.symbol) for s in stocks}:
+            changed.append("stocks")
+        with self.eng.begin() as c:
+            c.execute(update(S.topics).where(S.topics.c.topic_id == topic_id).values(
+                title=title.strip(), question=question.strip(), markets=markets, horizon=horizon.strip(),
+                out_of_scope=out_of_scope.strip(), config=config.model_dump(), updated_at=utcnow()))
+            self._set_stocks(c, topic_id, stocks)
+            self._log(c, topic_id, actor, "edit", "changed: " + (", ".join(changed) or "nothing"))
+
+    def transition(self, topic_id: int, action: str, actor: str = "admin", reason: str = "") -> str:
+        if action not in TRANSITIONS:
+            raise StateError(f"unknown action {action!r}")
+        allowed, to = TRANSITIONS[action]
+        now = utcnow()
+        with self.eng.begin() as c:
+            cur = c.execute(select(S.topics.c.status).where(S.topics.c.topic_id == topic_id)).scalar()
+            if cur is None:
+                raise StateError(f"no topic {topic_id}")
+            if cur not in allowed:
+                raise StateError(f"can't {action} a {cur} topic")
+            vals = dict(status=to, status_changed_at=now, updated_at=now)
+            if action == "close":
+                vals["closed_reason"] = reason or "closed by admin"
+            c.execute(update(S.topics).where(S.topics.c.topic_id == topic_id).values(**vals))
+            if to in (S.PAUSED, S.CLOSED, S.ARCHIVED):
+                n = c.execute(update(S.drops).where(S.drops.c.topic_id == topic_id, S.drops.c.status == "pending")
+                              .values(status="cancelled", finished_at=now, error=f"topic {to}")).rowcount
+                extra = f"; {n} pending drop(s) cancelled" if n else ""
+            else:
+                extra = ""
+            self._log(c, topic_id, actor, action, f"{cur} -> {to}{extra}" + (f" ({reason})" if reason else ""))
+        return to
+
+    def purge_topic(self, topic_id: int, confirm_title: str, actor: str = "admin") -> None:
+        """Delete a topic and everything under it for good. Only archived topics, and only
+        when the admin retypes the title."""
+        t = self.get_topic(topic_id)
+        if t["status"] != S.ARCHIVED:
+            raise StateError("archive the topic before deleting it permanently")
+        if confirm_title.strip() != t["title"]:
+            raise StateError("the title you typed doesn't match")
+        with self.eng.begin() as c:
+            for tbl in (S.audit_log, S.backlog, S.findings, S.evidence, S.drops, S.stakeholders, S.topic_stocks):
+                c.execute(delete(tbl).where(tbl.c.topic_id == topic_id))
+            c.execute(delete(S.topics).where(S.topics.c.topic_id == topic_id))
+            self._log(c, None, actor, "purge", f"deleted topic {topic_id} ({t['title']}) permanently")
+
+    def can_run(self, topic_id: int) -> bool:
+        """The engine and scheduler call this before every drop step: only active topics run."""
+        with self.eng.connect() as c:
+            return c.execute(select(S.topics.c.status).where(S.topics.c.topic_id == topic_id)).scalar() == S.ACTIVE
+
+    def get_topic(self, topic_id: int) -> dict:
+        with self.eng.connect() as c:
+            row = c.execute(select(S.topics).where(S.topics.c.topic_id == topic_id)).mappings().first()
+            if row is None:
+                raise StateError(f"no topic {topic_id}")
+            t = dict(row)
+            t["config"] = TopicConfig.model_validate(t["config"]).model_dump()
+            t["stocks"] = [dict(r) for r in c.execute(
+                select(S.topic_stocks).where(S.topic_stocks.c.topic_id == topic_id)
+                .order_by(S.topic_stocks.c.exchange, S.topic_stocks.c.symbol)).mappings()]
+            t["stakeholders"] = [dict(r) for r in c.execute(
+                select(S.stakeholders).where(S.stakeholders.c.topic_id == topic_id)
+                .order_by(S.stakeholders.c.joined_at)).mappings()]
+        return t
+
+    def list_topics(self, include_archived: bool = False) -> list[dict]:
+        month_start = utcnow().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        with self.eng.connect() as c:
+            q = select(S.topics).order_by(S.topics.c.updated_at.desc())
+            if not include_archived:
+                q = q.where(S.topics.c.status != S.ARCHIVED)
+            out = []
+            for row in c.execute(q).mappings():
+                t = dict(row)
+                tid = t["topic_id"]
+                t["stocks"] = [dict(r) for r in c.execute(
+                    select(S.topic_stocks).where(S.topic_stocks.c.topic_id == tid)).mappings()]
+                t["n_stakeholders"] = c.execute(select(func.count()).select_from(S.stakeholders).where(
+                    S.stakeholders.c.topic_id == tid, S.stakeholders.c.active)).scalar()
+                t["last_drop"] = c.execute(select(func.max(S.drops.c.finished_at)).where(
+                    S.drops.c.topic_id == tid, S.drops.c.status == "done")).scalar()
+                t["pending_drops"] = c.execute(select(func.count()).select_from(S.drops).where(
+                    S.drops.c.topic_id == tid, S.drops.c.status.in_(("pending", "running")))).scalar()
+                t["month_spend"] = c.execute(select(func.coalesce(func.sum(S.drops.c.cost_usd), 0.0)).where(
+                    S.drops.c.topic_id == tid, S.drops.c.requested_at >= month_start)).scalar()
+                t["open_backlog"] = c.execute(select(func.count()).select_from(S.backlog).where(
+                    S.backlog.c.topic_id == tid, S.backlog.c.status == "open")).scalar()
+                t["config"] = TopicConfig.model_validate(t["config"]).model_dump()
+                out.append(t)
+        return out
+
+    # ---- stakeholders -----------------------------------------------------------------
+    def add_stakeholder(self, topic_id: int, name: str, email: str, actor: str = "admin") -> None:
+        self.get_topic(topic_id)
+        with self.eng.begin() as c:
+            self._add_stakeholder(c, topic_id, name, email, utcnow())
+            self._log(c, topic_id, actor, "stakeholder_add", email.strip().lower())
+
+    def set_stakeholder_active(self, topic_id: int, stakeholder_id: int, active: bool, actor: str = "admin") -> None:
+        with self.eng.begin() as c:
+            n = c.execute(update(S.stakeholders).where(
+                S.stakeholders.c.topic_id == topic_id, S.stakeholders.c.stakeholder_id == stakeholder_id)
+                .values(active=active)).rowcount
+            if not n:
+                raise StateError("no such stakeholder on this topic")
+            email = c.execute(select(S.stakeholders.c.email).where(
+                S.stakeholders.c.stakeholder_id == stakeholder_id)).scalar()
+            self._log(c, topic_id, actor, "stakeholder_" + ("on" if active else "off"), email)
+
+    # ---- drops, ledger, backlog (read side for the dashboard; engine writes later) ----
+    def request_drop(self, topic_id: int, trigger: str = "admin", actor: str = "admin") -> int:
+        if not self.can_run(topic_id):
+            raise StateError("only an active topic can run a drop; start or resume it first")
+        with self.eng.begin() as c:
+            pending = c.execute(select(func.count()).select_from(S.drops).where(
+                S.drops.c.topic_id == topic_id, S.drops.c.status.in_(("pending", "running")))).scalar()
+            if pending:
+                raise StateError("a drop is already pending or running for this topic")
+            did = c.execute(insert(S.drops).values(topic_id=topic_id, trigger=trigger, status="pending",
+                                                   requested_at=utcnow())).inserted_primary_key[0]
+            self._log(c, topic_id, actor, "drop_request", f"drop {did} requested ({trigger})")
+        return did
+
+    def cancel_drop(self, topic_id: int, drop_id: int, actor: str = "admin") -> None:
+        with self.eng.begin() as c:
+            n = c.execute(update(S.drops).where(S.drops.c.topic_id == topic_id, S.drops.c.drop_id == drop_id,
+                                                S.drops.c.status == "pending")
+                          .values(status="cancelled", finished_at=utcnow(), error="cancelled by admin")).rowcount
+            if not n:
+                raise StateError("only a pending drop can be cancelled")
+            self._log(c, topic_id, actor, "drop_cancel", f"drop {drop_id} cancelled")
+
+    def drops(self, topic_id: int) -> list[dict]:
+        with self.eng.connect() as c:
+            return [dict(r) for r in c.execute(select(S.drops).where(S.drops.c.topic_id == topic_id)
+                                               .order_by(S.drops.c.requested_at.desc())).mappings()]
+
+    def get_drop(self, topic_id: int, drop_id: int) -> dict:
+        with self.eng.connect() as c:
+            row = c.execute(select(S.drops).where(S.drops.c.topic_id == topic_id,
+                                                  S.drops.c.drop_id == drop_id)).mappings().first()
+        if row is None:
+            raise StateError("no such drop")
+        return dict(row)
+
+    def findings(self, topic_id: int) -> list[dict]:
+        with self.eng.connect() as c:
+            return [dict(r) for r in c.execute(select(S.findings).where(S.findings.c.topic_id == topic_id)
+                                               .order_by(S.findings.c.updated_at.desc())).mappings()]
+
+    def backlog(self, topic_id: int) -> list[dict]:
+        with self.eng.connect() as c:
+            return [dict(r) for r in c.execute(
+                select(S.backlog, S.stakeholders.c.email).select_from(S.backlog.outerjoin(S.stakeholders))
+                .where(S.backlog.c.topic_id == topic_id).order_by(S.backlog.c.created_at.desc())).mappings()]
+
+    def add_backlog(self, topic_id: int, question: str, source: str = "admin", stakeholder_id: int | None = None,
+                    actor: str = "admin") -> int:
+        if not question.strip():
+            raise StateError("question is empty")
+        self.get_topic(topic_id)
+        with self.eng.begin() as c:
+            iid = c.execute(insert(S.backlog).values(topic_id=topic_id, question=question.strip(), source=source,
+                                                     stakeholder_id=stakeholder_id, status="open",
+                                                     created_at=utcnow())).inserted_primary_key[0]
+            self._log(c, topic_id, actor, "backlog_add", question.strip()[:200])
+        return iid
+
+    def activity(self, topic_id: int | None = None, limit: int = 100) -> list[dict]:
+        with self.eng.connect() as c:
+            q = select(S.audit_log).order_by(S.audit_log.c.at.desc(), S.audit_log.c.entry_id.desc()).limit(limit)
+            if topic_id is not None:
+                q = q.where(S.audit_log.c.topic_id == topic_id)
+            return [dict(r) for r in c.execute(q).mappings()]
+
+    def spend(self) -> dict:
+        now = utcnow()
+        day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        month = day.replace(day=1)
+        with self.eng.connect() as c:
+            def total(since):
+                return c.execute(select(func.coalesce(func.sum(S.drops.c.cost_usd), 0.0))
+                                 .where(S.drops.c.requested_at >= since)).scalar()
+            return {"today": total(day), "month": total(month), "last_7d": total(now - timedelta(days=7))}
+
+    # ---- internals --------------------------------------------------------------------
+    def _set_stocks(self, c, tid: int, stocks) -> None:
+        c.execute(delete(S.topic_stocks).where(S.topic_stocks.c.topic_id == tid))
+        seen = set()
+        for s in stocks:
+            key = (s.exchange, s.symbol.upper())
+            if key in seen:
+                continue
+            seen.add(key)
+            c.execute(insert(S.topic_stocks).values(topic_id=tid, exchange=s.exchange, symbol=s.symbol.upper(),
+                                                    security_id=s.security_id, name=s.name))
+
+    def _add_stakeholder(self, c, tid: int, name: str, email: str, now: datetime) -> None:
+        email = email.strip().lower()
+        if "@" not in email or " " in email or len(email) > 320:
+            raise StateError(f"not an email address: {email!r}")
+        exists = c.execute(select(S.stakeholders.c.stakeholder_id).where(
+            S.stakeholders.c.topic_id == tid, S.stakeholders.c.email == email)).scalar()
+        if exists:
+            c.execute(update(S.stakeholders).where(S.stakeholders.c.stakeholder_id == exists).values(active=True))
+        else:
+            c.execute(insert(S.stakeholders).values(topic_id=tid, name=(name or "").strip(), email=email,
+                                                    active=True, joined_at=now))
+
+    @staticmethod
+    def _log(c, tid, actor, action, detail) -> None:
+        c.execute(insert(S.audit_log).values(topic_id=tid, at=utcnow(), actor=actor, action=action, detail=detail))
+
+
+def _check_markets(markets) -> list[str]:
+    from research_agent.markets import MARKETS
+
+    ms = sorted({m.strip().upper() for m in markets if m and m.strip()})
+    if not ms:
+        raise StateError("pick at least one market")
+    bad = [m for m in ms if m not in MARKETS]
+    if bad:
+        raise StateError(f"unknown market(s) {bad}; known: {sorted(MARKETS)}")
+    return ms
+
+
+def resolve_stocks(entries: list[tuple[str, str]], market_db: str | Path | None) -> tuple[list[StockRef], list[str]]:
+    """(exchange, symbol) -> StockRef with security_id from market.duckdb when it's available.
+    Returns the refs and a list of warnings for symbols that didn't resolve."""
+    refs, warnings = [], []
+    con = None
+    if market_db and Path(market_db).exists():
+        try:
+            from research_agent import db
+
+            con = db.connect_readonly(market_db)
+        except Exception as e:  # locked by a running load, etc.
+            warnings.append(f"market database not readable ({e.__class__.__name__}); stocks saved unresolved")
+    elif entries:
+        warnings.append("no market database found; stocks saved unresolved")
+    try:
+        for exch, sym in entries:
+            ref = StockRef(exchange=exch, symbol=sym.strip().upper())
+            if con is not None:
+                from research_agent.tools.common import ToolError, resolve
+
+                try:
+                    ref.security_id, _, ref.name = resolve(con, ref.symbol, exchange=exch)
+                except ToolError:
+                    warnings.append(f"{ref.symbol} not found on {exch} in the market database")
+            refs.append(ref)
+    finally:
+        if con is not None:
+            con.close()
+    return refs, warnings

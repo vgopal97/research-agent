@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block title %}Topics{% endblock %}
+{% block body %}
+<div class="actions" style="justify-content:space-between">
+  <div><h1>Research topics</h1>
+  <div class="muted small">All times IST. {% if archived %}<a href="/">Hide deleted</a>{% else %}<a href="/?archived=1">Show deleted</a>{% endif %}</div></div>
+  <a class="btn primary" href="/topics/new">New topic</a>
+</div>
+<div class="tiles">
+  {% for st in ["active","paused","draft","closed"] %}
+  <div class="tile"><div class="n s-{{ st }}">{{ counts[st] }}</div><div class="l">{{ st|capitalize }}</div></div>
+  {% endfor %}
+  {% if archived %}<div class="tile"><div class="n s-archived">{{ counts["archived"] }}</div><div class="l">Deleted</div></div>{% endif %}
+</div>
+<div class="card" style="padding:0 0 4px">
+{% if topics %}
+<table>
+<tr><th>Topic</th><th>Status</th><th>Stocks</th><th>Stakeholders</th><th>Last drop</th><th>Next drop</th><th>Open questions</th><th>Spend this month</th></tr>
+{% for t in topics %}
+{% set budget = t.config.monthly_budget_usd %}
+<tr>
+  <td><a href="/topics/{{ t.topic_id }}"><strong>{{ t.title }}</strong></a><div class="small muted">{{ t.markets|join(" + ") }}</div></td>
+  <td><span class="badge s-{{ t.status }}">{{ "deleted" if t.status == "archived" else t.status }}</span>
+      {% if t.pending_drops %}<div class="small s-pending">drop queued</div>{% endif %}</td>
+  <td>{% for s in t.stocks[:6] %}<span class="chip">{{ s.symbol }}</span>{% endfor %}{% if t.stocks|length > 6 %}<span class="small muted">+{{ t.stocks|length - 6 }}</span>{% endif %}</td>
+  <td>{{ t.n_stakeholders }}</td>
+  <td class="small">{{ ist(t.last_drop) }}</td>
+  <td class="small">{% if t.next_drop %}{{ ist(t.next_drop) }}{% elif t.status == "active" %}on request{% else %}—{% endif %}</td>
+  <td>{{ t.open_backlog }}</td>
+  <td class="small">${{ "%.2f"|format(t.month_spend) }} / ${{ "%.0f"|format(budget) }}
+    <div class="meter {{ 'over' if budget and t.month_spend > budget }}"><span style="width:{{ [100, (100 * t.month_spend / budget) if budget else 0]|min }}%"></span></div></td>
+</tr>
+{% endfor %}
+</table>
+{% else %}
+<p class="empty" style="padding:16px 20px">No topics yet. <a href="/topics/new">Create the first one.</a></p>
+{% endif %}
+</div>
+{% endblock %}

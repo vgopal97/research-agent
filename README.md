@@ -81,6 +81,32 @@ inference, because US stocks have no price bands and 50% news moves are real.
 The database lives at `data/market.duckdb` (override with `--db` or `RA_DB`).
 A full year of NSE bhavcopies is about 250 requests; the client waits between requests.
 
+## Admin dashboard
+
+A local web page to see every research topic and manage it: create, edit, pause, resume,
+close, run a drop now, and delete. Deleting archives the topic first (drops stop, findings
+are kept); a permanent delete needs the title retyped.
+
+```bash
+export RA_ADMIN_PASSWORD=...        # otherwise a one-time password is printed at start
+uv run ra web                       # http://127.0.0.1:8765, user "admin"
+```
+
+Topic state (topics, stakeholders, drops, findings ledger, evidence, backlog, settings, audit
+log) lives in its own database, `data/state.sqlite` (override with `--state-db` or
+`RA_STATE_DB`; a SQLAlchemy URL such as `postgresql+psycopg://...` also works). It is kept
+apart from the market store. Stocks are stored as `(exchange, security_id)` resolved from
+`market.duckdb` when it exists; the symbol is a display label.
+
+Per-topic rules set in the form: drop cadence, day and time (IST), event triggers, scope
+width, approved sources, monthly budget, token budget and workers per drop, plan approval
+for the first N drops, approval timeout, time limit, and auto-close. Settings holds global
+limits (daily spend cap, turns, tool calls, time limits) and the defaults for new topics.
+
+Contract for the research engine and scheduler: call `Store.can_run(topic_id)` before every
+drop step and model call, and stop when it returns False (paused, closed or deleted). Pausing,
+closing or deleting a topic cancels its queued drops.
+
 ## Layout
 
 ```
@@ -93,6 +119,8 @@ src/research_agent/
   market/ingest.py    load jobs (what the scheduler will run)
   market/checks.py    post-load data checks
   tools/              research tools; each returns a JSON-ready dict
+  state/              topic state: schema, admin rules (config.py), store (the only writer)
+  web/                admin dashboard (FastAPI, server-rendered templates)
   cli.py              `ra` command
 tests/                synthetic market with known answers (split, ISIN change, planted events)
 ```
