@@ -117,6 +117,7 @@ def _one_series_per_isin(df: pd.DataFrame) -> pd.DataFrame:
     df = df[~df["symbol"].str.contains(RIGHTS_ENTITLEMENT, regex=True)]
     rank = df["series"].map({s: i for i, s in enumerate(SERIES_PREFERENCE)})
     df = df.assign(_r=rank).sort_values(["isin", "_r"]).drop_duplicates("isin").drop(columns="_r")
+    df = df.rename(columns={"isin": "key"}).assign(key_type="ISIN")
     return df.reset_index(drop=True)
 
 

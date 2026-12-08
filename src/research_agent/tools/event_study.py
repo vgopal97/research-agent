@@ -8,7 +8,8 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
-from research_agent.tools.common import (BENCHMARKS, ToolError, index_series, price_series, resolve,
+from research_agent import markets
+from research_agent.tools.common import (BENCHMARKS, ToolError, benchmark_series, price_series, resolve,
                                          rnd, to_asof, to_date, trading_days)
 
 MIN_EST_FRACTION = 0.8
@@ -30,7 +31,10 @@ def event_study(con, symbol: str, event_dates: list, pre: int = 5, post: int = 1
     if pre < 0 or post < 0 or estimation_window < 20:
         raise ToolError("pre/post must be >= 0 and estimation_window >= 20")
     asof = to_asof(as_of)
-    events = sorted({to_date(d) for d in event_dates})
+    # Events may be dates or timestamps; a timestamp after the market's close moves day 0
+    # to the next session (e.g. an 8-K accepted at 16:05 New York time).
+    raw_events = sorted({str(d) for d in event_dates}, key=lambda x: pd.Timestamp(x))
+    events = [to_date(pd.Timestamp(d)) for d in raw_events]
     bench = benchmark or BENCHMARKS.get(exchange)
     if not bench:
         raise ToolError(f"no default benchmark for {exchange}; pass benchmark")
@@ -42,7 +46,7 @@ def event_study(con, symbol: str, event_dates: list, pre: int = 5, post: int = 1
     span_end = events[-1] + timedelta(days=int(post * 1.6) + 10)
     cal = trading_days(con, exchange, span_start, min(span_end, asof.date()))
     px = price_series(con, sid, exchange, span_start, span_end, asof)
-    idx = index_series(con, bench, span_start, span_end, asof)
+    idx = benchmark_series(con, exchange, bench, span_start, span_end, asof)
     if px.empty or idx.empty or len(cal) == 0:
         raise ToolError("no price, benchmark or calendar data for the requested span")
 
@@ -64,8 +68,8 @@ def event_study(con, symbol: str, event_dates: list, pre: int = 5, post: int = 1
 
     rows, car_paths = [], []
     skipped = []
-    for ev in events:
-        pos = cal.searchsorted(pd.Timestamp(ev))
+    for raw, ev in zip(raw_events, events):
+        pos = markets.event_day0(exchange, raw, cal)
         if after_close:
             pos += 1
         if pos >= len(cal):
@@ -95,7 +99,7 @@ def event_study(con, symbol: str, event_dates: list, pre: int = 5, post: int = 1
         t = car / (sigma * np.sqrt(n_obs)) if sigma > 0 and n_obs else np.nan
         car_paths.append(ar.fillna(0).cumsum())
         rows.append({
-            "event_date": str(ev), "day0": str(cal[pos].date()),
+            "event": raw, "day0": str(cal[pos].date()),
             "car": rnd(car), "t_stat": rnd(t, 2), "ar_day0": rnd(ar.get(0)),
             "alpha": rnd(intercept, 6), "beta": rnd(slope, 3), "resid_sd": rnd(sigma, 5),
             "window_returns": n_obs,
@@ -107,7 +111,8 @@ def event_study(con, symbol: str, event_dates: list, pre: int = 5, post: int = 1
         "security": {"symbol": sym, "name": name, "exchange": exchange, "security_id": sid},
         "benchmark": bench, "as_of": str(asof),
         "window": {"pre": pre, "post": post, "estimation_window": estimation_window, "gap": gap,
-                   "day0_rule": "next trading day after event" if after_close else "first trading day on/after event"},
+                   "day0_rule": ("next trading day after event" if after_close else
+                                "first session on/after the event; timestamps after the close roll to the next session")},
         "method": "market model OLS on daily simple returns; split/bonus adjusted; dividends excluded",
         "n_events": n, "n_skipped": len(skipped),
         "skipped": skipped[:10],

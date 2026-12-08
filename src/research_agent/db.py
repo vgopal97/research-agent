@@ -86,7 +86,7 @@ CREATE TABLE IF NOT EXISTS corporate_actions (
 );
 
 -- Price factors. Adjusted price on day d = raw price on d times the product of
--- factors for ex_date > d. Sources: nse_bc (exchange corporate-action list),
+-- factors for ex_date > d. Sources: nse_bc / massive (listed corporate actions),
 -- gap_inferred (large gap matching a common ratio), manual. Best source wins.
 CREATE TABLE IF NOT EXISTS price_adjustments (
     security_id  INTEGER NOT NULL,
@@ -132,6 +132,36 @@ CREATE TABLE IF NOT EXISTS fx_rates (
     PRIMARY KEY (pair, rate_date, known_on)
 );
 
+-- US reference list from the price vendor: maps tickers to FIGI, CIK, type, venue.
+CREATE TABLE IF NOT EXISTS us_tickers (
+    ticker            VARCHAR NOT NULL,
+    name              VARCHAR,
+    primary_exchange  VARCHAR,          -- XNAS (Nasdaq), XNYS (NYSE), ARCX, BATS, ...
+    type              VARCHAR,          -- CS common stock, ADRC ADR, ETF, ...
+    cik               VARCHAR,
+    composite_figi    VARCHAR,
+    share_class_figi  VARCHAR,
+    active            BOOLEAN,
+    delisted_utc      VARCHAR,
+    currency_name     VARCHAR,
+    known_on          TIMESTAMP NOT NULL
+);
+
+-- SEC filings (EDGAR), usable as event dates. accepted_at is UTC.
+CREATE TABLE IF NOT EXISTS filings (
+    accession     VARCHAR PRIMARY KEY,
+    security_id   INTEGER,
+    cik           VARCHAR NOT NULL,
+    form          VARCHAR NOT NULL,
+    filing_date   DATE NOT NULL,
+    accepted_at   TIMESTAMP,
+    report_date   DATE,
+    items         VARCHAR,          -- 8-K item numbers, e.g. "2.02,9.01" (2.02 = results of operations)
+    primary_doc   VARCHAR,
+    known_on      TIMESTAMP NOT NULL,
+    load_id       VARCHAR NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS catalog (
     dataset      VARCHAR PRIMARY KEY,
     description  VARCHAR NOT NULL,
@@ -167,7 +197,7 @@ SELECT * EXCLUDE (rn) FROM (
 CREATE OR REPLACE VIEW price_adjustments_latest AS
 SELECT * EXCLUDE (rn) FROM (
     SELECT *, row_number() OVER (PARTITION BY security_id, exchange, ex_date
-        ORDER BY CASE source WHEN 'manual' THEN 0 WHEN 'nse_bc' THEN 1 WHEN 'demerger' THEN 2 ELSE 3 END, known_on DESC) AS rn
+        ORDER BY CASE source WHEN 'manual' THEN 0 WHEN 'nse_bc' THEN 1 WHEN 'massive' THEN 1 WHEN 'demerger' THEN 2 ELSE 3 END, known_on DESC) AS rn
     FROM price_adjustments) WHERE rn = 1;
 
 CREATE OR REPLACE VIEW index_levels_latest AS

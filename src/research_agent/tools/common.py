@@ -13,7 +13,7 @@ import pandas as pd
 from research_agent.db import utcnow
 
 ISIN_RE = re.compile(r"^[A-Z]{2}[A-Z0-9]{9}[0-9]$")
-BENCHMARKS = {"NSE": "Nifty 50"}
+BENCHMARKS = {"NSE": "Nifty 50", "US": "QQQ"}
 CURRENCIES = {"NSE": "INR", "BSE": "INR", "US": "USD"}
 TRADING_DAYS_PER_YEAR = 252
 
@@ -83,7 +83,7 @@ def price_series(con, security_id: int, exchange: str, start: date, end: date,
     adj = con.execute(
         """SELECT ex_date, factor FROM (
                SELECT *, row_number() OVER (PARTITION BY ex_date ORDER BY
-                   CASE source WHEN 'manual' THEN 0 WHEN 'nse_bc' THEN 1 WHEN 'demerger' THEN 2 ELSE 3 END, known_on DESC) rn
+                   CASE source WHEN 'manual' THEN 0 WHEN 'nse_bc' THEN 1 WHEN 'massive' THEN 1 WHEN 'demerger' THEN 2 ELSE 3 END, known_on DESC) rn
                FROM price_adjustments WHERE security_id = ? AND exchange = ? AND known_on <= ?)
            WHERE rn = 1 AND ex_date > ?""",
         [security_id, exchange, as_of, start]).df()
@@ -128,3 +128,17 @@ def rnd(x, n: int = 4):
 
 def to_json(obj) -> str:
     return json.dumps(obj, default=str, ensure_ascii=False)
+
+
+def benchmark_series(con, exchange: str, name: str, start: date, end: date, as_of: datetime) -> pd.Series:
+    """Benchmark closes: an index from index_levels (e.g. "Nifty 50"), else a security on the
+    same exchange used as a benchmark (e.g. the QQQ or SPY ETF, split-adjusted)."""
+    s = index_series(con, name, start, end, as_of)
+    if not s.empty:
+        return s
+    try:
+        sid, _, _ = resolve(con, name, exchange, on=end)
+    except ToolError:
+        return pd.Series(dtype=float)
+    px = price_series(con, sid, exchange, start, end, as_of)
+    return px["adj_close"] if not px.empty else pd.Series(dtype=float)

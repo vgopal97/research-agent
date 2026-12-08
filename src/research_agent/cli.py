@@ -11,7 +11,7 @@ from pathlib import Path
 
 from research_agent import db
 from research_agent.market import checks, ingest
-from research_agent.tools import ToolError, catalog_search, event_study, price_stats, run_sql
+from research_agent.tools import ToolError, catalog_search, event_study, filings, price_stats, run_sql
 
 
 def _date(s: str) -> date:
@@ -31,7 +31,10 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("init", help="create the database and catalog")
 
     ld = sub.add_parser("load", help="run a load job")
-    ld.add_argument("job", choices=["nse-equities", "nse-indices", "nifty500", "fx", "all"])
+    ld.add_argument("job", choices=["nse-equities", "nse-indices", "nifty500", "fx", "all",
+                                    "us-reference", "us-equities", "nasdaq100", "us-filings", "us-all"])
+    ld.add_argument("--symbols", help="comma-separated tickers for us-filings (default: Nasdaq-100 members)")
+    ld.add_argument("--active-only", action="store_true", help="us-reference: skip delisted tickers")
     ld.add_argument("--start", type=_date, default=date.today() - timedelta(days=7))
     ld.add_argument("--end", type=_date, default=date.today())
 
@@ -39,19 +42,30 @@ def main(argv: list[str] | None = None) -> int:
     tsub = t.add_subparsers(dest="tool", required=True)
     ps = tsub.add_parser("price_stats")
     ps.add_argument("symbol")
+    ps.add_argument("--exchange", default="NSE", choices=["NSE", "US"])
     ps.add_argument("--start", required=True)
     ps.add_argument("--end", required=True)
     ps.add_argument("--benchmark")
     ps.add_argument("--as-of")
     es = tsub.add_parser("event_study")
     es.add_argument("symbol")
-    es.add_argument("--events", required=True, help="comma-separated dates YYYY-MM-DD")
+    es.add_argument("--exchange", default="NSE", choices=["NSE", "US"])
+    es.add_argument("--events", help="comma-separated dates (YYYY-MM-DD) or timestamps")
+    es.add_argument("--from-filings", help="US: use filings as events, e.g. 8-K:2.02 or 10-Q")
     es.add_argument("--pre", type=int, default=5)
     es.add_argument("--post", type=int, default=10)
     es.add_argument("--estimation-window", type=int, default=120)
     es.add_argument("--after-close", action="store_true")
     es.add_argument("--benchmark")
     es.add_argument("--as-of")
+
+    fl = tsub.add_parser("filings")
+    fl.add_argument("symbol")
+    fl.add_argument("--forms", help="comma-separated, e.g. 8-K,10-Q")
+    fl.add_argument("--items", help="8-K items, e.g. 2.02")
+    fl.add_argument("--start")
+    fl.add_argument("--end")
+    fl.add_argument("--as-of")
 
     q = sub.add_parser("sql", help="read-only SQL (output capped)")
     q.add_argument("query")
@@ -68,13 +82,31 @@ def main(argv: list[str] | None = None) -> int:
             if a.cmd == "init":
                 print(f"database ready at {a.db}")
             elif a.cmd == "load":
+                def filings_symbols():
+                    if a.symbols:
+                        return [s.strip().upper() for s in a.symbols.split(",") if s.strip()]
+                    rows = con.execute(
+                        """SELECT DISTINCT i.value FROM index_members m JOIN security_ids i
+                           ON i.security_id = m.security_id AND i.id_type = 'US'
+                           WHERE m.index_name = 'Nasdaq-100' AND m.known_on =
+                             (SELECT max(known_on) FROM index_members WHERE index_name = 'Nasdaq-100')""").fetchall()
+                    if not rows:
+                        raise ToolError("no --symbols and no Nasdaq-100 list; run `ra load nasdaq100` first")
+                    return [r[0] for r in rows]
+
                 jobs = {
                     "nse-equities": lambda: ingest.ingest_nse_equities(con, a.start, a.end),
                     "nse-indices": lambda: ingest.ingest_nse_indices(con, a.start, a.end),
                     "nifty500": lambda: ingest.ingest_nifty500(con),
                     "fx": lambda: ingest.ingest_fx(con),
+                    "us-reference": lambda: ingest.ingest_us_reference(con, include_delisted=not a.active_only),
+                    "us-equities": lambda: ingest.ingest_us_equities(con, a.start, a.end),
+                    "nasdaq100": lambda: ingest.ingest_nasdaq100(con),
+                    "us-filings": lambda: ingest.ingest_us_filings(con, filings_symbols()),
                 }
-                for name in (list(jobs) if a.job == "all" else [a.job]):
+                groups = {"all": ["nse-equities", "nse-indices", "nifty500", "fx"],
+                          "us-all": ["us-reference", "us-equities", "nasdaq100", "us-filings", "fx"]}
+                for name in groups.get(a.job, [a.job]):
                     print(jobs[name]().summary())
             else:
                 res = checks.run_checks(con)
@@ -87,17 +119,31 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         con = db.connect_readonly(a.db)
         if a.cmd == "tool" and a.tool == "price_stats":
-            _print(price_stats(con, a.symbol, a.start, a.end, benchmark=a.benchmark, as_of=a.as_of))
+            _print(price_stats(con, a.symbol, a.start, a.end, exchange=a.exchange, benchmark=a.benchmark,
+                               as_of=a.as_of))
         elif a.cmd == "tool" and a.tool == "event_study":
-            _print(event_study(con, a.symbol, a.events.split(","), pre=a.pre, post=a.post,
+            if a.from_filings:
+                form, _, item = a.from_filings.partition(":")
+                f = filings(con, a.symbol, forms=[form], items=[item] if item else None, as_of=a.as_of)
+                events = [r["event"] for r in f["filings"]]
+                exchange = "US"
+            elif a.events:
+                events, exchange = a.events.split(","), a.exchange
+            else:
+                raise ToolError("pass --events or --from-filings")
+            _print(event_study(con, a.symbol, events, exchange=exchange, pre=a.pre, post=a.post,
                                estimation_window=a.estimation_window, after_close=a.after_close,
                                benchmark=a.benchmark, as_of=a.as_of))
+        elif a.cmd == "tool" and a.tool == "filings":
+            _print(filings(con, a.symbol, forms=a.forms.split(",") if a.forms else None,
+                           items=a.items.split(",") if a.items else None, start=a.start, end=a.end,
+                           as_of=a.as_of))
         elif a.cmd == "sql":
             _print(run_sql(con, a.query))
         elif a.cmd == "catalog":
             _print(catalog_search(con, a.query))
         return 0
-    except ToolError as e:
+    except (ToolError, RuntimeError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
 

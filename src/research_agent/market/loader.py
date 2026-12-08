@@ -20,7 +20,7 @@ from research_agent.db import run, run_many, utcnow
 
 # Columns every adapter must produce for end-of-day equity prices.
 EQUITY_EOD_COLUMNS = [
-    "isin", "symbol", "name", "series", "trade_date", "open", "high", "low", "close",
+    "key", "key_type", "symbol", "name", "series", "trade_date", "open", "high", "low", "close",
     "prev_close", "volume", "turnover", "trades", "currency",
 ]
 VALUE_COLUMNS = ["series", "open", "high", "low", "close", "prev_close", "volume", "turnover", "trades"]
@@ -71,9 +71,11 @@ def finish_load(con: duckdb.DuckDBPyConnection, res: LoadResult, status: str = "
 def validate_eod(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Split rows into (good, rejected). Basic sanity only; outliers are flagged by checks."""
     tol = 1e-6
+    key = df["key"].astype(str)
     bad = (
         df["close"].isna() | (df["close"] <= 0)
-        | df["isin"].isna() | (df["isin"].astype(str).str.len() != 12)
+        | df["key"].isna() | (key.str.len() == 0)
+        | ((df["key_type"] == "ISIN") & (key.str.len() != 12))
         | (df["high"].notna() & df["low"].notna() & (df["high"] + tol < df["low"]))
         | (df["high"].notna() & (df["close"] > df["high"] + tol))
         | (df["low"].notna() & (df["close"] + tol < df["low"]))
@@ -82,54 +84,78 @@ def validate_eod(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     return df[~bad].copy(), df[bad].copy()
 
 
+def with_keys(df: pd.DataFrame) -> pd.DataFrame:
+    """Adapters give each row a stable key: NSE uses ISIN; US uses the composite FIGI, which
+    survives ticker changes. Older adapter output with only `isin` is accepted too."""
+    if "key" not in df.columns:
+        df = df.assign(key=df["isin"], key_type="ISIN")
+    if "key_type" not in df.columns:
+        df = df.assign(key_type="ISIN")
+    return df
+
+
+# Extra identifier columns an adapter may supply; stored in security_ids under these types.
+EXTRA_ID_COLUMNS = {"cik": "CIK", "figi": "FIGI", "venue": "VENUE"}
+
+
 # ---------------------------------------------------------------------------- securities
 
 def resolve_securities(con: duckdb.DuckDBPyConnection, df: pd.DataFrame, exchange: str) -> pd.Series:
-    """Map each row's (isin, symbol) to an internal security_id, creating securities as needed.
+    """Map each row's (key, symbol) to an internal security_id, creating securities as needed.
 
-    Matching order: known ISIN; else the same exchange symbol seen recently under an ISIN
-    that is absent on this date (an ISIN change, common on face-value splits); else new.
-    Returns a Series of security_id aligned with df.index and updates security_ids.
+    Matching order: known key; else, for ISIN keys only, the same exchange symbol seen
+    recently under an ISIN that is absent on this date (an ISIN change, common on NSE
+    face-value splits); else new. US tickers are reused by unrelated companies, so a
+    symbol alone never links two US keys. Returns security_ids aligned with df.index.
     """
-    isin_map: dict[str, int] = dict(con.execute(
-        "SELECT value, security_id FROM security_ids WHERE id_type = 'ISIN'").fetchall())
+    df = with_keys(df)
+    key_map: dict[tuple[str, str], int] = {
+        (t, v): sid for t, v, sid in con.execute(
+            "SELECT id_type, value, security_id FROM security_ids").fetchall()}
     sym_rows = con.execute(
         "SELECT value, security_id, last_seen FROM security_ids WHERE id_type = ? ORDER BY last_seen",
         [exchange]).fetchall()
     sym_map: dict[str, tuple[int, date]] = {s: (sid, ls) for s, sid, ls in sym_rows}
     next_id = (con.execute("SELECT coalesce(max(security_id), 0) FROM securities").fetchall()[0][0]) + 1
 
-    # sid -> ISINs, to tell whether a symbol's old ISIN still trades on this date
-    sid_isins: dict[int, set[str]] = {}
-    for isin, sid in isin_map.items():
-        sid_isins.setdefault(sid, set()).add(isin)
+    sid_keys: dict[int, set[tuple[str, str]]] = {}
+    for k, sid in key_map.items():
+        sid_keys.setdefault(sid, set()).add(k)
 
     new_securities: list[tuple[int, str]] = []
     ids_seen: dict[tuple[int, str, str], list[date]] = {}
     out = pd.Series(index=df.index, dtype="Int64")
+    extras = [(c, t) for c, t in EXTRA_ID_COLUMNS.items() if c in df.columns]
+
+    def seen(sid, id_type, value, d):
+        e = ids_seen.setdefault((sid, id_type, value), [d, d])
+        e[0], e[1] = min(e[0], d), max(e[1], d)
 
     for trade_date, day in df.sort_values("trade_date").groupby("trade_date", sort=True):
-        isins_today = set(day["isin"])
+        keys_today = set(zip(day["key_type"], day["key"]))
         for idx, row in day.iterrows():
-            isin, sym = row["isin"], row["symbol"]
-            sid = isin_map.get(isin)
-            if sid is None and sym in sym_map:
+            k = (row["key_type"], row["key"])
+            sym = row["symbol"]
+            sid = key_map.get(k)
+            if sid is None and k[0] == "ISIN" and sym in sym_map:
                 cand, last_seen = sym_map[sym]
                 gap = (trade_date - last_seen).days
-                if 0 < gap <= ISIN_CHANGE_MAX_GAP_DAYS and not (sid_isins.get(cand, set()) & isins_today):
+                if 0 < gap <= ISIN_CHANGE_MAX_GAP_DAYS and not (sid_keys.get(cand, set()) & keys_today):
                     sid = cand
             if sid is None:
                 sid = next_id
                 next_id += 1
                 new_securities.append((sid, row.get("name") or sym))
-            isin_map[isin] = sid
-            sid_isins.setdefault(sid, set()).add(isin)
+            key_map[k] = sid
+            sid_keys.setdefault(sid, set()).add(k)
             sym_map[sym] = (sid, trade_date)
             out.at[idx] = sid
-            for key in ((sid, "ISIN", isin), (sid, exchange, sym)):
-                d = ids_seen.setdefault(key, [trade_date, trade_date])
-                d[0] = min(d[0], trade_date)
-                d[1] = max(d[1], trade_date)
+            seen(sid, k[0], k[1], trade_date)
+            seen(sid, exchange, sym, trade_date)
+            for col, id_type in extras:
+                v = row.get(col)
+                if v is not None and not (isinstance(v, float) and np.isnan(v)) and str(v) != "" and (id_type, str(v)) != k:
+                    seen(sid, id_type, str(v), trade_date)
 
     now = utcnow()
     if new_securities:
@@ -175,12 +201,14 @@ def load_equity_eod(
     First versions get that time as known_on (so backfills are usable in backtests);
     corrections get the load time.
     """
+    df = with_keys(df)
     missing = set(EQUITY_EOD_COLUMNS) - set(df.columns)
     if missing:
         raise ValueError(f"adapter output missing columns: {sorted(missing)}")
     if df.empty:
         return
-    df = df[EQUITY_EOD_COLUMNS].copy()
+    keep = EQUITY_EOD_COLUMNS + [c for c in EXTRA_ID_COLUMNS if c in df.columns]
+    df = df[keep].copy()
     df["trade_date"] = pd.to_datetime(df["trade_date"]).dt.date
     res.rows_in += len(df)
 
@@ -293,26 +321,34 @@ def load_fx(con, df: pd.DataFrame, pair: str, source: str, res: LoadResult, publ
 
 
 def load_index_members(con, df: pd.DataFrame, index_name: str, exchange: str, res: LoadResult) -> None:
-    """Snapshot of constituents. df columns: isin, symbol, name, industry."""
+    """Snapshot of constituents. df columns: key, key_type (or isin), symbol, name, industry.
+    Members are matched by key, else by the exchange symbol currently in use."""
+    df = with_keys(df).reset_index(drop=True)
     res.rows_in += len(df)
-    isin_map = dict(con.execute(
-        "SELECT value, security_id FROM security_ids WHERE id_type = 'ISIN'").fetchall())
+    key_map = {(t, v): sid for t, v, sid in con.execute(
+        "SELECT id_type, value, security_id FROM security_ids").fetchall()}
+    sym_map = {v: sid for v, sid in con.execute(
+        "SELECT value, security_id FROM security_ids WHERE id_type = ? ORDER BY last_seen", [exchange]).fetchall()}
+    sids: list[int | None] = []
+    for r in df.itertuples():
+        sids.append(key_map.get((r.key_type, r.key)) or sym_map.get(r.symbol))
+    df["security_id"] = sids
+    unknown = df[df["security_id"].isna()]
     now = utcnow()
-    unknown = df[~df["isin"].isin(isin_map.keys())]
     if len(unknown):
-        tmp = unknown.assign(series="EQ", trade_date=now.date())
-        sids = resolve_securities(con, tmp, exchange)
-        for isin, sid in zip(unknown["isin"], sids):
-            isin_map[isin] = int(sid)
+        tmp = unknown.assign(series=None, trade_date=now.date())
+        new = resolve_securities(con, tmp, exchange)
+        df.loc[unknown.index, "security_id"] = new.values
         res.messages.append(f"{len(unknown)} members not yet in price history were added to the master")
+    df["security_id"] = df["security_id"].astype(int)
     latest = set(con.execute(
         """SELECT security_id FROM index_members WHERE index_name = ?
            AND known_on = (SELECT max(known_on) FROM index_members WHERE index_name = ?)""",
         [index_name, index_name]).fetchall())
-    current = {(isin_map[i],) for i in df["isin"]}
+    current = {(int(x),) for x in df["security_id"]}
     if current == latest:
         res.messages.append("membership unchanged")
         return
     run_many(con, "INSERT INTO index_members VALUES (?, ?, ?, ?)",
-                    [(index_name, isin_map[r.isin], r.industry, now) for r in df.itertuples()])
+             [(index_name, int(r.security_id), getattr(r, "industry", None), now) for r in df.itertuples()])
     res.rows_new += len(df)

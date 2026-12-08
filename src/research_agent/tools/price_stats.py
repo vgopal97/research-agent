@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 
 from research_agent.tools.common import (BENCHMARKS, CURRENCIES, TRADING_DAYS_PER_YEAR, ToolError,
-                                         index_series, price_series, resolve, rnd, to_asof, to_date,
+                                         benchmark_series, price_series, resolve, rnd, to_asof, to_date,
                                          trading_days)
 
 
@@ -65,7 +65,7 @@ def price_stats(con, symbol: str, start, end, exchange: str = "NSE", benchmark: 
 
     bench = benchmark or BENCHMARKS.get(exchange)
     if bench:
-        b = index_series(con, bench, start, end, asof)
+        b = benchmark_series(con, exchange, bench, start, end, asof)
         common = close.index.intersection(b.index)
         if len(common) >= 2:
             b = b.loc[common]

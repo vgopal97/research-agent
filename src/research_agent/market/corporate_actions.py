@@ -17,10 +17,11 @@ from datetime import date, datetime, timedelta
 import numpy as np
 import pandas as pd
 
+from research_agent import markets
 from research_agent.db import run_many, utcnow
 
 # Preference when several sources give a factor for the same ex-date (lower wins).
-SOURCE_RANK = {"manual": 0, "nse_bc": 1, "demerger": 2, "gap_inferred": 3}
+SOURCE_RANK = {"manual": 0, "nse_bc": 1, "massive": 1, "demerger": 2, "gap_inferred": 3}
 
 # Ratios that splits, bonuses and consolidations actually produce in practice.
 COMMON_FACTORS = sorted({1 / 10, 1 / 5, 1 / 4, 1 / 3, 2 / 5, 1 / 2, 3 / 5, 2 / 3, 3 / 4, 2.0, 5.0, 10.0})
@@ -111,6 +112,43 @@ def load_corporate_actions(con, df: pd.DataFrame, exchange: str, res, known_on: 
     res.ca_unknown_symbols = getattr(res, "ca_unknown_symbols", 0) + unknown
 
 
+def load_parsed_actions(con, df: pd.DataFrame, exchange: str, res, publish_time) -> None:
+    """Actions an adapter already classified (symbol, ex_date, record_date, purpose,
+    action_type, factor, amount, optional declared). known_on: the declaration date when
+    given, otherwise the evening before the ex-date (vendors list splits in advance)."""
+    if df.empty:
+        return
+    sym = con.execute(
+        "SELECT value, security_id, first_seen, last_seen FROM security_ids WHERE id_type = ?", [exchange]).df()
+    existing = {(int(a), pd.Timestamp(b).date(), c) for a, b, c in con.execute(
+        "SELECT security_id, ex_date, purpose FROM corporate_actions WHERE exchange = ?", [exchange]).fetchall()}
+    rows, unknown = [], 0
+    for r in df.itertuples(index=False):
+        cands = sym[sym["value"] == r.symbol]
+        if cands.empty:
+            unknown += 1
+            continue
+        # The listing whose seen-range covers the ex-date, else the most recent.
+        cover = cands[(cands["first_seen"] <= pd.Timestamp(r.ex_date)) & (cands["last_seen"] >= pd.Timestamp(r.ex_date) - pd.Timedelta(days=10))]
+        sid = int((cover if len(cover) else cands).sort_values("last_seen").iloc[-1]["security_id"])
+        key = (sid, r.ex_date, r.purpose)
+        if key in existing:
+            continue
+        existing.add(key)
+        declared = getattr(r, "declared", None)
+        if declared is not None and not pd.isna(declared):
+            known_on = publish_time(declared)
+        else:
+            known_on = publish_time(r.ex_date - timedelta(days=1))
+        rows.append((sid, exchange, r.ex_date, r.record_date if not pd.isna(r.record_date) else None,
+                     r.action_type, None if pd.isna(r.factor) else float(r.factor),
+                     None if pd.isna(r.amount) else float(r.amount), r.purpose, known_on, res.load_id))
+        res.rows_new += 1
+    run_many(con, "INSERT INTO corporate_actions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+    res.rows_in += len(df)
+    res.ca_unknown_symbols = getattr(res, "ca_unknown_symbols", 0) + unknown
+
+
 def snap_factor(ratio: float, tol: float) -> float | None:
     if not ratio or ratio <= 0 or not math.isfinite(ratio):
         return None
@@ -138,6 +176,8 @@ def confirmed_by_prices(factor: float, gap) -> bool:
 def derive_adjustments(con, exchange: str, dmin: date, dmax: date, res, publish_time) -> None:
     """Write price_adjustments for ex-dates in [dmin, dmax] from corporate actions, then
     infer factors for large unexplained gaps. Safe to re-run."""
+    listed = markets.get(exchange)["listed_source"]
+    infer = markets.get(exchange)["infer_gaps"]
     now = utcnow()
     existing = con.execute(
         "SELECT security_id, ex_date, source, factor FROM price_adjustments WHERE exchange = ?", [exchange]).fetchall()
@@ -168,9 +208,9 @@ def derive_adjustments(con, exchange: str, dmin: date, dmax: date, res, publish_
             res.unconfirmed_actions = getattr(res, "unconfirmed_actions", 0) + 1
             continue
         ca_keys.add(key)
-        prev = have.get(key + ("nse_bc",))
+        prev = have.get(key + (listed,))
         if prev is None or not np.isclose(prev, factor, rtol=1e-9):
-            rows.append((key[0], exchange, key[1], float(factor), "nse_bc", known_on if prev is None else now))
+            rows.append((key[0], exchange, key[1], float(factor), listed, known_on if prev is None else now))
 
     # 2. Inferred from gaps where no corporate action explains them.
     px = con.execute(
@@ -182,6 +222,12 @@ def derive_adjustments(con, exchange: str, dmin: date, dmax: date, res, publish_
            WHERE trade_date >= ? AND last_close > 0
              AND (abs(ln(open / last_close)) > ? OR abs(ln(close / last_close)) > ?)""",
         [exchange, dmin - timedelta(days=40), dmax, dmin, INFER_MIN_LOG_MOVE, INFER_MIN_LOG_MOVE]).df()
+    if not px.empty and not infer:
+        # Markets without gap inference still get demerger factors from the ex-date open.
+        dem = {(int(sid), pd.Timestamp(d).date()) for sid, d in con.execute(
+            "SELECT security_id, ex_date FROM corporate_actions WHERE exchange = ? AND action_type = 'DEMERGER'",
+            [exchange]).fetchall()}
+        px = px[[(int(a), pd.Timestamp(b).date()) in dem for a, b in zip(px["security_id"], px["trade_date"])]]
     if not px.empty:
         tdays = {pd.Timestamp(d).date() for (d,) in con.execute(
             "SELECT trade_date FROM trading_days WHERE exchange = ?", [exchange]).fetchall()}

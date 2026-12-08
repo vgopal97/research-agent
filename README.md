@@ -21,7 +21,11 @@ from model arithmetic); **nothing runs continuously**; **the admin sets rules on
 | USD/INR from FRED (DEXINUS) | done |
 | Tools: `price_stats`, `event_study`, read-only `sql`, `catalog_search` | done |
 | Data checks after loads | done |
-| US adapter (EDGAR + a price API), Postgres topic state, research engine, email | later milestones |
+| US adapter: Massive daily summary (all US stocks and ETFs per call), splits, dividends | done |
+| US identity: composite FIGI keys (survive ticker changes; reused tickers stay separate), CIK | done |
+| SEC EDGAR filings with acceptance times; `filings` tool; after-close events roll to next session | done |
+| Benchmarks: Nifty 50 (NSE), QQQ / SPY / sector ETFs (US); Nasdaq-100 membership | done |
+| Postgres topic state, research engine, email | later milestones |
 
 ## Quick start
 
@@ -50,6 +54,29 @@ uv sync
 ```
 
 `PYTHONPATH=src uv run --no-sync ra ...` also works as a stopgap.
+
+### US (Nasdaq / NYSE)
+
+Needs two settings (put them in your shell profile, not in the repo):
+
+```bash
+export MASSIVE_API_KEY=...                         # free "Stocks Basic" key from massive.com
+export SEC_USER_AGENT="research-agent you@example.com"   # SEC requires a contact email
+```
+
+```bash
+uv run ra load us-reference                        # ticker list incl. delisted (~1-2 min per 5 pages)
+uv run ra -v load us-equities --start 2025-06-02 --end 2025-12-05   # one call per day, 5 calls/min
+uv run ra load nasdaq100
+uv run ra load us-filings                          # Nasdaq-100 members, or --symbols NVDA,AAPL
+uv run ra tool price_stats NVDA --exchange US --start 2025-06-02 --end 2025-12-05
+uv run ra tool filings NVDA --forms 8-K --items 2.02
+uv run ra tool event_study NVDA --from-filings 8-K:2.02 --estimation-window 60
+```
+
+The free plan allows 5 calls a minute, so a 6-month US backfill (about 130 days) takes about
+27 minutes. Splits and dividends are applied from Massive's lists; unlike NSE there is no gap
+inference, because US stocks have no price bands and 50% news moves are real.
 
 The database lives at `data/market.duckdb` (override with `--db` or `RA_DB`).
 A full year of NSE bhavcopies is about 250 requests; the client waits between requests.

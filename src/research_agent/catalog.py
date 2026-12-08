@@ -122,6 +122,43 @@ ENTRIES = [
 ]
 
 
+ENTRIES += [
+    {
+        "dataset": "us_tickers",
+        "description": "US ticker reference: company name, type (CS common stock, ADRC ADR, ETF), primary "
+                       "exchange (XNAS Nasdaq, XNYS NYSE, ARCX), CIK and FIGI, including delisted tickers.",
+        "synonyms": "nasdaq nyse listing ticker reference adr etf common stock delisted cik figi us universe",
+        "columns": "ticker, name, primary_exchange, type, cik, composite_figi, share_class_figi, active, "
+                   "delisted_utc, currency_name, known_on",
+        "grain": "one row per ticker listing (snapshot)",
+        "source": "Massive (formerly Polygon.io) reference tickers",
+        "markets": "US",
+    },
+    {
+        "dataset": "filings",
+        "description": "SEC EDGAR filings for US companies: form type (8-K, 10-Q, 10-K, 4 insider trades, "
+                       "13F), filing date, acceptance time in UTC, period, and 8-K item numbers (2.02 = "
+                       "results of operations / earnings release). Use as event dates.",
+        "synonyms": "sec edgar 8-k 10-q 10-k earnings release results announcement insider form 4 "
+                    "13f institutional holdings filing events us",
+        "columns": "accession, security_id, cik, form, filing_date, accepted_at, report_date, items, "
+                   "primary_doc, known_on",
+        "grain": "one row per filing",
+        "source": "SEC EDGAR submissions API",
+        "markets": "US",
+    },
+]
+for _e in ENTRIES:
+    if _e["dataset"] in ("prices_daily", "price_adjustments", "corporate_actions", "trading_days", "index_members"):
+        _e["markets"] = "NSE, US"
+        if _e["dataset"] == "prices_daily":
+            _e["source"] = "NSE CM bhavcopy; US: Massive daily market summary (unadjusted, USD)"
+            _e["synonyms"] += " nasdaq nyse us stocks etf qqq spy"
+        if _e["dataset"] == "index_members":
+            _e["description"] += " Also Nasdaq-100 membership for US."
+            _e["synonyms"] += " nasdaq 100 ndx"
+
+
 def seed_catalog(con: duckdb.DuckDBPyConnection) -> None:
     for e in ENTRIES:
         run(con, 

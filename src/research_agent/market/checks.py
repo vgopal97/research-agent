@@ -35,11 +35,11 @@ def run_checks(con, exchange: str = "NSE") -> list[dict]:
                  LEFT JOIN security_ids i ON i.security_id = a.security_id AND i.id_type = ?
                  WHERE abs(adj_move) > 0.4 ORDER BY abs(adj_move) DESC""")
     check("exchange-listed factors that disagree with the price gap by over 15%",
-          big_moves + "SELECT count(*) FROM a WHERE source = 'nse_bc' AND abs(adj_move) > 0.15", [exchange, exchange],
+          big_moves + "SELECT count(*) FROM a WHERE source IN ('nse_bc', 'massive') AND abs(adj_move) > 0.15", [exchange, exchange],
           detail_sql=big_moves + """SELECT i.value AS symbol, a.trade_date, a.last_close, a.close,
                  round(a.factor, 4), round(a.close / a.last_close, 4) AS raw_ratio, round(a.adj_move, 3) FROM a
                  LEFT JOIN security_ids i ON i.security_id = a.security_id AND i.id_type = ?
-                 WHERE a.source = 'nse_bc' AND abs(adj_move) > 0.15 ORDER BY abs(adj_move) DESC""")
+                 WHERE a.source IN ('nse_bc', 'massive') AND abs(adj_move) > 0.15 ORDER BY abs(adj_move) DESC""")
     check("factors inferred from price gaps only (review)",
           "SELECT count(*) FROM price_adjustments_latest WHERE exchange = ? AND source = 'gap_inferred'",
           [exchange], threshold=10**9,
