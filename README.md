@@ -30,6 +30,20 @@ from model arithmetic); **nothing runs continuously**; **the admin sets rules on
 | Email: drops to stakeholders, plan approval, reply router with loop guards (Gmail SMTP + IMAP) | done |
 | Scheduler, telemetry, data agent, sandbox | later milestones |
 
+## Settings
+
+All keys and settings live in a project file, `.env`, in the repo folder. It is gitignored
+and loaded automatically by `ra` (shell variables, if set, take precedence):
+
+```bash
+cp .env.example .env     # every key is listed there with a comment
+chmod 600 .env           # readable only by you; `ra` warns otherwise
+```
+
+The `export ...` lines below show the same keys; put them in `.env` without `export`.
+`UV_PROJECT_ENVIRONMENT` is the one exception: uv reads it before `ra` starts, so it stays
+in the shell (or prefix commands with it).
+
 ## Quick start
 
 ```bash
@@ -175,7 +189,7 @@ are costed at a deliberately high $10 / $50, so budgets stop early rather than l
 ## Email
 
 The agent uses its own mailbox over SMTP + IMAP (a dedicated Gmail account with an app
-password works; no domain or public URL needed). Set in `~/.zshrc`, never in the repo:
+password works; no domain or public URL needed). Set in `.env` (see Settings):
 
 ```bash
 export RA_MAIL_ADDRESS=name.research@gmail.com
