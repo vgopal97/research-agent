@@ -140,3 +140,32 @@ class WorkerBudget:
     def wrap_up(self) -> bool:
         return (self.turns >= 0.8 * self.max_turns or self.tool_calls >= 0.8 * self.max_tool_calls
                 or self.tokens >= 0.8 * self.max_tokens or self.elapsed() >= 0.8 * self.time_limit.total_seconds())
+
+
+@dataclass
+class UsageBudget:
+    """Budget for model calls outside a drop (reply router, plan revisions): the topic must
+    be active and the global daily cap not reached; spend is recorded in llm_usage."""
+    store: Store
+    topic_id: int | None
+    gs: GlobalSettings
+    tokens: int = 0
+    cost: float = 0.0
+    calls: int = 0
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def check(self, role: str = "") -> None:
+        if self.topic_id is not None and not self.store.can_run(self.topic_id):
+            raise BudgetStop("topic is no longer active (paused, closed or archived by the admin)")
+        day = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+        if self.store.spend_since(day) >= self.gs.global_daily_budget_usd:
+            raise BudgetStop(f"global daily budget reached (${self.gs.global_daily_budget_usd:.2f})")
+
+    def add(self, model: str, usage, role: str = "router") -> tuple[int, float]:
+        t, c = call_tokens(usage), call_cost(model, usage)
+        with self.lock:
+            self.tokens += t
+            self.cost += c
+            self.calls += 1
+        self.store.record_llm_usage(self.topic_id, role, model, t, c)
+        return t, c

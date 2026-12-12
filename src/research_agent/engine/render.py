@@ -82,7 +82,7 @@ Bracketed references like [E12] point to the stored tool output behind each figu
 {% if unverified %}<br><span style="color:#b45309;">⚠ marks a statement with a number the verifier could not trace to a tool output.</span>{% endif %}</p>
 <p style="font-size:11px;color:#a8a29e;line-height:1.5;margin:12px 0 0;">{{ disclaimer }}</p>
 
-{% if admin %}
+{% if admin %}<!--ADMIN-->
 <div style="margin-top:28px;padding-top:12px;border-top:2px dashed #d6d3d1;font-size:12px;color:#57534e;">
 <p style="margin:0 0 6px;"><b>Admin notes</b> (not sent to stakeholders) · cost ${{ '%.2f' % cost }} · {{ '{:,}'.format(tokens) }} tokens · {{ calls }} model calls</p>
 <p style="margin:0 0 4px;"><b>Quality gates</b></p>
@@ -92,7 +92,7 @@ Bracketed references like [E12] point to the stored tool output behind each figu
 {% if unverified %}<p style="margin:0 0 4px;"><b>Untraced numbers</b></p>
 <ul style="margin:0;padding-left:18px;">{% for u in unverified %}<li>{{ u.where }}: {{ u.text }}</li>{% endfor %}</ul>{% endif %}
 </div>
-{% endif %}
+<!--/ADMIN-->{% endif %}
 </div></body></html>
 """
 
@@ -128,3 +128,10 @@ def render_html(run, admin: bool = True) -> str:
         data_as_of=run.ctx.get("data_as_of", {}), unverified=run.unverified, gates=run.gates,
         plan=run.plan, worker_note=worker_note, admin=admin, cost=b.cost, tokens=b.tokens, calls=b.calls,
         disclaimer=DISCLAIMER, pct=lambda p: f"{p:.0%}", flag=flag, cite=cite)
+
+
+def strip_admin(html: str) -> str:
+    """The stakeholder copy: drops the admin notes block."""
+    import re
+
+    return re.sub(r"<!--ADMIN-->.*?<!--/ADMIN-->", "", html, flags=re.S)

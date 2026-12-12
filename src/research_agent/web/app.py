@@ -298,7 +298,25 @@ def create_app(store: Store, password: str, market_db: str | Path | None = None)
             d = store.get_drop(tid, did)
         except StateError:
             raise HTTPException(404, "no such drop") from None
-        return render(request, "drop.html", t=t, d=d)
+        plan = None
+        if d["status"] in ("awaiting_approval", "approved", "running", "done"):
+            import json as _json
+
+            plans = [e for e in store.evidence(tid, drop_id=did) if e["source_type"] == "plan"]
+            plan = _json.loads(plans[-1]["content"]) if plans else None
+        return render(request, "drop.html", t=t, d=d, plan=plan)
+
+    @app.post("/topics/{tid}/drops/{did}/plan")
+    async def decide_plan(request: Request, tid: int, did: int, _=Depends(admin)):
+        form = await request.form()
+        approve = form.get("decision") == "approve"
+        try:
+            store.decide_plan(tid, did, approve=approve, note=(form.get("note") or "").strip(), actor="admin")
+        except StateError as e:
+            return back(f"/topics/{tid}/drops/{did}", err=str(e))
+        return back(f"/topics/{tid}/drops/{did}",
+                    msg="Plan approved. The drop runs when the scheduler next picks it up." if approve
+                    else "Plan rejected; the drop is cancelled.")
 
     @app.post("/topics/{tid}/stakeholders")
     async def add_stakeholder(request: Request, tid: int, _=Depends(admin)):

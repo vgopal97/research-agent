@@ -79,6 +79,13 @@ def main(argv: list[str] | None = None) -> int:
     dr.add_argument("--state-db", help="topic state database (default: $RA_STATE_DB or data/state.sqlite)")
     dr.add_argument("--out", type=Path, default=Path("data/drops"), help="folder for the rendered HTML")
     dr.add_argument("--as-of", help="research as of this date (backtests); default now")
+    dr.add_argument("--no-email", action="store_true", help="don't email the drop or plan even if mail is set up")
+
+    ml = sub.add_parser("mail", help="email: test the mailbox, read and answer replies, resend a drop")
+    ml.add_argument("action", choices=["test", "poll", "send-drop"])
+    ml.add_argument("--topic", type=int)
+    ml.add_argument("--drop", type=int)
+    ml.add_argument("--state-db", help="topic state database (default: $RA_STATE_DB or data/state.sqlite)")
 
     w = sub.add_parser("web", help="admin dashboard for research topics (localhost)")
     w.add_argument("--state-db", default=None, help="topic state DB: SQLite path or SQLAlchemy URL "
@@ -93,6 +100,8 @@ def main(argv: list[str] | None = None) -> int:
         return _web(a)
     if a.cmd == "drop":
         return _drop(a)
+    if a.cmd == "mail":
+        return _mail(a)
 
     try:
         if a.cmd in ("init", "load", "check"):
@@ -191,10 +200,51 @@ if __name__ == "__main__":
     sys.exit(main())
 
 
+def _mail_setup(required: bool):
+    """(MailConfig, transport) or (None, None) when mail isn't configured and not required."""
+    from research_agent.mail.config import MailConfig, MailConfigError
+    from research_agent.mail.transport import SmtpImapTransport
+
+    try:
+        cfg = MailConfig.from_env()
+    except MailConfigError as e:
+        if required:
+            raise
+        print(f"note: {e}; drops are saved but not emailed")
+        return None, None
+    return cfg, SmtpImapTransport(cfg)
+
+
+def _approve_timed_out(store) -> list[tuple[int, int]]:
+    """Awaiting plans past the topic's approval timeout proceed (design doc: proceed after 24h)."""
+    from datetime import timedelta
+
+    from research_agent.state.store import utcnow
+
+    out = []
+    for t in store.list_topics():
+        hours = t["config"]["approval_timeout_hours"]
+        for d in store.drops(t["topic_id"]):
+            if d["status"] != "awaiting_approval":
+                continue
+            plans = [e for e in store.evidence(t["topic_id"], drop_id=d["drop_id"]) if e["source_type"] == "plan"]
+            if plans and utcnow() - plans[-1]["created_at"] >= timedelta(hours=hours):
+                store.decide_plan(t["topic_id"], d["drop_id"], approve=True, actor="scheduler",
+                                  note="")
+                store.log(t["topic_id"], "scheduler", "plan_timeout",
+                          f"drop {d['drop_id']}: no reply in {hours}h, proceeding")
+                out.append((t["topic_id"], d["drop_id"]))
+    return out
+
+
 def _drop(a) -> int:
     from research_agent.engine.budget import DropBudget
     from research_agent.engine.drop import run_drop
     from research_agent.engine.llm import LLM, models_from_env
+    from research_agent.mail.config import MailConfigError
+    from research_agent.mail.service import send_drop, send_plan
+    from research_agent.mail.transport import TransportError
+    from research_agent.state.config import TopicConfig
     from research_agent.state.store import DEFAULT_STATE_DB, StateError, Store, make_engine
 
     store = Store(make_engine(a.state_db or DEFAULT_STATE_DB))
@@ -206,17 +256,19 @@ def _drop(a) -> int:
         if a.topic is None:
             print("--topic is required for `ra drop run`", file=sys.stderr)
             return 2
-        pending = [d for d in store.drops(a.topic) if d["status"] == "pending"]
+        open_ = [d for d in store.drops(a.topic) if d["status"] in ("pending", "approved")]
         try:
-            did = pending[-1]["drop_id"] if pending else store.request_drop(a.topic, trigger="admin", actor="cli")
+            did = open_[-1]["drop_id"] if open_ else store.request_drop(a.topic, trigger="admin", actor="cli")
         except StateError as e:
             print(f"error: {e}", file=sys.stderr)
             return 1
         todo.append((a.topic, did))
     else:
+        _approve_timed_out(store)
         for t in store.list_topics():
             if store.can_run(t["topic_id"]):
-                todo += [(t["topic_id"], d["drop_id"]) for d in store.drops(t["topic_id"]) if d["status"] == "pending"]
+                todo += [(t["topic_id"], d["drop_id"]) for d in store.drops(t["topic_id"])
+                         if d["status"] in ("pending", "approved")]
     if not todo:
         print("no pending drops")
         return 0
@@ -225,13 +277,16 @@ def _drop(a) -> int:
     except Exception as e:  # noqa: BLE001 - bad RA_*_MODEL value
         print(f"error: {e}", file=sys.stderr)
         return 2
+    try:
+        mcfg, tr = (None, None) if a.no_email else _mail_setup(required=False)
+    except MailConfigError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
     print("models: " + ", ".join(f"{role} {spec}" for role, spec in models.items()))
     con = db.connect_readonly(a.db)
     rc = 0
     for tid, did in todo:
         t = store.get_topic(tid)
-        from research_agent.state.config import TopicConfig
-
         budget = DropBudget(store, tid, did, TopicConfig.model_validate(t["config"]), store.get_settings())
         llm = LLM(budget, models=models)
         print(f"topic {tid} drop {did}: running")
@@ -240,5 +295,53 @@ def _drop(a) -> int:
         print(f"topic {tid} drop {did}: {d['status']} · ${d['cost_usd']:.2f} · {d['tokens']:,} tokens"
               + (f" · {d['error']}" if d["error"] else "")
               + (f" · {a.out / f'topic{tid}-drop{did}.html'}" if d["status"] == "done" else ""))
-        rc = rc or (0 if d["status"] == "done" else 1)
+        try:
+            if d["status"] == "awaiting_approval":
+                if mcfg:
+                    send_plan(store, tr, mcfg, tid, did)
+                    print(f"  plan emailed to the admin for approval")
+                else:
+                    print(f"  plan waits for approval in the dashboard")
+            elif d["status"] == "done" and mcfg:
+                r = send_drop(store, tr, mcfg, tid, did)
+                print(f"  emailed to {len(r['sent'])} stakeholder(s) and the admin")
+        except TransportError as e:
+            print(f"  email failed: {e}", file=sys.stderr)
+            rc = 1
+        rc = rc or (0 if d["status"] in ("done", "awaiting_approval") else 1)
     return rc
+
+
+def _mail(a) -> int:
+    from research_agent.engine.budget import UsageBudget
+    from research_agent.engine.llm import LLM, models_from_env
+    from research_agent.mail import messages as M
+    from research_agent.mail.config import MailConfigError
+    from research_agent.mail.service import poll, send_drop
+    from research_agent.mail.transport import TransportError
+    from research_agent.state.store import DEFAULT_STATE_DB, StateError, Store, make_engine
+
+    store = Store(make_engine(a.state_db or DEFAULT_STATE_DB))
+    try:
+        cfg, tr = _mail_setup(required=True)
+        if a.action == "test":
+            tr.send(M.build(cfg, to=cfg.admin, subject="Research agent: test email",
+                            text="Mail is set up. Replies to this address are read by `ra mail poll`."))
+            print(f"test email sent to the admin address; reading the inbox: {len(tr.fetch_new())} unread")
+        elif a.action == "send-drop":
+            if a.topic is None or a.drop is None:
+                print("--topic and --drop are required", file=sys.stderr)
+                return 2
+            r = send_drop(store, tr, cfg, a.topic, a.drop)
+            print(f"sent to {len(r['sent'])}; already sent to {len(r['skipped'])}")
+        else:  # poll
+            models = models_from_env()
+            gs = store.get_settings()
+            res = poll(store, tr, cfg, lambda tid: LLM(UsageBudget(store, tid, gs), models=models))
+            for h in res.handled:
+                print(f"mail {h['mail_id']}: {h['status']}" + (f" ({h['detail']})" if h["detail"] else ""))
+            print(f"{len(res.handled)} message(s) handled")
+    except (MailConfigError, TransportError, StateError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    return 0

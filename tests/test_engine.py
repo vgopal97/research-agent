@@ -50,7 +50,7 @@ def make_topic(store, market_db, **cfg):
     assert not warn
     tid = store.create_topic(title="Alpha vs Beta", question="Does ALPHA keep beating BETA after results?",
                              markets=["NSE"], stocks=refs, stakeholders=[("Asha", "asha@example.com")],
-                             config=TopicConfig(**cfg), start=True)
+                             config=TopicConfig(**{"plan_approval_drops": 0, **cfg}), start=True)
     store.add_backlog(tid, "How volatile is ALPHA lately?", source="stakeholder")
     return tid
 
@@ -73,7 +73,7 @@ def resp(content, stop="end_turn", usage=None):
                  usage=Usage(u["input_tokens"], u["output_tokens"]), model="fake", provider="fake")
 
 
-FAKE_MODELS = {r: ModelSpec("fake", f"fake-{r}") for r in ("lead", "worker", "reviewer", "critic")}
+FAKE_MODELS = {r: ModelSpec("fake", f"fake-{r}") for r in ("lead", "worker", "reviewer", "critic", "router")}
 
 
 class FakeModel:
@@ -113,6 +113,9 @@ class FakeModel:
             if self.on_worker:
                 self.on_worker()
             return self.worker(messages)
+        if hasattr(self, "router") and messages and "<stakeholder_message>" in str(messages[0]["content"]):
+            self.log.append("router")
+            return resp([text(json.dumps(self.router(messages[0]["content"])))])
         raise AssertionError("unexpected call")
 
     def plan(self):
@@ -231,7 +234,7 @@ def test_drop_end_to_end(store, market_db, mkt, tmp_path):
     did, r = run(store, market_db, fake, tid)
     d = store.get_drop(tid, did)
     assert d["status"] == "done", d["error"]
-    assert fake.seen_models == {"fake-lead", "fake-worker", "fake-reviewer", "fake-critic"}
+    assert fake.seen_models == {"fake-lead", "fake-worker", "fake-reviewer", "fake-critic"}  # no router in a drop
     assert fake.log[:2] == ["plan", "review"] and fake.log.count("compose") == 2  # verifier forced one revision
     assert r.unverified == []
     html = d["email_html"]

@@ -8,7 +8,7 @@ design summary" doc.
 Principles: **code handles data, models handle judgement** (numbers come from tools, never
 from model arithmetic); **nothing runs continuously**; **the admin sets rules once**.
 
-## Status: milestone 2, first research drop
+## Status: milestone 3, email drops and replies
 
 | Piece | State |
 |---|---|
@@ -27,7 +27,8 @@ from model arithmetic); **nothing runs continuously**; **the admin sets rules on
 | Benchmarks: Nifty 50 (NSE), QQQ / SPY / sector ETFs (US); Nasdaq-100 membership | done |
 | Admin dashboard and topic state (SQLite now, Postgres later) | done |
 | Research engine: lead plans, workers test in parallel, ledger, critic, verifier, HTML drop | done |
-| Email gateway, reply router, scheduler, telemetry | later milestones |
+| Email: drops to stakeholders, plan approval, reply router with loop guards (Gmail SMTP + IMAP) | done |
+| Scheduler, telemetry, data agent, sandbox | later milestones |
 
 ## Quick start
 
@@ -171,6 +172,42 @@ Budgets need prices. Anthropic's are built in; add others (USD per million token
 output, cached input) with `RA_MODEL_PRICES='{"gpt-5.1": [1.25, 10, 0.125]}'`. Unknown models
 are costed at a deliberately high $10 / $50, so budgets stop early rather than late.
 
+## Email
+
+The agent uses its own mailbox over SMTP + IMAP (a dedicated Gmail account with an app
+password works; no domain or public URL needed). Set in `~/.zshrc`, never in the repo:
+
+```bash
+export RA_MAIL_ADDRESS=name.research@gmail.com
+export RA_MAIL_PASSWORD='app password'          # Google Account > Security > App passwords
+export RA_ADMIN_EMAIL=you@example.com           # plan approvals and admin copies
+# optional: RA_MAIL_NAME, RA_SMTP_HOST/PORT, RA_IMAP_HOST/PORT (other providers)
+```
+
+```bash
+uv run ra mail test          # sends a test email to the admin, checks the inbox
+uv run ra drop run --topic 1 # a finished drop is emailed; a plan needing approval goes to the admin
+uv run ra mail poll          # read replies: approvals, stakeholder questions, unsubscribes
+uv run ra drop run-pending   # runs approved drops; plans with no reply proceed after the timeout
+```
+
+- **Drops**: one email per stakeholder (nobody sees another's address), admin notes stripped,
+  a catch-up block for anyone who joined after earlier drops; the admin gets a copy with notes.
+- **Plan approval**: for the topic's first N drops (`plan_approval_drops`) the drop stops after
+  planning and emails the admin. Reply OK, NO, or comments (applied by the lead before the
+  workers start), or use the buttons on the drop's dashboard page. No answer within
+  `approval_timeout_hours`: it goes ahead.
+- **Replies**: matched to a session by In-Reply-To/References, then the `+s<token>` reply-to
+  address. Quoted history is stripped. A small model (`RA_ROUTER_MODEL`, default the worker
+  model) sorts each one: answer from stored evidence (numbers checked against the evidence; an
+  untraced number turns it into a backlog item instead), a gap (added to the backlog for the
+  next drop), or out of scope (polite reply, listed in the backlog as rejected for the admin).
+  "unsubscribe" / "subscribe" are handled in code. Answers go only to the person who asked.
+- **Loop guards**: auto-replies, out-of-office, lists, bounces, no-reply senders, our own mail
+  and unregistered senders are ignored; at most 5 answers per sender per hour and 20 per thread
+  per day; duplicate Message-IDs are skipped; outgoing mail carries `Auto-Submitted`. Raw mail
+  is kept in the state DB for audit and never goes into prompts.
+
 ## Layout
 
 ```
@@ -185,6 +222,7 @@ src/research_agent/
   tools/              research tools; each returns a JSON-ready dict
   state/              topic state: schema, admin rules (config.py), store (the only writer)
   web/                admin dashboard (FastAPI, server-rendered templates)
+  mail/               email: transport (SMTP/IMAP), building and parsing mail, reply router, gateway
   engine/             research drops: budgets, LLM wrapper, toolbox, workers, ledger, verifier, render
   cli.py              `ra` command
 tests/                synthetic market with known answers (split, ISIN change, planted events)

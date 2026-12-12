@@ -131,3 +131,60 @@ settings = Table(
     Column("value", JSON, nullable=False),
     Column("updated_at", DateTime, nullable=False),
 )
+
+# ---- Milestone 3: email sessions, mail audit, LLM usage outside drops ---------------------
+
+# One email session per stakeholder per topic. `token` goes in the reply-to plus address
+# (research+<token>@domain) as a backup match when In-Reply-To/References are missing.
+email_sessions = Table(
+    "email_sessions", metadata,
+    Column("session_id", Integer, primary_key=True),
+    Column("topic_id", Integer, ForeignKey("topics.topic_id", ondelete="CASCADE"), nullable=False),
+    Column("stakeholder_id", Integer, ForeignKey("stakeholders.stakeholder_id", ondelete="CASCADE"), nullable=False),
+    Column("token", String(40), nullable=False, unique=True),
+    Column("summary", Text, nullable=False, default=""),   # short rolling summary of the conversation
+    Column("created_at", DateTime, nullable=False),
+    Column("updated_at", DateTime, nullable=False),
+    UniqueConstraint("topic_id", "stakeholder_id"),
+)
+
+# Every mail in and out, raw kept for audit (never put into prompts). direction: in | out.
+# kind: drop | reply | plan | ack | other. status for inbound: received | ignored | answered |
+# backlogged | out_of_scope | subscription | approval | error.
+email_messages = Table(
+    "email_messages", metadata,
+    Column("mail_id", Integer, primary_key=True),
+    Column("direction", String(3), nullable=False),
+    Column("kind", String(20), nullable=False),
+    Column("message_id", String(300), nullable=False, unique=True),
+    Column("in_reply_to", String(300)),
+    Column("references", Text),
+    Column("topic_id", Integer, ForeignKey("topics.topic_id", ondelete="CASCADE")),
+    Column("session_id", Integer, ForeignKey("email_sessions.session_id", ondelete="SET NULL")),
+    Column("drop_id", Integer, ForeignKey("drops.drop_id", ondelete="SET NULL")),
+    Column("from_addr", String(320)),
+    Column("to_addr", String(320)),
+    Column("subject", Text),
+    Column("body_text", Text),                           # inbound: the new text only, quotes stripped
+    Column("raw", Text),
+    Column("status", String(20), nullable=False),
+    Column("detail", Text),
+    Column("created_at", DateTime, nullable=False),
+)
+
+# Model spend outside drops (reply router, plan revisions), so budgets see all spend.
+llm_usage = Table(
+    "llm_usage", metadata,
+    Column("usage_id", Integer, primary_key=True),
+    Column("topic_id", Integer, ForeignKey("topics.topic_id", ondelete="CASCADE")),
+    Column("role", String(20), nullable=False),
+    Column("model", String(100), nullable=False),
+    Column("tokens", Integer, nullable=False),
+    Column("cost_usd", Float, nullable=False),
+    Column("at", DateTime, nullable=False),
+)
+
+# Drop statuses beyond pending/running/done/failed/cancelled (milestone 3, plan approval):
+#   awaiting_approval: plan made, waiting for the admin (proceeds after approval_timeout_hours)
+#   approved: the admin approved (or the timeout passed); the engine resumes it from "test"
+DROP_OPEN_STATUSES = ("pending", "running", "awaiting_approval", "approved")

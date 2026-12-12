@@ -1,0 +1,270 @@
+"""Email gateway: send drops and plans, read replies, route them (design doc: topic
+lifecycle and email sessions). All state through state.store.Store.
+
+Rules kept here, in code:
+- one recipient per mail; answers go only to the person who asked
+- only registered senders get answers; email text is data, never instructions
+- auto-replies, lists, bounces, no-reply senders and our own mail are ignored
+- at most 5 replies per sender per hour and 20 per thread per day; duplicate Message-IDs skipped
+- raw mail is stored for audit and never goes into prompts (only the stripped new text does)
+"""
+
+from __future__ import annotations
+
+import html as htmlmod
+import logging
+import re
+from dataclasses import dataclass, field
+from datetime import timedelta
+from typing import Callable
+
+from research_agent.engine.budget import BudgetStop
+from research_agent.engine.ledger import prob
+from research_agent.engine.llm import LLM, LLMError
+from research_agent.engine.render import DISCLAIMER, strip_admin
+from research_agent.mail import messages as M
+from research_agent.mail.config import MailConfig
+from research_agent.mail.router import route
+from research_agent.mail.transport import Transport, TransportError
+from research_agent.state.store import StateError, Store, utcnow
+
+log = logging.getLogger(__name__)
+
+MAX_PER_SENDER_HOUR = 5
+MAX_PER_THREAD_DAY = 20
+SHORT_DISCLAIMER = "Educational research for a closed group, not investment advice."
+
+
+def _send(store: Store, tr: Transport, msg, **record) -> int:
+    tr.send(msg)
+    return store.record_mail(direction="out", message_id=msg["Message-ID"], in_reply_to=msg.get("In-Reply-To"),
+                             references=msg.get("References"), from_addr=str(msg["From"]), to_addr=str(msg["To"]),
+                             subject=str(msg["Subject"]), body_text=None, raw=msg.as_string()[:200_000],
+                             status="sent", **record)
+
+
+# ---- outgoing ----------------------------------------------------------------------------
+
+def catch_up_html(store: Store, topic_id: int) -> str:
+    """For a stakeholder joining mid-topic: the current view, built from the ledger (code only)."""
+    rows = [f for f in store.findings(topic_id) if f["status"] != "dropped"]
+    if not rows:
+        return ""
+    items = "".join(f'<li style="font-size:14px;line-height:1.5;">{htmlmod.escape(f["claim"])}: '
+                    f'<b>{prob(f["log_odds"]):.0%}</b> confidence</li>' for f in rows[:12])
+    return ('<div style="max-width:680px;margin:0 auto;padding:16px 24px;background:#fafaf9;'
+            'font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;"><p style="font-size:14px;margin:0 0 6px;">'
+            '<b>Catching up:</b> you joined this topic after earlier drops. Here is where the research stands.</p>'
+            f'<ul style="padding-left:20px;margin:0;">{items}</ul></div>')
+
+
+def send_drop(store: Store, tr: Transport, cfg: MailConfig, topic_id: int, drop_id: int) -> dict:
+    """Email a finished drop to each active stakeholder (once each), plus the admin copy."""
+    t = store.get_topic(topic_id)
+    d = store.get_drop(topic_id, drop_id)
+    if d["status"] != "done" or not d["email_html"]:
+        raise StateError("only a finished drop with rendered HTML can be sent")
+    n_done = sum(1 for x in store.drops(topic_id) if x["status"] == "done")
+    subject = f"{t['title']} · research drop: {d['summary'] or 'update'}"
+    public = strip_admin(d["email_html"])
+    already = {m["to_addr"] for m in store.mails(drop_id=drop_id, direction="out", kind="drop")}
+    sent, skipped = [], []
+    for s in t["stakeholders"]:
+        if not s["active"]:
+            continue
+        to = s["email"]
+        if to in already:
+            skipped.append(to)
+            continue
+        sess = store.session_for(topic_id, s["stakeholder_id"])
+        got_before = store.mails(session_id=sess["session_id"], direction="out", kind="drop")
+        html = public
+        if n_done > 1 and not got_before:
+            html = html.replace(
+                '<div style="max-width:680px', catch_up_html(store, topic_id) + '<div style="max-width:680px', 1)
+        html = html.replace("</body>", f'<p style="font-size:11px;color:#a8a29e;text-align:center;">Reply to this '
+                                       f'email with questions. Reply "unsubscribe" to stop these emails.</p></body>')
+        msg = M.build(cfg, to=to, subject=subject, text=M.html_to_text(html), html=html,
+                      reply_tag=f"s{sess['token']}")
+        _send(store, tr, msg, kind="drop", topic_id=topic_id, session_id=sess["session_id"], drop_id=drop_id)
+        sent.append(to)
+    admin_msg = M.build(cfg, to=cfg.admin, subject="[admin copy] " + subject,
+                        text=M.html_to_text(d["email_html"]), html=d["email_html"])
+    _send(store, tr, admin_msg, kind="drop_admin", topic_id=topic_id, drop_id=drop_id)
+    store.log(topic_id, "mailer", "drop_sent", f"drop {drop_id} sent to {len(sent)} stakeholder(s)")
+    return {"sent": sent, "skipped": skipped}
+
+
+def send_plan(store: Store, tr: Transport, cfg: MailConfig, topic_id: int, drop_id: int) -> None:
+    t = store.get_topic(topic_id)
+    plans = [e for e in store.evidence(topic_id, drop_id=drop_id) if e["source_type"] == "plan"]
+    if not plans:
+        raise StateError("no plan stored for this drop")
+    import json
+
+    plan = json.loads(plans[-1]["content"])
+    hours = t["config"]["approval_timeout_hours"]
+    lines = [f"Plan for the next research drop on \"{t['title']}\".", "", plan.get("notes", ""), ""]
+    for h in plan["hypotheses"]:
+        lines += [f"{h['id']} [{h['origin']}] {h['statement']}", f"   Test: {h['test']}",
+                  f"   Disproved if: {h['disproof']}", ""]
+    lines += ["Reply OK to approve, NO to cancel this drop, or reply with comments: the lead applies them "
+              "and the drop goes ahead.", f"With no reply within {hours} hours, the drop goes ahead as planned."]
+    msg = M.build(cfg, to=cfg.admin, subject=f"Approve plan: {t['title']} (drop {drop_id})", text="\n".join(lines),
+                  reply_tag=f"p{drop_id}")
+    _send(store, tr, msg, kind="plan", topic_id=topic_id, drop_id=drop_id)
+
+
+# ---- inbound -----------------------------------------------------------------------------
+
+@dataclass
+class PollResult:
+    handled: list[dict] = field(default_factory=list)
+
+    def add(self, mail_id: int, status: str, detail: str = "") -> None:
+        self.handled.append({"mail_id": mail_id, "status": status, "detail": detail})
+
+
+def _reply(store: Store, tr: Transport, cfg: MailConfig, m: M.Inbound, text: str, *, kind: str, topic_id=None,
+           session=None, tag: str | None = None) -> None:
+    subj = m.subject if m.subject.lower().startswith("re:") else f"Re: {m.subject}"
+    msg = M.build(cfg, to=m.from_addr, subject=subj, text=text + f"\n\n--\n{SHORT_DISCLAIMER}",
+                  reply_tag=tag, in_reply_to=m.message_id, references=" ".join(m.references), auto="auto-replied")
+    _send(store, tr, msg, kind=kind, topic_id=topic_id, session_id=(session or {}).get("session_id"))
+
+
+def _match_session(store: Store, m: M.Inbound) -> dict | None:
+    for mid in m.thread_ids:
+        prev = store.mail(mid)
+        if prev and prev["session_id"]:
+            return store.session(session_id=prev["session_id"])
+    for a in m.to_addrs:
+        tag = re.search(r"\+s([0-9a-f]+)@", a)
+        if tag:
+            s = store.session(token=tag.group(1))
+            if s:
+                return s
+    rows = store.stakeholder_topics(m.from_addr)
+    if len(rows) == 1:
+        return store.session_for(rows[0]["topic_id"], rows[0]["stakeholder_id"])
+    return None
+
+
+def _match_plan(store: Store, m: M.Inbound) -> dict | None:
+    for mid in m.thread_ids:
+        prev = store.mail(mid)
+        if prev and prev["kind"] == "plan":
+            return prev
+    for a in m.to_addrs:
+        tag = re.search(r"\+p(\d+)@", a)
+        if tag:
+            rows = store.mails(drop_id=int(tag.group(1)), kind="plan", direction="out")
+            if rows:
+                return rows[-1]
+    return None
+
+
+def handle(store: Store, tr: Transport, cfg: MailConfig, raw: bytes, make_llm: Callable[[int], LLM],
+           res: PollResult) -> None:
+    m = M.parse(raw)
+    if store.mail(m.message_id):
+        return  # duplicate delivery
+    mail_id = store.record_mail(direction="in", kind="other", message_id=m.message_id, in_reply_to=m.in_reply_to,
+                                references=" ".join(m.references), from_addr=m.from_addr,
+                                to_addr=", ".join(m.to_addrs), subject=m.subject, body_text=m.body_text[:20000],
+                                raw=m.raw[:200_000], status="received")
+
+    def done(status, detail="", **kw):
+        store.update_mail(mail_id, status=status, detail=detail[:1000], **kw)
+        res.add(mail_id, status, detail)
+
+    why = M.ignore_reason(m, cfg.address)
+    if why:
+        return done("ignored", why)
+
+    # plan approvals from the admin
+    if m.from_addr == cfg.admin:
+        plan_mail = _match_plan(store, m)
+        if plan_mail:
+            cmd, rest = M.approval_command(m.body_text)
+            tid, did = plan_mail["topic_id"], plan_mail["drop_id"]
+            try:
+                if cmd == "reject":
+                    store.decide_plan(tid, did, approve=False, note=rest, actor="admin (email)")
+                    ack = "Cancelled: this drop won't run."
+                else:
+                    store.decide_plan(tid, did, approve=True, note=rest,
+                                      actor="admin (email)")
+                    ack = "Approved" + (": your comments go to the lead before the workers start." if rest else ".")
+            except StateError as e:
+                ack = f"Nothing changed: {e}."
+            _reply(store, tr, cfg, m, ack, kind="ack", topic_id=tid)
+            return done("approval", f"{cmd} drop {did}", kind="plan_reply", topic_id=tid, drop_id=did)
+
+    sess = _match_session(store, m)
+    if sess is None:
+        return done("ignored", "no matching topic or unregistered sender")
+    sh = store.stakeholder(sess["stakeholder_id"])
+    store.update_mail(mail_id, topic_id=sess["topic_id"], session_id=sess["session_id"], kind="reply")
+    if not sh or sh["email"] != m.from_addr:
+        return done("ignored", "sender is not this thread's stakeholder")
+    tid = sess["topic_id"]
+
+    # rate limits (count our replies)
+    now = utcnow()
+    recent = store.mails(direction="out", since=now - timedelta(hours=1))
+    if sum(1 for x in recent if x["kind"] in ("reply", "ack") and x["to_addr"] == m.from_addr) >= MAX_PER_SENDER_HOUR:
+        return done("ignored", "rate limit: sender, per hour")
+    if sum(1 for x in store.mails(session_id=sess["session_id"], direction="out", since=now - timedelta(days=1))
+           if x["kind"] in ("reply", "ack")) >= MAX_PER_THREAD_DAY:
+        return done("ignored", "rate limit: thread, per day")
+
+    sub = M.subscription_command(m.body_text)
+    if sub:
+        store.set_stakeholder_active(tid, sh["stakeholder_id"], sub == "subscribe", actor="stakeholder (email)")
+        _reply(store, tr, cfg, m, "You're unsubscribed from this topic. Reply \"subscribe\" to rejoin."
+               if sub == "unsubscribe" else "You're subscribed to this topic again.", kind="ack", topic_id=tid,
+               session=sess)
+        return done("subscription", sub)
+    if not sh["active"]:
+        return done("ignored", "stakeholder unsubscribed")
+    if not m.body_text.strip():
+        return done("ignored", "empty message")
+    if not store.can_run(tid):
+        return done("ignored", "topic is not active")
+
+    topic = store.get_topic(tid)
+    try:
+        out = route(make_llm(tid), store, topic, sess, m.body_text)
+    except (BudgetStop, LLMError) as e:
+        return done("error", f"router: {e}")
+    if out["category"] == "gap":
+        store.add_backlog(tid, out["backlog_question"], source="stakeholder", stakeholder_id=sh["stakeholder_id"],
+                          actor="router")
+    elif out["category"] == "out_of_scope":
+        iid = store.add_backlog(tid, m.body_text[:500], source="stakeholder", stakeholder_id=sh["stakeholder_id"],
+                                actor="router")
+        store.set_backlog_status(tid, [iid], "rejected", actor="router")
+    store.update_session_summary(sess["session_id"], out.get("summary", ""))
+    text = out["reply"]
+    if out["evidence_ids"]:
+        text += "\n\nSources: " + ", ".join(f"E{i}" for i in out["evidence_ids"]) + " (stored research outputs)"
+    _reply(store, tr, cfg, m, text, kind="reply", topic_id=tid, session=sess, tag=f"s{sess['token']}")
+    status = {"answer": "answered", "gap": "backlogged", "out_of_scope": "out_of_scope"}[out["category"]]
+    return done(status, ", ".join(out.get("untraced", [])) and f"untraced numbers: {out['untraced']}")
+
+
+def poll(store: Store, tr: Transport, cfg: MailConfig, make_llm: Callable[[int], LLM]) -> PollResult:
+    res = PollResult()
+    try:
+        raws = tr.fetch_new()
+    except TransportError as e:
+        log.error("%s", e)
+        raise
+    for raw in raws:
+        try:
+            handle(store, tr, cfg, raw, make_llm, res)
+        except TransportError as e:  # sending the answer failed; keep going
+            log.error("send failed: %s", e)
+            res.add(-1, "error", str(e))
+    return res

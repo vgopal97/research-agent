@@ -5,6 +5,20 @@
 <h1>Drop {{ d.drop_id }} <span class="badge s-{{ d.status }}">{{ d.status }}</span></h1>
 <p class="muted small">Trigger: {{ d.trigger }} · requested {{ ist(d.requested_at) }} · started {{ ist(d.started_at) }} · finished {{ ist(d.finished_at) }} · ${{ "%.2f"|format(d.cost_usd or 0) }} · {{ "{:,}".format(d.tokens or 0) }} tokens</p>
 {% if d.error %}<div class="flash err">{{ d.error }}</div>{% endif %}
+{% if plan %}
+<div class="card">
+  <h2>Plan</h2>
+  {% if plan.notes %}<p class="muted">{{ plan.notes }}</p>{% endif %}
+  <ul>{% for h in plan.hypotheses %}<li><b>{{ h.id }}</b> <span class="muted small">[{{ h.origin }}]</span> {{ h.statement }}<br><span class="small muted">Test: {{ h.test }} · Disproved if: {{ h.disproof }}</span></li>{% endfor %}</ul>
+  {% if d.status == "awaiting_approval" %}
+  <form method="post" action="/topics/{{ t.topic_id }}/drops/{{ d.drop_id }}/plan">
+    <label>Comments for the lead (optional)<br><textarea name="note" rows="3" style="width:100%"></textarea></label>
+    <p><button class="btn" name="decision" value="approve">Approve</button> <button name="decision" value="reject" class="btn danger">Reject and cancel</button></p>
+  </form>
+  <p class="small muted">With no decision, the plan goes ahead after {{ t.config.approval_timeout_hours }} hours.</p>
+  {% endif %}
+</div>
+{% endif %}
 {% if d.summary %}<div class="card"><h2>Summary</h2><p>{{ d.summary }}</p></div>{% endif %}
 <div class="card">
   <h2>Email as sent</h2>

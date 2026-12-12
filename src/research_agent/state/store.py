@@ -145,7 +145,8 @@ class Store:
                 vals["closed_reason"] = reason or "closed by admin"
             c.execute(update(S.topics).where(S.topics.c.topic_id == topic_id).values(**vals))
             if to in (S.PAUSED, S.CLOSED, S.ARCHIVED):
-                n = c.execute(update(S.drops).where(S.drops.c.topic_id == topic_id, S.drops.c.status == "pending")
+                n = c.execute(update(S.drops).where(S.drops.c.topic_id == topic_id,
+                                                    S.drops.c.status.in_(("pending", "awaiting_approval", "approved")))
                               .values(status="cancelled", finished_at=now, error=f"topic {to}")).rowcount
                 extra = f"; {n} pending drop(s) cancelled" if n else ""
             else:
@@ -204,7 +205,7 @@ class Store:
                 t["last_drop"] = c.execute(select(func.max(S.drops.c.finished_at)).where(
                     S.drops.c.topic_id == tid, S.drops.c.status == "done")).scalar()
                 t["pending_drops"] = c.execute(select(func.count()).select_from(S.drops).where(
-                    S.drops.c.topic_id == tid, S.drops.c.status.in_(("pending", "running")))).scalar()
+                    S.drops.c.topic_id == tid, S.drops.c.status.in_(S.DROP_OPEN_STATUSES))).scalar()
                 t["month_spend"] = c.execute(select(func.coalesce(func.sum(S.drops.c.cost_usd), 0.0)).where(
                     S.drops.c.topic_id == tid, S.drops.c.requested_at >= month_start)).scalar()
                 t["open_backlog"] = c.execute(select(func.count()).select_from(S.backlog).where(
@@ -237,9 +238,9 @@ class Store:
             raise StateError("only an active topic can run a drop; start or resume it first")
         with self.eng.begin() as c:
             pending = c.execute(select(func.count()).select_from(S.drops).where(
-                S.drops.c.topic_id == topic_id, S.drops.c.status.in_(("pending", "running")))).scalar()
+                S.drops.c.topic_id == topic_id, S.drops.c.status.in_(S.DROP_OPEN_STATUSES))).scalar()
             if pending:
-                raise StateError("a drop is already pending or running for this topic")
+                raise StateError("a drop is already open (pending, running or awaiting approval) for this topic")
             did = c.execute(insert(S.drops).values(topic_id=topic_id, trigger=trigger, status="pending",
                                                    requested_at=utcnow())).inserted_primary_key[0]
             self._log(c, topic_id, actor, "drop_request", f"drop {did} requested ({trigger})")
@@ -248,10 +249,10 @@ class Store:
     def cancel_drop(self, topic_id: int, drop_id: int, actor: str = "admin") -> None:
         with self.eng.begin() as c:
             n = c.execute(update(S.drops).where(S.drops.c.topic_id == topic_id, S.drops.c.drop_id == drop_id,
-                                                S.drops.c.status == "pending")
+                                                S.drops.c.status.in_(("pending", "awaiting_approval", "approved")))
                           .values(status="cancelled", finished_at=utcnow(), error="cancelled by admin")).rowcount
             if not n:
-                raise StateError("only a pending drop can be cancelled")
+                raise StateError("only a drop that hasn't started running can be cancelled")
             self._log(c, topic_id, actor, "drop_cancel", f"drop {drop_id} cancelled")
 
     def drops(self, topic_id: int) -> list[dict]:
@@ -297,10 +298,10 @@ class Store:
             raise StateError("topic is not active")
         with self.eng.begin() as c:
             n = c.execute(update(S.drops).where(S.drops.c.topic_id == topic_id, S.drops.c.drop_id == drop_id,
-                                                S.drops.c.status == "pending")
-                          .values(status="running", started_at=utcnow())).rowcount
+                                                S.drops.c.status.in_(("pending", "approved")))
+                          .values(status="running", started_at=func.coalesce(S.drops.c.started_at, utcnow()))).rowcount
             if not n:
-                raise StateError("only a pending drop can start")
+                raise StateError("only a pending or approved drop can start")
             self._log(c, topic_id, actor, "drop_start", f"drop {drop_id} started")
 
     def record_drop_usage(self, drop_id: int, cost_usd: float, tokens: int) -> None:
@@ -399,8 +400,116 @@ class Store:
         q = select(func.coalesce(func.sum(S.drops.c.cost_usd), 0.0)).where(S.drops.c.requested_at >= since)
         if topic_id is not None:
             q = q.where(S.drops.c.topic_id == topic_id)
+        q2 = select(func.coalesce(func.sum(S.llm_usage.c.cost_usd), 0.0)).where(S.llm_usage.c.at >= since)
+        if topic_id is not None:
+            q2 = q2.where(S.llm_usage.c.topic_id == topic_id)
         with self.eng.connect() as c:
-            return float(c.execute(q).scalar())
+            return float(c.execute(q).scalar()) + float(c.execute(q2).scalar())
+
+    # ---- plan approval (milestone 3) ---------------------------------------------------
+    def set_drop_awaiting(self, topic_id: int, drop_id: int, actor: str = "engine") -> None:
+        with self.eng.begin() as c:
+            n = c.execute(update(S.drops).where(S.drops.c.topic_id == topic_id, S.drops.c.drop_id == drop_id,
+                                                S.drops.c.status == "running")
+                          .values(status="awaiting_approval")).rowcount
+            if not n:
+                raise StateError("only a running drop can wait for approval")
+            self._log(c, topic_id, actor, "plan_wait", f"drop {drop_id} plan waiting for admin approval")
+
+    def decide_plan(self, topic_id: int, drop_id: int, approve: bool, note: str = "", actor: str = "admin") -> None:
+        """Approve (optionally with comments the lead applies) or reject a plan."""
+        with self.eng.begin() as c:
+            vals = dict(status="approved") if approve else dict(status="cancelled", finished_at=utcnow(),
+                                                                 error="plan rejected" + (f": {note}" if note else ""))
+            n = c.execute(update(S.drops).where(S.drops.c.topic_id == topic_id, S.drops.c.drop_id == drop_id,
+                                                S.drops.c.status == "awaiting_approval").values(**vals)).rowcount
+            if not n:
+                raise StateError("this drop is not waiting for plan approval")
+            if note and approve:
+                c.execute(insert(S.evidence).values(topic_id=topic_id, drop_id=drop_id, source_type="plan_note",
+                                                    source_ref=f"{actor} note on drop {drop_id} plan", content=note,
+                                                    created_at=utcnow()))
+            self._log(c, topic_id, actor, "plan_" + ("approve" if approve else "reject"),
+                      f"drop {drop_id}" + (f": {note[:300]}" if note else ""))
+
+    # ---- email sessions and mail log (milestone 3) -------------------------------------
+    def session_for(self, topic_id: int, stakeholder_id: int) -> dict:
+        import secrets
+
+        with self.eng.begin() as c:
+            row = c.execute(select(S.email_sessions).where(S.email_sessions.c.topic_id == topic_id,
+                                                           S.email_sessions.c.stakeholder_id == stakeholder_id)
+                            ).mappings().first()
+            if row:
+                return dict(row)
+            now = utcnow()
+            c.execute(insert(S.email_sessions).values(topic_id=topic_id, stakeholder_id=stakeholder_id,
+                                                      token=secrets.token_hex(6), summary="", created_at=now,
+                                                      updated_at=now))
+            return dict(c.execute(select(S.email_sessions).where(
+                S.email_sessions.c.topic_id == topic_id,
+                S.email_sessions.c.stakeholder_id == stakeholder_id)).mappings().first())
+
+    def session(self, *, session_id: int | None = None, token: str | None = None) -> dict | None:
+        q = select(S.email_sessions)
+        q = q.where(S.email_sessions.c.session_id == session_id) if session_id is not None else \
+            q.where(S.email_sessions.c.token == token)
+        with self.eng.connect() as c:
+            row = c.execute(q).mappings().first()
+        return dict(row) if row else None
+
+    def update_session_summary(self, session_id: int, summary: str) -> None:
+        with self.eng.begin() as c:
+            c.execute(update(S.email_sessions).where(S.email_sessions.c.session_id == session_id)
+                      .values(summary=summary[:2000], updated_at=utcnow()))
+
+    def stakeholder(self, stakeholder_id: int) -> dict | None:
+        with self.eng.connect() as c:
+            row = c.execute(select(S.stakeholders).where(S.stakeholders.c.stakeholder_id == stakeholder_id)
+                            ).mappings().first()
+        return dict(row) if row else None
+
+    def stakeholder_topics(self, email: str) -> list[dict]:
+        """Active stakeholder rows for this address, with their topic's status."""
+        with self.eng.connect() as c:
+            return [dict(r) for r in c.execute(
+                select(S.stakeholders, S.topics.c.status.label("topic_status"))
+                .select_from(S.stakeholders.join(S.topics))
+                .where(S.stakeholders.c.email == email.strip().lower(), S.stakeholders.c.active)).mappings()]
+
+    def record_mail(self, **fields) -> int:
+        fields.setdefault("created_at", utcnow())
+        with self.eng.begin() as c:
+            return c.execute(insert(S.email_messages).values(**fields)).inserted_primary_key[0]
+
+    def update_mail(self, mail_id: int, **fields) -> None:
+        with self.eng.begin() as c:
+            c.execute(update(S.email_messages).where(S.email_messages.c.mail_id == mail_id).values(**fields))
+
+    def mail(self, message_id: str) -> dict | None:
+        with self.eng.connect() as c:
+            row = c.execute(select(S.email_messages).where(S.email_messages.c.message_id == message_id)
+                            ).mappings().first()
+        return dict(row) if row else None
+
+    def mails(self, *, topic_id: int | None = None, session_id: int | None = None, drop_id: int | None = None,
+              direction: str | None = None, kind: str | None = None, since: datetime | None = None,
+              from_addr: str | None = None) -> list[dict]:
+        t = S.email_messages
+        q = select(t)
+        for col, v in ((t.c.topic_id, topic_id), (t.c.session_id, session_id), (t.c.drop_id, drop_id),
+                       (t.c.direction, direction), (t.c.kind, kind), (t.c.from_addr, from_addr)):
+            if v is not None:
+                q = q.where(col == v)
+        if since is not None:
+            q = q.where(t.c.created_at >= since)
+        with self.eng.connect() as c:
+            return [dict(r) for r in c.execute(q.order_by(t.c.mail_id)).mappings()]
+
+    def record_llm_usage(self, topic_id: int | None, role: str, model: str, tokens: int, cost_usd: float) -> None:
+        with self.eng.begin() as c:
+            c.execute(insert(S.llm_usage).values(topic_id=topic_id, role=role, model=model, tokens=int(tokens),
+                                                 cost_usd=float(cost_usd), at=utcnow()))
 
     def activity(self, topic_id: int | None = None, limit: int = 100) -> list[dict]:
         with self.eng.connect() as c:
@@ -416,7 +525,8 @@ class Store:
         with self.eng.connect() as c:
             def total(since):
                 return c.execute(select(func.coalesce(func.sum(S.drops.c.cost_usd), 0.0))
-                                 .where(S.drops.c.requested_at >= since)).scalar()
+                                 .where(S.drops.c.requested_at >= since)).scalar() + c.execute(
+                    select(func.coalesce(func.sum(S.llm_usage.c.cost_usd), 0.0)).where(S.llm_usage.c.at >= since)).scalar()
             return {"today": total(day), "month": total(month), "last_7d": total(now - timedelta(days=7))}
 
     # ---- internals --------------------------------------------------------------------
