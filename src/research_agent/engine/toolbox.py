@@ -63,6 +63,13 @@ TOOLS = [
      "description": "Search the data catalog (what datasets exist, their columns and coverage).",
      "input_schema": {"type": "object", "properties": {"query": {"type": "string"}},
                       "required": ["query"], "additionalProperties": False}},
+    {"name": "request_data",
+     "description": "Ask for data that isn't in the database (search the catalog first). The data agent "
+                    "works on it after this drop; you get no data now, so keep working with what you have.",
+     "input_schema": {"type": "object", "properties": {
+         "need": {"type": "string", "description": "the data, as specific as you can: fields, market, frequency"},
+         "link": {"type": "string", "description": "one line on how it links to the topic's stocks; name them"}},
+         "required": ["need", "link"], "additionalProperties": False}},
 ]
 
 
@@ -76,6 +83,8 @@ class Toolbox:
     cache: dict = field(default_factory=dict)
     lock: threading.Lock = field(default_factory=threading.Lock)
     key_locks: dict = field(default_factory=dict)
+    topic: dict | None = None               # set by the drop, for request_data scope checks
+    hypothesis_ids: set = field(default_factory=set)
 
     def _run(self, name: str, a: dict) -> dict:
         cur = self.con.cursor()
@@ -99,6 +108,8 @@ class Toolbox:
 
     def call(self, name: str, args: dict, caller: str = "") -> tuple[str, int | None, bool]:
         """Run a tool. Returns (text for the model, evidence_id or None, is_error)."""
+        if name == "request_data":
+            return self._request_data(args, caller)
         key = (name, json.dumps(args, sort_keys=True, default=str))
         with self.lock:
             klock = self.key_locks.setdefault(key, threading.Lock())
@@ -129,3 +140,15 @@ class Toolbox:
         with self.lock:
             self.cache[key] = (eid, text)
         return f"evidence_id: E{eid}\n{text}", eid, False
+
+    def _request_data(self, args: dict, caller: str) -> tuple[str, int | None, bool]:
+        from research_agent.dataagent.service import submit_request
+
+        topic = self.topic or self.store.get_topic(self.topic_id)
+        hid = caller.split()[-1] if caller.startswith("worker ") else str(args.get("hypothesis_id", ""))
+        text, rid = submit_request(self.store, topic, self.drop_id, self.hypothesis_ids, hid,
+                                   str(args.get("need", "")), str(args.get("link", "")))
+        telemetry.emit("tool", topic_id=self.topic_id, drop_id=self.drop_id, worker=caller, tool="request_data",
+                       ok=not text.startswith("request rejected"), ms=0, evidence_id=None, cached=False,
+                       error=text[:200] if text.startswith("request rejected") else None)
+        return text, None, text.startswith("request rejected")

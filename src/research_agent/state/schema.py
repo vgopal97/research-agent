@@ -188,3 +188,43 @@ llm_usage = Table(
 #   awaiting_approval: plan made, waiting for the admin (proceeds after approval_timeout_hours)
 #   approved: the admin approved (or the timeout passed); the engine resumes it from "test"
 DROP_OPEN_STATUSES = ("pending", "running", "awaiting_approval", "approved")
+
+# ---- Milestone 5: data requests and feeds ------------------------------------------------
+
+# A request for data the research couldn't find. Code checks the hypothesis and the link to the
+# topic's stocks; a small model judges scope. scope: in_scope | adjacent | out_of_scope.
+# status: rejected | open | awaiting_admin | working | done | one_off | not_feasible | failed
+data_requests = Table(
+    "data_requests", metadata,
+    Column("request_id", Integer, primary_key=True),
+    Column("topic_id", Integer, ForeignKey("topics.topic_id", ondelete="CASCADE")),
+    Column("drop_id", Integer, ForeignKey("drops.drop_id", ondelete="SET NULL")),
+    Column("hypothesis_id", String(20)),
+    Column("need", Text, nullable=False),
+    Column("link", Text, nullable=False),
+    Column("scope", String(20)),
+    Column("status", String(20), nullable=False),
+    Column("feed_id", Integer),
+    Column("detail", Text),
+    Column("attempts", Integer, nullable=False, default=0),
+    Column("created_at", DateTime, nullable=False),
+    Column("updated_at", DateTime, nullable=False),
+)
+
+# A connector the data agent wrote, as a declarative spec (never code). status:
+#   awaiting_approval (paid or scraped source) | active | broken | disabled | one_off
+feeds = Table(
+    "feeds", metadata,
+    Column("feed_id", Integer, primary_key=True),
+    Column("name", String(60), nullable=False, unique=True),
+    Column("spec", JSON, nullable=False),
+    Column("status", String(20), nullable=False),
+    Column("request_id", Integer),
+    Column("last_ok", DateTime),
+    Column("last_run", DateTime),
+    Column("last_error", Text),
+    Column("repairs_today", Integer, nullable=False, default=0),
+    Column("repairs_day", String(10)),
+    Column("created_at", DateTime, nullable=False),
+    Column("updated_at", DateTime, nullable=False),
+)

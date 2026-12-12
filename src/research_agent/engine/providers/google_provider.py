@@ -62,6 +62,9 @@ class GoogleProvider:
 
         kw: dict = dict(system_instruction=system, max_output_tokens=max_tokens,
                         automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True))
+        if tools and any(t.get("server") for t in tools):
+            raise ProviderError("web search isn't wired for Gemini yet; use an openai: or anthropic: model "
+                                "for the scout (RA_SCOUT_MODEL)")
         if tools:
             kw["tools"] = [types.Tool(function_declarations=[
                 types.FunctionDeclaration(name=t["name"], description=t["description"],

@@ -50,8 +50,16 @@ class AnthropicProvider:
 
     @staticmethod
     def to_tools(tools: list[dict]) -> list[dict]:
-        return [{"name": t["name"], "description": t["description"], "input_schema": t["input_schema"],
-                 **({"strict": True} if t.get("strict") else {})} for t in tools]
+        out = []
+        for t in tools:
+            if t.get("server"):
+                if t["name"] != "web_search":
+                    raise ProviderError(f"server tool {t['name']} is not supported by the Anthropic adapter")
+                out.append({"type": "web_search_20260318", "name": "web_search", "max_uses": t.get("max_uses", 5)})
+            else:
+                out.append({"name": t["name"], "description": t["description"], "input_schema": t["input_schema"],
+                            **({"strict": True} if t.get("strict") else {})})
+        return out
 
     def request(self, *, model, system, messages, tools=None, schema=None, effort=None, max_tokens=16000) -> dict:
         kw: dict = dict(model=model, max_tokens=max_tokens, messages=self.to_messages(messages),
@@ -97,7 +105,7 @@ class AnthropicProvider:
         text = "".join(b.text for b in resp.content if getattr(b, "type", None) == "text")
         calls = [ToolCall(b.id, b.name, dict(b.input)) for b in resp.content if getattr(b, "type", None) == "tool_use"]
         stop = {"end_turn": "end", "stop_sequence": "end", "tool_use": "tool_use", "max_tokens": "max_tokens",
-                "refusal": "refusal"}.get(resp.stop_reason, "end")
+                "refusal": "refusal", "pause_turn": "pause"}.get(resp.stop_reason, "end")
         u = resp.usage
         g = lambda k: (u.get(k) if isinstance(u, dict) else getattr(u, k, None)) or 0  # noqa: E731
         usage = Usage(g("input_tokens"), g("output_tokens"), g("cache_read_input_tokens"),

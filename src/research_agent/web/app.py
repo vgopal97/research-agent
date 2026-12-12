@@ -355,6 +355,45 @@ def create_app(store: Store, password: str, market_db: str | Path | None = None)
             return back("/settings", err=_err_text(e))
         return back("/settings", msg="Settings saved.")
 
+    @app.get("/data", response_class=HTMLResponse)
+    def data_page(request: Request, _=Depends(admin)):
+        titles = {t["topic_id"]: t["title"] for t in store.list_topics(include_archived=True)}
+        return render(request, "data.html", requests=store.data_requests()[:200], feeds=store.feeds(),
+                      titles=titles)
+
+    @app.post("/data/feeds/{fid}/{action}")
+    def feed_action(fid: int, action: str, _=Depends(admin)):
+        from research_agent.dataagent import service as DS
+
+        try:
+            if action == "approve":
+                DS.approve_feed_later(store, fid)
+                msg = "Feed approved; it loads on the next scheduler tick."
+            elif action in ("reject", "disable"):
+                DS.reject_feed(store, fid)
+                msg = "Feed disabled."
+            elif action == "enable":
+                store.set_feed_status(fid, "active")
+                msg = "Feed enabled; it runs on the next tick."
+            else:
+                raise HTTPException(404)
+        except StateError as e:
+            return back("/data", err=str(e))
+        return back("/data", msg=msg)
+
+    @app.post("/data/requests/{rid}/{action}")
+    def request_action(rid: int, action: str, _=Depends(admin)):
+        from research_agent.dataagent import service as DS
+
+        if action not in ("accept", "reject"):
+            raise HTTPException(404)
+        try:
+            DS.decide_scope(store, rid, accept=action == "accept")
+        except StateError as e:
+            return back("/data", err=str(e))
+        return back("/data", msg="Request accepted; the data agent picks it up next tick." if action == "accept"
+                    else "Request rejected.")
+
     @app.get("/activity", response_class=HTMLResponse)
     def activity(request: Request, _=Depends(admin)):
         titles = {t["topic_id"]: t["title"] for t in store.list_topics(include_archived=True)}

@@ -577,6 +577,85 @@ class Store:
                           .values(drop_id=drop_id))
         return rows
 
+    # ---- data requests and feeds (milestone 5) -----------------------------------------
+    def add_data_request(self, *, topic_id, drop_id, hypothesis_id, need, link, status="open", scope=None,
+                         detail=None) -> int:
+        now = utcnow()
+        with self.eng.begin() as c:
+            rid = c.execute(insert(S.data_requests).values(
+                topic_id=topic_id, drop_id=drop_id, hypothesis_id=hypothesis_id, need=need, link=link,
+                scope=scope, status=status, detail=detail, attempts=0, created_at=now, updated_at=now)
+            ).inserted_primary_key[0]
+            self._log(c, topic_id, "engine", "data_request", f"R{rid} {status}: {need[:200]}")
+        return rid
+
+    def update_data_request(self, request_id: int, **fields) -> None:
+        with self.eng.begin() as c:
+            c.execute(update(S.data_requests).where(S.data_requests.c.request_id == request_id)
+                      .values(updated_at=utcnow(), **fields))
+
+    def data_requests(self, *, topic_id=None, status=None, since=None) -> list[dict]:
+        q = select(S.data_requests).order_by(S.data_requests.c.request_id.desc())
+        if topic_id is not None:
+            q = q.where(S.data_requests.c.topic_id == topic_id)
+        if status is not None:
+            q = q.where(S.data_requests.c.status.in_([status] if isinstance(status, str) else status))
+        if since is not None:
+            q = q.where(S.data_requests.c.created_at >= since)
+        with self.eng.connect() as c:
+            return [dict(r) for r in c.execute(q).mappings()]
+
+    def data_request(self, request_id: int) -> dict:
+        r = self.data_requests_by_id([request_id])
+        if not r:
+            raise StateError(f"no data request {request_id}")
+        return r[0]
+
+    def data_requests_by_id(self, ids) -> list[dict]:
+        with self.eng.connect() as c:
+            return [dict(r) for r in c.execute(select(S.data_requests).where(
+                S.data_requests.c.request_id.in_(list(ids)))).mappings()]
+
+    def save_feed(self, name: str, spec: dict, status: str, request_id: int | None = None,
+                  actor: str = "data agent") -> int:
+        now = utcnow()
+        with self.eng.begin() as c:
+            row = c.execute(select(S.feeds.c.feed_id).where(S.feeds.c.name == name)).first()
+            if row:
+                c.execute(update(S.feeds).where(S.feeds.c.feed_id == row[0]).values(
+                    spec=spec, status=status, updated_at=now, last_error=None))
+                fid = row[0]
+            else:
+                fid = c.execute(insert(S.feeds).values(name=name, spec=spec, status=status, request_id=request_id,
+                                                       repairs_today=0, created_at=now, updated_at=now)
+                                ).inserted_primary_key[0]
+            self._log(c, None, actor, "feed_save", f"{name} ({status})")
+        return fid
+
+    def feeds(self, status=None) -> list[dict]:
+        q = select(S.feeds).order_by(S.feeds.c.name)
+        if status is not None:
+            q = q.where(S.feeds.c.status.in_([status] if isinstance(status, str) else status))
+        with self.eng.connect() as c:
+            return [dict(r) for r in c.execute(q).mappings()]
+
+    def feed(self, name_or_id) -> dict:
+        col = S.feeds.c.feed_id if isinstance(name_or_id, int) else S.feeds.c.name
+        with self.eng.connect() as c:
+            r = c.execute(select(S.feeds).where(col == name_or_id)).mappings().first()
+        if r is None:
+            raise StateError(f"no feed {name_or_id}")
+        return dict(r)
+
+    def update_feed(self, feed_id: int, **fields) -> None:
+        with self.eng.begin() as c:
+            c.execute(update(S.feeds).where(S.feeds.c.feed_id == feed_id).values(updated_at=utcnow(), **fields))
+
+    def set_feed_status(self, feed_id: int, status: str, actor: str = "admin") -> None:
+        f = self.feed(feed_id)
+        self.update_feed(feed_id, status=status)
+        self.log(None, actor, "feed_" + status, f["name"])
+
     # ---- internals --------------------------------------------------------------------
     def _set_stocks(self, c, tid: int, stocks) -> None:
         c.execute(delete(S.topic_stocks).where(S.topic_stocks.c.topic_id == tid))

@@ -8,7 +8,7 @@ design summary" doc.
 Principles: **code handles data, models handle judgement** (numbers come from tools, never
 from model arithmetic); **nothing runs continuously**; **the admin sets rules once**.
 
-## Status: milestone 4, scheduling, guardrails, telemetry
+## Status: milestone 5, data agent and scout
 
 | Piece | State |
 |---|---|
@@ -30,7 +30,10 @@ from model arithmetic); **nothing runs continuously**; **the admin sets rules on
 | Email: drops to stakeholders, plan approval, reply router with loop guards (Gmail SMTP + IMAP) | done |
 | Scheduler (`ra tick` every 15 min via launchd): data loads, scheduled and event drops, retries, mail, alerts | done |
 | Telemetry: a trace line per model and tool call (`data/traces/`), `ra metrics` | done |
-| Data agent, scout, Python sandbox, NSE results dates, fundamentals and news | later milestones |
+| Data requests from workers, scope checks (code, then a small model, then a second opinion) | done |
+| Scout (web search, page reading, file probing; no keys, no database) and data agent (feed specs, never code) | done |
+| Feeds: staging, validation, versioned promotion, catalog entries, daily runs, up to 3 repairs a day | done |
+| Python sandbox, cross-market tools, calibration | later milestones |
 
 ## Settings
 
@@ -273,6 +276,53 @@ against each topic's drop budget, and per role and model: calls, errors, cost, l
 cache hits; per tool: calls, errors, cache hits, latency. Traces are JSON lines in
 `data/traces/YYYY-MM-DD.jsonl` (`RA_TRACE_DIR` to move, `RA_NO_TRACE=1` to switch off), tagged
 with topic, drop, worker and role, and never contain prompts or keys.
+
+## Data agent and scout
+
+When a worker can't find data, it calls `request_data` with what it needs and one line on how it
+links to the topic's stocks. Code rejects requests that cite no hypothesis of the plan or name
+none of the stocks; a small model then judges in scope, adjacent or out of scope, and a second
+model looks again when the first is unsure. Only a disagreement reaches you (Data page).
+
+On the next tick the **data agent** works on up to two requests. It searches the catalog first,
+asks the **scout** where the data lives, writes a feed spec and tests it against the real source
+until it validates, then:
+
+- free official sources, free APIs and RSS: the feed goes live and you get an email (act and report);
+- paid sources, scraping, or anything needing a key: the feed waits on the Data page for you;
+- adjacent data: a one-off fetch into `scratch_<name>`, labelled unvalidated in the catalog and in
+  the next drop's "Data notes"; a daily feed for it needs your approval.
+
+A feed spec is data, not code: a URL template (`{d:%d%m%Y}` for daily files, `{symbol}` per stock),
+the file format (CSV, zipped CSV, JSON), which columns to keep with their types, the row key, and
+how rows map to our stocks. A generic loader runs it, stages rows in `stg_<name>`, validates
+(rows present, few rejects, unique keys, parseable values, most rows matched to known stocks),
+then appends new or changed rows to `ds_<name>` with `known_on`, so nothing is overwritten
+(`ds_<name>_latest` has the newest version of each row) and adds a catalog entry the research
+tools find. The scheduler runs active feeds daily; a feed that breaks gets at most 3 repair
+attempts a day by the data agent, and you hear about it if they fail.
+
+Safety: the scout has no keys and no database access, and only its structured findings reach the
+data agent, which never reads raw web pages. A spec may only use hosts the scout reported, with
+the source kind it reported. Every fetch, including redirects, must resolve to a public address,
+so nothing can reach your home network. Keys for paid feeds live in `.env` under the name the
+spec gives (`api_key_env`); they're added at fetch time and never shown to a model. Each data-agent
+job is capped at $1.50 on top of the daily limit.
+
+```bash
+ra data requests                  # what research asked for, and what happened
+ra data feeds
+ra data request --topic 1 "NSE board meeting dates" --link "results days for all the topic's stocks"
+ra data process                   # judge and work on open requests now (the tick does this too)
+ra data scout "where can I download NSE board meeting dates?"
+ra data run-feed nse_board_meetings
+ra data approve nse_board_meetings   # or the Data page in the dashboard
+```
+
+Models: `RA_DATA_MODEL` (default: the lead model), `RA_SCOUT_MODEL` and `RA_SCOPE_MODEL` (default:
+the worker model). The scout's web search uses the vendor's own search tool, so the scout model
+must be `openai:` (Responses API) or `anthropic:`; it can still read pages and probe files
+without search on other models.
 
 ## Email
 

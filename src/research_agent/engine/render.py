@@ -75,6 +75,11 @@ TEMPLATE = """<!DOCTYPE html>
 <ul style="padding-left:20px;margin:0;">{% for w in c.next_steps %}<li style="font-size:14px;line-height:1.55;">{{ w }}</li>{% endfor %}</ul>
 {% endif %}
 
+{% if data_notes %}
+<h2 style="font-size:16px;margin:22px 0 8px;">Data notes</h2>
+<ul style="padding-left:20px;margin:0;">{% for w in data_notes %}<li style="font-size:13px;line-height:1.55;color:#57534e;">{{ w }}</li>{% endfor %}</ul>
+{% endif %}
+
 <p style="font-size:12px;color:#78716c;line-height:1.5;margin:24px 0 0;">
 Data as of {% for m, d in data_as_of.items() %}{{ m }} {{ d or 'n/a' }}{% if not loop.last %}, {% endif %}{% endfor %} (end of day, exchange time).
 NSE figures in INR, US figures in USD; returns are price returns adjusted for splits and bonuses, excluding dividends.
@@ -125,7 +130,7 @@ def render_html(run, admin: bool = True) -> str:
         title=run.ctx.get("title", run.topic["title"]), n=run.ctx.get("drop_number", "?"),
         when=now.strftime("%d %b %Y, %H:%M IST"), c=run.composed, updates=run.updates,
         questions={q["item_id"]: q["question"] for q in run.ctx.get("backlog", [])},
-        data_as_of=run.ctx.get("data_as_of", {}), unverified=run.unverified, gates=run.gates,
+        data_as_of=run.ctx.get("data_as_of", {}), data_notes=run.ctx.get("data_notes", []), unverified=run.unverified, gates=run.gates,
         plan=run.plan, worker_note=worker_note, admin=admin, cost=b.cost, tokens=b.tokens, calls=b.calls,
         disclaimer=DISCLAIMER, pct=lambda p: f"{p:.0%}", flag=flag, cite=cite)
 

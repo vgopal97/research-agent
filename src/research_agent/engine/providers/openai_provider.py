@@ -62,6 +62,8 @@ class OpenAIProvider:
 
     @staticmethod
     def to_tools(tools: list[dict]) -> list[dict]:
+        if any(t.get("server") for t in tools):
+            raise ProviderError("web search needs the Responses API; unset RA_OPENAI_API=chat")
         return [{"type": "function", "function": {
             "name": t["name"], "description": t["description"], "parameters": t["input_schema"],
             **({"strict": True} if t.get("strict") else {})}} for t in tools]
@@ -127,7 +129,8 @@ class OpenAIProvider:
         kw: dict = dict(model=model, instructions=system, input=self.to_input(messages),
                         max_output_tokens=max_tokens, store=False)
         if tools:
-            kw["tools"] = [{"type": "function", "name": t["name"], "description": t["description"],
+            kw["tools"] = [{"type": "web_search"} if t.get("server") and t["name"] == "web_search" else
+                           {"type": "function", "name": t["name"], "description": t["description"],
                             "parameters": t["input_schema"], "strict": bool(t.get("strict"))} for t in tools]
         if schema:
             kw["text"] = {"format": {"type": "json_schema", "name": "output", "schema": schema, "strict": True}}

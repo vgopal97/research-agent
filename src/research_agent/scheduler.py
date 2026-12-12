@@ -448,7 +448,7 @@ class TickLock:
 
 def tick(store: Store, market_db: Path, *, now_utc: datetime | None = None, models: dict | None = None,
          providers: dict | None = None, mcfg=None, tr=None, out_dir: Path | None = Path("data/drops"),
-         load_data: bool = True, run: bool = True, ingest_mod=None) -> TickReport:
+         load_data: bool = True, run: bool = True, ingest_mod=None, scout_fn=None) -> TickReport:
     from research_agent import db
 
     now = now_utc or utcnow()
@@ -456,6 +456,9 @@ def tick(store: Store, market_db: Path, *, now_utc: datetime | None = None, mode
     store.log(None, "scheduler", "tick", f"tick at {now:%Y-%m-%d %H:%M} UTC")
     if load_data:
         _guard(store, rep, "data load", lambda: run_loads(store, market_db, now, rep, ingest_mod))
+    if Path(market_db).exists():
+        _guard(store, rep, "data agent", lambda: data_step(store, market_db, now, models, providers, mcfg, tr, rep,
+                                                           load_data=load_data, scout_fn=scout_fn))
     con = db.connect_readonly(market_db) if Path(market_db).exists() else None
     try:
         if con is not None:
@@ -490,3 +493,33 @@ def _poll_mail(store: Store, mcfg, tr, models: dict, providers, rep: TickReport)
                                                   **({"providers": providers} if providers else {})))
     if res.handled:
         rep.add(f"mail: {len(res.handled)} message(s) handled")
+
+
+def data_step(store: Store, market_db: Path, now: datetime, models, providers, mcfg, tr, rep: TickReport, *,
+              load_data: bool = True, scout_fn=None) -> None:
+    """Milestone 5: run due feeds (repairing broken ones), judge new data requests, and let the
+    data agent work on up to two. What needs the admin goes out in one email."""
+    from research_agent.dataagent import service as DS
+    from research_agent.engine.budget import UsageBudget
+    from research_agent.engine.llm import LLM
+
+    notes = DS.Notes()
+    make_llm = None
+    if models is not None:
+        gs = store.get_settings()
+
+        def make_llm(tid):
+            return LLM(UsageBudget(store, tid, gs, limit_usd=DS.JOB_LIMIT_USD), models=models,
+                       **({"providers": providers} if providers else {}))
+    if load_data:
+        DS.run_due_feeds(store, market_db, now, make_llm, notes, scout_fn=scout_fn)
+    if make_llm is not None:
+        DS.classify_open(store, make_llm, notes)
+        DS.process_requests(store, market_db, make_llm, notes, scout_fn=scout_fn)
+    for line in notes.lines:
+        rep.add(line)
+    if notes.admin and mcfg is not None:
+        from research_agent.mail import messages as M
+
+        tr.send(M.build(mcfg, to=mcfg.admin, subject="Research agent: data updates",
+                        text="\n\n".join(notes.admin) + "\n\nDetails are on the dashboard's Data page."))

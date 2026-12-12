@@ -10,16 +10,18 @@ Messages (what the engine builds and keeps):
       (keeps Anthropic thinking blocks and Gemini thought signatures intact).
 
 Tools: {"name", "description", "input_schema" (JSON Schema), "strict": bool}
+       or a vendor-run tool: {"name": "web_search", "server": True, "max_uses": int}
+       (the vendor searches and reads results itself; nothing comes back as a tool call).
 Schema: a JSON Schema for a structured (JSON) reply, or None.
 Effort: "low" | "medium" | "high" | None; each adapter maps it to its own knob.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Protocol
 
-STOPS = ("end", "tool_use", "max_tokens", "refusal")
+STOPS = ("end", "tool_use", "max_tokens", "refusal", "pause")  # pause: a server tool ran long; call again
 
 
 class ProviderError(RuntimeError):

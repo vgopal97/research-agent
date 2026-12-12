@@ -22,7 +22,7 @@ from pathlib import Path
 from research_agent.engine import context as ctxmod
 from research_agent.engine import ledger as L
 from research_agent.engine import prompts as P
-from research_agent.engine.budget import BudgetStop, DropBudget, WorkerBudget
+from research_agent.engine.budget import BudgetStop, WorkerBudget
 from research_agent.engine.llm import LLM, LLMError
 from research_agent.engine.render import render_html
 from research_agent.engine.toolbox import Toolbox
@@ -150,7 +150,7 @@ class DropRun:
         ledger_line = next((f for f in self.ctx["ledger"] if f["finding_id"] == h["finding_id"]), None)
         return "\n".join([
             f"Topic: {self.ctx['title']}. Research question: {self.ctx['question']}",
-            f"Stocks: " + ", ".join(f"{s['symbol']} ({s['exchange']})" for s in self.ctx["stocks"]),
+            "Stocks: " + ", ".join(f"{s['symbol']} ({s['exchange']})" for s in self.ctx["stocks"]),
             f"Latest data in the database: {json.dumps(self.ctx['data_as_of'])}. Use no data after these dates.",
             f"Your hypothesis {h['id']}: {h['statement']}",
             f"Suggested test: {h['test']}",
@@ -164,6 +164,8 @@ class DropRun:
 
     def run_workers(self) -> None:
         hyps = self.plan["hypotheses"]
+        self.tb.topic = self.topic
+        self.tb.hypothesis_ids = {h["id"] for h in hyps}
         gs = self.llm.budget.gs
         n = max(1, min(len(hyps), self.topic["config"]["max_workers"]))
 

@@ -102,6 +102,15 @@ def main(argv: list[str] | None = None) -> int:
     sc.add_argument("--every", type=int, default=15, help="minutes between ticks")
     sc.add_argument("--no-web", action="store_true", help="scheduler only, no dashboard job")
 
+    da = sub.add_parser("data", help="data requests, feeds, the data agent and the scout")
+    da.add_argument("action", choices=["requests", "feeds", "request", "process", "run-feed", "approve", "disable",
+                                       "scout"])
+    da.add_argument("arg", nargs="?", help="feed name (run-feed/approve/disable), the data needed (request), "
+                                           "or a question (scout)")
+    da.add_argument("--topic", type=int)
+    da.add_argument("--link", default="", help="request: how the data links to the topic's stocks")
+    da.add_argument("--state-db", help="topic state database (default: $RA_STATE_DB or data/state.sqlite)")
+
     mt = sub.add_parser("metrics", help="cost, quality and cache report from traces and the state DB")
     mt.add_argument("--days", type=int, default=30)
     mt.add_argument("--state-db", help="topic state database (default: $RA_STATE_DB or data/state.sqlite)")
@@ -130,6 +139,8 @@ def main(argv: list[str] | None = None) -> int:
         return _service(a)
     if a.cmd == "metrics":
         return _metrics(a)
+    if a.cmd == "data":
+        return _data(a)
 
     try:
         if a.cmd in ("init", "load", "check"):
@@ -292,6 +303,61 @@ def _service(a) -> int:
     if a.action == "install" and not a.no_web:
         print("dashboard: " + "  ".join(SV.web_urls(os.environ.get("RA_WEB_HOST", "0.0.0.0"),
                                                     int(os.environ.get("RA_WEB_PORT", "8765")))))
+    return 0
+
+
+def _data(a) -> int:
+    from research_agent.dataagent import service as DS
+    from research_agent.engine.budget import UsageBudget
+    from research_agent.engine.llm import LLM, models_from_env
+    from research_agent.state.store import DEFAULT_STATE_DB, StateError, Store, make_engine
+
+    store = Store(make_engine(a.state_db or DEFAULT_STATE_DB))
+    gs = store.get_settings()
+
+    def make_llm(tid):
+        return LLM(UsageBudget(store, tid, gs, limit_usd=DS.JOB_LIMIT_USD), models=models_from_env())
+
+    try:
+        if a.action == "requests":
+            for r in store.data_requests():
+                print(f"R{r['request_id']:<4} {r['status']:<15} {r['scope'] or '-':<12} topic {r['topic_id']} "
+                      f"{r['hypothesis_id'] or ''}: {r['need'][:90]}" + (f"\n       {r['detail'][:200]}"
+                                                                         if r["detail"] else ""))
+        elif a.action == "feeds":
+            for f in store.feeds():
+                sp = f["spec"]
+                print(f"{f['name']:<28} {f['status']:<18} {sp['source']['kind']:<9} last ok {f['last_ok'] or '-'}"
+                      + (f"\n    error: {f['last_error'][:200]}" if f["last_error"] else ""))
+        elif a.action == "request":
+            if a.topic is None or not a.arg:
+                print("usage: ra data request --topic N \"data needed\" --link \"how it links to the stocks\"",
+                      file=sys.stderr)
+                return 2
+            text, _ = DS.submit_request(store, store.get_topic(a.topic), None, set(), "admin", a.arg,
+                                        a.link or "requested by the admin for all of the topic's stocks")
+            print(text)
+        elif a.action == "process":
+            notes = DS.Notes()
+            DS.classify_open(store, make_llm, notes)
+            DS.process_requests(store, a.db, make_llm, notes)
+            print("\n".join(notes.lines) or "nothing to do")
+        elif a.action == "run-feed":
+            ok, msg = DS.run_feed(store, a.db, store.feed(a.arg))
+            print(msg)
+            return 0 if ok else 1
+        elif a.action == "approve":
+            print(DS.approve_feed(store, a.db, store.feed(a.arg)["feed_id"]))
+        elif a.action == "disable":
+            store.set_feed_status(store.feed(a.arg)["feed_id"], "disabled")
+            print(f"{a.arg} disabled")
+        elif a.action == "scout":
+            from research_agent.dataagent.scout import scout
+
+            print(json.dumps(scout(make_llm(None), a.arg or ""), indent=1))
+    except StateError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
     return 0
 
 

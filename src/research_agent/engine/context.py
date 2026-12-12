@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from datetime import date, timedelta
 
+from research_agent.dataagent.service import data_notes
 from research_agent.engine.ledger import prob
 from research_agent.engine.toolbox import Toolbox
 from research_agent.state.store import Store
@@ -69,6 +70,8 @@ def gather(store: Store, tb: Toolbox, topic: dict, drop_id: int) -> dict:
         "recent_moves": moves,
         # Why this drop ran early (unusual moves, filings), if it did. Evidence ids are citable.
         "event_triggers": [{"evidence_id": e["evidence_id"], **json.loads(e["content"])} for e in triggers],
+        # Data the data agent added since the last drop; one-off fetches are unvalidated.
+        "data_notes": data_notes(store, tid, last_drop),
     }
 
 

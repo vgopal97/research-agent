@@ -94,7 +94,7 @@ class DropBudget:
         if self.store.spend_since(month, self.topic_id) >= self.cfg.monthly_budget_usd:
             raise BudgetStop(f"topic monthly budget reached (${self.cfg.monthly_budget_usd:.2f})")
 
-    def add(self, model: str, usage) -> tuple[int, float]:
+    def add(self, model: str, usage, role: str = "") -> tuple[int, float]:
         t, c = call_tokens(usage), call_cost(model, usage)
         with self.lock:
             self.tokens += t
@@ -153,8 +153,11 @@ class UsageBudget:
     cost: float = 0.0
     calls: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock)
+    limit_usd: float | None = None      # per job cap (data agent, scout); None = only the daily cap
 
     def check(self, role: str = "") -> None:
+        if self.limit_usd is not None and self.cost >= self.limit_usd:
+            raise BudgetStop(f"job budget reached (${self.limit_usd:.2f})")
         if self.topic_id is not None and not self.store.can_run(self.topic_id):
             raise BudgetStop("topic is no longer active (paused, closed or archived by the admin)")
         day = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)

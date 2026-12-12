@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+{% block title %}Data{% endblock %}
+{% block body %}
+<h1>Data</h1>
+<p class="muted small">Feeds the data agent built, and the data requests behind them. Free official sources go
+live on their own and are reported; paid or scraped sources wait for you here. Times IST.</p>
+
+<h2 style="margin-top:18px">Feeds</h2>
+<div class="card" style="padding:0 0 4px">
+{% if feeds %}
+<table><tr><th>Feed</th><th>Source</th><th>Status</th><th>Last OK</th><th></th></tr>
+{% for f in feeds %}
+<tr><td><b>ds_{{ f.name }}</b><br><span class="small">{{ f.spec.title }}</span>
+  <br><span class="small muted">{{ f.spec.url }}</span></td>
+<td class="small">{{ f.spec.source.name }}<br>{{ f.spec.source.kind }}{% if f.spec.api_key_env %} · key {{ f.spec.api_key_env }}{% endif %}
+  {% if f.spec.source.license_note %}<br><span class="muted">{{ f.spec.source.license_note }}</span>{% endif %}</td>
+<td>{{ f.status }}{% if f.last_error %}<br><span class="small" style="color:#b91c1c">{{ f.last_error[:200] }}</span>{% endif %}</td>
+<td class="small">{{ ist(f.last_ok) }}</td>
+<td style="white-space:nowrap">
+{% if f.status == "awaiting_approval" %}
+<form method="post" action="/data/feeds/{{ f.feed_id }}/approve" style="display:inline"><button class="btn primary">Approve</button></form>
+<form method="post" action="/data/feeds/{{ f.feed_id }}/reject" style="display:inline"><button class="btn danger">Reject</button></form>
+{% elif f.status in ("active", "broken") %}
+<form method="post" action="/data/feeds/{{ f.feed_id }}/disable" style="display:inline"><button class="btn">Disable</button></form>
+{% elif f.status == "disabled" %}
+<form method="post" action="/data/feeds/{{ f.feed_id }}/enable" style="display:inline"><button class="btn">Enable</button></form>
+{% endif %}</td></tr>
+{% endfor %}</table>
+{% else %}<p class="empty" style="padding:16px 20px">No feeds yet. They appear when research asks for data we don't have.</p>{% endif %}
+</div>
+
+<h2 style="margin-top:22px">Requests</h2>
+<div class="card" style="padding:0 0 4px">
+{% if requests %}
+<table><tr><th>#</th><th>Topic</th><th>Data needed</th><th>Scope</th><th>Status</th><th></th></tr>
+{% for r in requests %}
+<tr><td>R{{ r.request_id }}</td>
+<td>{% if r.topic_id %}<a href="/topics/{{ r.topic_id }}">{{ titles.get(r.topic_id, "#" ~ r.topic_id) }}</a>{% else %}—{% endif %}
+  {% if r.hypothesis_id %}<br><span class="small muted">{{ r.hypothesis_id }}</span>{% endif %}</td>
+<td>{{ r.need }}<br><span class="small muted">Link: {{ r.link }}</span></td>
+<td class="small">{{ r.scope or "—" }}</td>
+<td class="small">{{ r.status }}{% if r.detail %}<br><span class="muted">{{ r.detail[:240] }}</span>{% endif %}</td>
+<td style="white-space:nowrap">{% if r.status == "awaiting_admin" and not r.feed_id %}
+<form method="post" action="/data/requests/{{ r.request_id }}/accept" style="display:inline"><button class="btn primary">Accept</button></form>
+<form method="post" action="/data/requests/{{ r.request_id }}/reject" style="display:inline"><button class="btn danger">Reject</button></form>
+{% endif %}</td></tr>
+{% endfor %}</table>
+{% else %}<p class="empty" style="padding:16px 20px">No data requests yet.</p>{% endif %}
+</div>
+{% endblock %}

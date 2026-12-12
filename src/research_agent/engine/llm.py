@@ -38,7 +38,11 @@ def models_from_env() -> dict[str, ModelSpec]:
     return {"lead": parse_spec(lead), "worker": parse_spec(worker),
             "reviewer": parse_spec(os.environ.get("RA_REVIEWER_MODEL", worker)),
             "critic": parse_spec(os.environ.get("RA_CRITIC_MODEL", worker)),
-            "router": parse_spec(os.environ.get("RA_ROUTER_MODEL", worker))}
+            "router": parse_spec(os.environ.get("RA_ROUTER_MODEL", worker)),
+            # milestone 5: the data agent writes feed specs (rare, needs care); the scout browses
+            "data": parse_spec(os.environ.get("RA_DATA_MODEL", lead)),
+            "scout": parse_spec(os.environ.get("RA_SCOUT_MODEL", worker)),
+            "scope": parse_spec(os.environ.get("RA_SCOPE_MODEL", worker))}
 
 
 @dataclass
@@ -88,7 +92,7 @@ class LLM:
         except ProviderError as e:
             telemetry.emit("llm", **tags, ok=False, error=str(e)[:300])
             raise LLMError(f"{role}: {e}") from None
-        tokens, cost = self.budget.add(reply.model or spec.model, reply.usage)
+        tokens, cost = self.budget.add(reply.model or spec.model, reply.usage, role=role)
         u = reply.usage
         telemetry.emit("llm", **tags, ok=True, ms=tm.ms, stop=reply.stop, answered_by=reply.model,
                        input=u.input_tokens, output=u.output_tokens, cache_read=u.cache_read_tokens,
