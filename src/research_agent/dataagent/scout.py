@@ -149,7 +149,11 @@ def _wrap(fn):
 def scout(llm, question: str, context: str = "") -> dict:
     """Run the scout on a data question. Returns findings (FINDINGS_SCHEMA) plus 'stopped'."""
     prompt = f"Data needed: {question}\n" + (f"Context: {context}\n" if context else "")
-    r = run_loop(llm, role="scout", system=SYSTEM, prompt=prompt, tools=TOOLS,
+    tools = TOOLS
+    if llm.spec_for("scout").provider not in ("openai", "anthropic", "fake"):
+        tools = [t for t in TOOLS if not t.get("server")]      # no vendor search wired: read and probe only
+        prompt += "Web search isn't available: start from official sites you know and follow their links.\n"
+    r = run_loop(llm, role="scout", system=SYSTEM, prompt=prompt, tools=tools,
                  handlers={"fetch_page": _wrap(fetch_page), "probe_file": _wrap(probe_file)},
                  submit="submit_findings", max_turns=16, max_tool_calls=20, effort="medium")
     found = r.submitted or {"summary": f"no findings ({r.stopped or 'no answer'})", "sources": []}
