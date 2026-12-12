@@ -289,7 +289,11 @@ asks the **scout** where the data lives, writes a feed spec and tests it against
 until it validates, then:
 
 - free official sources, free APIs and RSS: the feed goes live and you get an email (act and report);
-- paid sources, scraping, or anything needing a key: the feed waits on the Data page for you;
+- paid sources, scraping, or anything needing a key: you get an email asking for approval, with
+  what research asked for and why, the source, its price and licence as the scout found them, and
+  what you'd do (sign up, add `NAME_API_KEY=...` to `.env`). Reply OK or NO, or use the Data page
+  (`RA_WEB_URL` sets the link if the dashboard isn't on this machine's WiFi address). Nothing is
+  bought or signed up for automatically; an approved feed waits until its key is in `.env`;
 - adjacent data: a one-off fetch into `scratch_<name>`, labelled unvalidated in the catalog and in
   the next drop's "Data notes"; a daily feed for it needs your approval.
 

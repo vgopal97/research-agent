@@ -45,6 +45,7 @@ class Source(BaseModel):
     homepage: str = ""
     kind: Literal[SOURCE_KINDS] = "official"   # type: ignore[valid-type]
     license_note: str = ""
+    price_note: str = Field("", description="what it costs (plan, price, free tier limits), from the scout")
 
 
 class FeedSpec(BaseModel):

@@ -518,6 +518,12 @@ def data_step(store: Store, market_db: Path, now: datetime, models, providers, m
         DS.process_requests(store, market_db, make_llm, notes, scout_fn=scout_fn)
     for line in notes.lines:
         rep.add(line)
+    if notes.approvals and mcfg is not None:
+        from research_agent.mail.service import send_feed_approval
+
+        for fid in notes.approvals:
+            send_feed_approval(store, tr, mcfg, fid)
+            rep.add(f"approval request emailed for feed {fid}")
     if notes.admin and mcfg is not None:
         from research_agent.mail import messages as M
 

@@ -115,6 +115,77 @@ def send_plan(store: Store, tr: Transport, cfg: MailConfig, topic_id: int, drop_
     _send(store, tr, msg, kind="plan", topic_id=topic_id, drop_id=drop_id)
 
 
+def dashboard_url(path: str = "") -> str:
+    """Where the admin opens the dashboard: RA_WEB_URL, else this machine's LAN address."""
+    import os
+
+    from research_agent.service import web_urls
+
+    base = os.environ.get("RA_WEB_URL") or web_urls(os.environ.get("RA_WEB_HOST", "0.0.0.0"),
+                                                    int(os.environ.get("RA_WEB_PORT", "8765")))[0]
+    return base.rstrip("/") + path
+
+
+def send_feed_approval(store: Store, tr: Transport, cfg: MailConfig, feed_id: int) -> None:
+    """Ask the admin to approve a paid or scraped source: what research asked for, what the source
+    is, what it costs, what they'd need to do. Reply OK / NO, or use the dashboard."""
+    from research_agent.dataagent.service import key_missing
+
+    f = store.feed(feed_id)
+    sp = f["spec"]
+    src = sp["source"]
+    req = store.data_request(f["request_id"]) if f["request_id"] else None
+    topic = store.get_topic(req["topic_id"]) if req and req["topic_id"] else None
+    note = next((e["detail"].split(": ", 1)[1] for e in store.activity(None, 300)
+                 if e["action"] == "feed_note" and e["detail"].startswith(f"{f['name']}: ")), "")
+    lines = [f"The data agent wants to add a {src['kind']} data source and needs your approval.", ""]
+    if req:
+        lines += ["What research asked for",
+                  f"  {req['need']}",
+                  f"  Why: {req['link']}" + (f" (topic \"{topic['title']}\", {req['hypothesis_id']})" if topic else ""),
+                  ""]
+    lines += ["Proposed source",
+              f"  {src['name']} ({src['kind']}){' - ' + src['homepage'] if src.get('homepage') else ''}",
+              f"  Data: {sp['title']}: {sp['description']}",
+              f"  Cost: {src.get('price_note') or 'not stated by the source; check before approving'}"]
+    if src.get("license_note"):
+        lines.append(f"  Licence: {src['license_note']}")
+    if note:
+        lines.append(f"  Data agent's note: {note}")
+    missing = key_missing(sp)
+    lines += ["", "If you approve"]
+    if sp.get("api_key_env"):
+        lines += [f"  1. Sign up at {src.get('homepage') or src['name']} and get an API key.",
+                  f"  2. Add it to .env in the project folder:  {sp['api_key_env']}=your-key",
+                  "     (the key is read only when this feed runs; no model ever sees it).",
+                  "  3. The feed starts loading on the next scheduler run after that."]
+    else:
+        lines.append("  The feed starts loading on the next scheduler run.")
+    lines += ["", "Reply OK to approve or NO to reject.",
+              f"Or open the Data page: {dashboard_url('/data')}",
+              "Nothing is bought or signed up for automatically."]
+    if not missing and sp.get("api_key_env"):
+        lines[-1] += f" ({sp['api_key_env']} is already set.)"
+    msg = M.build(cfg, to=cfg.admin, subject=f"Approve data source: {src['name']} for {sp['title']}"[:180],
+                  text="\n".join(lines), reply_tag=f"f{feed_id}")
+    _send(store, tr, msg, kind="feed_approval", topic_id=topic["topic_id"] if topic else None,
+          detail=f"feed {feed_id}")
+
+
+def _match_feed_approval(store: Store, m: M.Inbound) -> int | None:
+    for mid in m.thread_ids:
+        prev = store.mail(mid)
+        if prev and prev["kind"] == "feed_approval" and (prev["detail"] or "").startswith("feed "):
+            return int(prev["detail"].split()[1])
+    for a in m.to_addrs:
+        tag = re.search(r"\+f(\d+)@", a)
+        if tag and store.mails(kind="feed_approval", direction="out"):
+            fid = int(tag.group(1))
+            if any((r["detail"] or "") == f"feed {fid}" for r in store.mails(kind="feed_approval", direction="out")):
+                return fid
+    return None
+
+
 # ---- inbound -----------------------------------------------------------------------------
 
 @dataclass
@@ -181,6 +252,30 @@ def handle(store: Store, tr: Transport, cfg: MailConfig, raw: bytes, make_llm: C
     why = M.ignore_reason(m, cfg.address)
     if why:
         return done("ignored", why)
+
+    # data source approvals from the admin
+    if m.from_addr == cfg.admin:
+        fid = _match_feed_approval(store, m)
+        if fid is not None:
+            from research_agent.dataagent.service import approve_feed_later, key_missing, reject_feed
+
+            cmd, _ = M.approval_command(m.body_text)
+            try:
+                f = store.feed(fid)
+                if cmd == "approve":
+                    approve_feed_later(store, fid, actor="admin (email)")
+                    missing = key_missing(f["spec"])
+                    ack = f"Approved {f['name']}." + (f" It starts once {missing} is in .env." if missing
+                                                      else " It loads on the next scheduler run.")
+                elif cmd == "reject":
+                    reject_feed(store, fid, actor="admin (email)")
+                    ack = f"Rejected: {f['name']} won't be added."
+                else:
+                    ack = "Reply OK to approve or NO to reject; nothing changed."
+            except StateError as e:
+                ack = f"Nothing changed: {e}."
+            _reply(store, tr, cfg, m, ack, kind="ack")
+            return done("approval", f"{cmd} feed {fid}", kind="feed_reply")
 
     # plan approvals from the admin
     if m.from_addr == cfg.admin:

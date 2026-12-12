@@ -21,7 +21,7 @@ from research_agent.dataagent.agent import DataAgent, _hosts, repair_prompt, req
 from research_agent.engine.budget import BudgetStop
 from research_agent.engine.llm import LLMError
 from research_agent.state import schema as SS
-from research_agent.state.store import Store, utcnow
+from research_agent.state.store import StateError, Store, utcnow
 
 log = logging.getLogger(__name__)
 
@@ -40,6 +40,7 @@ class Notes:
     """What happened, for the tick report and the admin email."""
     lines: list[str] = field(default_factory=list)
     admin: list[str] = field(default_factory=list)
+    approvals: list[int] = field(default_factory=list)     # feeds that need the admin's yes (own email)
 
     def add(self, line: str, tell_admin: bool = False) -> None:
         log.info("%s", line)
@@ -160,6 +161,18 @@ def process_requests(store: Store, market_db: Path, make_llm: Callable[[int | No
                       + ("; giving up" if final else "; will retry"), tell_admin=final)
 
 
+def r_topic(req: dict) -> int | None:
+    return req.get("topic_id")
+
+
+def key_missing(spec_dict: dict) -> str | None:
+    """The env var a feed's key should be in, if it isn't set yet."""
+    import os
+
+    name = spec_dict.get("api_key_env") or ""
+    return name if name and not os.environ.get(name) else None
+
+
 def _accept(store: Store, market_db: Path, req: dict, topic: dict | None, spec: S.FeedSpec, note: str,
             notes: Notes) -> None:
     from research_agent import db
@@ -184,8 +197,10 @@ def _accept(store: Store, market_db: Path, req: dict, topic: dict | None, spec: 
     if not auto:
         fid = store.save_feed(spec.name, spec.model_dump(), "awaiting_approval", request_id=rid)
         store.update_data_request(rid, status="awaiting_admin", feed_id=fid, detail=note)
+        store.log(r_topic(req), "data agent", "feed_note", f"{spec.name}: {note[:900]}")
         notes.add(f"R{rid}: new {spec.source.kind} source {spec.source.name} for {spec.title} waits for your "
-                  "approval in the dashboard (Data page)", tell_admin=True)
+                  "approval")
+        notes.approvals.append(fid)
         return
     fid = store.save_feed(spec.name, spec.model_dump(), "active", request_id=rid)
     ok, msg = run_feed(store, market_db, store.feed(fid))
@@ -242,6 +257,14 @@ def due_feeds(store: Store, now: datetime) -> list[dict]:
 def run_due_feeds(store: Store, market_db: Path, now: datetime, make_llm: Callable[[int | None], object] | None,
                   notes: Notes, *, scout_fn=None) -> None:
     for f in due_feeds(store, now):
+        missing = key_missing(f["spec"])
+        if missing:
+            key = f"{f['name']} {date.today():%Y-%m-%d}"
+            if store.last_log("feed_waiting_key", key) is None:
+                store.log(None, "scheduler", "feed_waiting_key", f"{key}: {missing} not set")
+                notes.add(f"feed {f['name']} is approved but waits for its key: add {missing}=... to .env",
+                          tell_admin=True)
+            continue
         ok, msg = run_feed(store, market_db, f)
         if ok:
             notes.add(f"feed {f['name']}: {msg}")
@@ -300,13 +323,19 @@ def approve_feed(store: Store, market_db: Path, feed_id: int) -> str:
 def approve_feed_later(store: Store, feed_id: int, actor: str = "admin") -> None:
     """Dashboard approval: the feed turns active and loads on the next scheduler tick."""
     f = store.feed(feed_id)
+    if f["status"] not in ("awaiting_approval", "disabled"):
+        raise StateError(f"feed {f['name']} is {f['status']}, not waiting for approval")
     store.set_feed_status(feed_id, "active", actor=actor)
+    missing = key_missing(f["spec"])
     if f["request_id"]:
-        store.update_data_request(f["request_id"], status="done", detail="feed approved; loads on the next tick")
+        store.update_data_request(f["request_id"], status="done", detail="feed approved; " + (
+            f"loads once {missing} is in .env" if missing else "loads on the next tick"))
 
 
 def reject_feed(store: Store, feed_id: int, actor: str = "admin") -> None:
     f = store.feed(feed_id)
+    if f["status"] == "disabled":
+        raise StateError(f"feed {f['name']} is already off")
     store.set_feed_status(feed_id, "disabled", actor=actor)
     if f["request_id"]:
         store.update_data_request(f["request_id"], status="rejected", detail="source not approved by the admin")

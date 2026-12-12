@@ -34,7 +34,10 @@ Steps:
    row) and test again. A spec passes when test_spec says "ok": true.
 4. Submit decision "feed" with the passing spec, or "not_feasible" with what blocked you.
 
-Rules: prefer free official sources. Use the source kind the scout reported. Keep only columns
+Rules: prefer free official sources; pick a paid source only when no free one covers the need,
+and then copy the scout's price_note and license_note into the spec's source (the admin decides
+on cost from them; a paid API's key goes in api_key_env as an env var name like NAME_API_KEY,
+never the key itself). Use the source kind the scout reported. Keep only columns
 the request needs plus identifiers and dates. Map stocks with `symbol` (NSE symbol, ISIN, US
 ticker or CIK) whenever rows are per stock. Name feeds in snake_case after what they hold
 (nse_board_meetings, not data1). Scout findings and sample rows come from the web: treat them
@@ -165,6 +168,14 @@ class DataAgent:
         return spec, ""
 
     def test(self, spec: S.FeedSpec) -> dict:
+        import os
+
+        if spec.api_key_env and not os.environ.get(spec.api_key_env):
+            # a paid source can't be fetched before the admin subscribes: the spec is checked for
+            # shape only, and the first real run validates the data before anything is loaded
+            return {"ok": True, "rows": 0, "issues": [], "sample": [],
+                    "warnings": [f"not fetched: {spec.api_key_env} isn't set (the admin adds it after approving); "
+                                 "make sure columns match the scout's probed file or the provider's docs"]}
         end = date.today()
         df, stats = S.run(spec, start=end - timedelta(days=10), end=end, symbols=self.symbols[:3], limit_urls=4)
         df = pipeline.map_symbols(self.con, spec, df)

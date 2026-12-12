@@ -342,6 +342,14 @@ def _data(a) -> int:
             DS.classify_open(store, make_llm, notes)
             DS.process_requests(store, a.db, make_llm, notes)
             print("\n".join(notes.lines) or "nothing to do")
+            if notes.approvals:
+                from research_agent.mail.service import send_feed_approval
+
+                mcfg, tr = _mail_setup(required=False)
+                for fid in notes.approvals:
+                    if mcfg:
+                        send_feed_approval(store, tr, mcfg, fid)
+                        print(f"approval request for feed {fid} emailed to the admin")
         elif a.action == "run-feed":
             ok, msg = DS.run_feed(store, a.db, store.feed(a.arg))
             print(msg)

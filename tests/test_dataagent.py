@@ -309,7 +309,7 @@ def test_paid_source_waits_for_admin_then_dashboard_approves(store, market_db, m
     r = store.data_request(rid)
     f = store.feed(r["feed_id"])
     assert r["status"] == "awaiting_admin" and f["status"] == "awaiting_approval"
-    assert any("waits for your approval" in a for a in notes.admin)
+    assert notes.approvals == [f["feed_id"]]
     c = TestClient(create_app(store, "pw"))
     page = c.get("/data", auth=("admin", "pw"))
     assert page.status_code == 200 and "nse_board_meetings" in page.text and "Approve" in page.text
@@ -426,3 +426,54 @@ def test_scout_loop_returns_findings(web, store):
     probe_result = [m for role, msgs in prov.seen for m in msgs if m["role"] == "user"][-1]
     assert "SYMBOL,PURPOSE" in json.dumps(probe_result["content"], default=str)
     assert [n for n in scout.TOOLS if n.get("server")][0]["name"] == "web_search"
+
+
+def test_paid_source_emails_admin_with_cost_and_reply_ok_approves(store, market_db, mdb, web, monkeypatch):
+    from research_agent.mail.config import MailConfig
+    from research_agent.mail.service import poll
+    from research_agent.mail.transport import MemoryTransport
+    from test_mail import inbound
+
+    monkeypatch.delenv("BM_API_KEY", raising=False)
+    monkeypatch.setenv("RA_WEB_URL", "http://192.168.1.20:8765")
+    tid = make_topic(store, market_db, cadence="manual")
+    _, rid = DS.submit_request(store, store.get_topic(tid), None, {"H1"}, "H1", "NSE board meeting dates feed",
+                               "results days for ALPHA and BETA")
+    store.update_data_request(rid, scope="in_scope")
+    paid_spec = {**SPEC, "api_key_env": "BM_API_KEY", "api_key_param": "apikey",
+                 "source": {**SPEC["source"], "kind": "paid", "price_note": "Basic plan $29/month",
+                            "license_note": "internal use only"}}
+    paid = {**FINDINGS, "sources": [{**FINDINGS["sources"][0], "kind": "paid", "price_note": "Basic plan $29/month"}]}
+    cfg = MailConfig(address="agent.research@gmail.com", password="x", admin="boss@example.com")
+    tr = MemoryTransport()
+    monkeypatch.setattr(SC, "find_triggers", lambda *a, **k: None)
+    SC.tick(store, mdb, now_utc=utcnow(), models=MODELS, providers={"fake": Script(data=agent_script(paid_spec))},
+            mcfg=cfg, tr=tr, load_data=False, run=False, scout_fn=lambda llm, q: dict(paid))
+    [ask] = [m for m in tr.sent if m["Subject"].startswith("Approve data source")]
+    body = ask.get_body(("plain",)).get_content()
+    assert ask["To"] == "boss@example.com" and "+f" in ask["Reply-To"]
+    for want in ("NSE board meeting dates feed", "Cost: Basic plan $29/month", "Licence: internal use only",
+                 "BM_API_KEY=your-key", "Reply OK to approve", "http://192.168.1.20:8765/data",
+                 "Nothing is bought or signed up for automatically"):
+        assert want in body, want
+    fid = store.data_request(rid)["feed_id"]
+    assert store.feed(fid)["status"] == "awaiting_approval"
+
+    tr.deliver(inbound(cfg.admin, "OK", reply_to=ask, to=ask["Reply-To"]))
+    res = poll(store, tr, cfg, lambda t: None)
+    assert [h["status"] for h in res.handled] == ["approval"]
+    assert store.feed(fid)["status"] == "active"
+    ack = tr.sent[-1].get_body(("plain",)).get_content()
+    assert "starts once BM_API_KEY is in .env" in ack
+
+    # approved but no key yet: the scheduler waits (no failed runs, no repairs) and says so once a day
+    notes = DS.Notes()
+    for _ in range(2):
+        DS.run_due_feeds(store, mdb, utcnow(), None, notes)
+    assert store.feed(fid)["status"] == "active" and store.feed(fid)["last_run"] is None
+    assert sum("waits for its key" in a for a in notes.admin) == 1
+
+    # a second OK changes nothing
+    tr.deliver(inbound(cfg.admin, "OK", reply_to=ask))
+    poll(store, tr, cfg, lambda t: None)
+    assert "Nothing changed" in tr.sent[-1].get_body(("plain",)).get_content()
