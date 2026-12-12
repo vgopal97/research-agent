@@ -72,6 +72,14 @@ def main(argv: list[str] | None = None) -> int:
     c = sub.add_parser("catalog", help="search the dataset catalog")
     c.add_argument("query")
     sub.add_parser("check", help="run data quality checks")
+    dr = sub.add_parser("drop", help="run research drops (needs ANTHROPIC_API_KEY or `ant auth login`)")
+    dr.add_argument("action", choices=["run", "run-pending"],
+                    help="run: one topic's pending drop (requests one if none); run-pending: all active topics")
+    dr.add_argument("--topic", type=int, help="topic id (for run)")
+    dr.add_argument("--state-db", help="topic state database (default: $RA_STATE_DB or data/state.sqlite)")
+    dr.add_argument("--out", type=Path, default=Path("data/drops"), help="folder for the rendered HTML")
+    dr.add_argument("--as-of", help="research as of this date (backtests); default now")
+
     w = sub.add_parser("web", help="admin dashboard for research topics (localhost)")
     w.add_argument("--state-db", default=None, help="topic state DB: SQLite path or SQLAlchemy URL "
                                                     "(default: $RA_STATE_DB or data/state.sqlite)")
@@ -83,6 +91,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if a.cmd == "web":
         return _web(a)
+    if a.cmd == "drop":
+        return _drop(a)
 
     try:
         if a.cmd in ("init", "load", "check"):
@@ -179,3 +189,51 @@ def _web(a) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+def _drop(a) -> int:
+    from research_agent.engine.budget import DropBudget
+    from research_agent.engine.drop import run_drop
+    from research_agent.engine.llm import LLM, make_client
+    from research_agent.state.store import DEFAULT_STATE_DB, StateError, Store, make_engine
+
+    store = Store(make_engine(a.state_db or DEFAULT_STATE_DB))
+    if not Path(a.db).exists():
+        print(f"no market database at {a.db}", file=sys.stderr)
+        return 2
+    todo: list[tuple[int, int]] = []
+    if a.action == "run":
+        if a.topic is None:
+            print("--topic is required for `ra drop run`", file=sys.stderr)
+            return 2
+        pending = [d for d in store.drops(a.topic) if d["status"] == "pending"]
+        try:
+            did = pending[-1]["drop_id"] if pending else store.request_drop(a.topic, trigger="admin", actor="cli")
+        except StateError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
+        todo.append((a.topic, did))
+    else:
+        for t in store.list_topics():
+            if store.can_run(t["topic_id"]):
+                todo += [(t["topic_id"], d["drop_id"]) for d in store.drops(t["topic_id"]) if d["status"] == "pending"]
+    if not todo:
+        print("no pending drops")
+        return 0
+    client = make_client()
+    con = db.connect_readonly(a.db)
+    rc = 0
+    for tid, did in todo:
+        t = store.get_topic(tid)
+        from research_agent.state.config import TopicConfig
+
+        budget = DropBudget(store, tid, did, TopicConfig.model_validate(t["config"]), store.get_settings())
+        llm = LLM(client, budget)
+        print(f"topic {tid} drop {did}: running")
+        run_drop(store, llm, con, tid, did, out_dir=a.out, as_of=a.as_of)
+        d = store.get_drop(tid, did)
+        print(f"topic {tid} drop {did}: {d['status']} · ${d['cost_usd']:.2f} · {d['tokens']:,} tokens"
+              + (f" · {d['error']}" if d["error"] else "")
+              + (f" · {a.out / f'topic{tid}-drop{did}.html'}" if d["status"] == "done" else ""))
+        rc = rc or (0 if d["status"] == "done" else 1)
+    return rc

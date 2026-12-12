@@ -1,0 +1,126 @@
+"""Database tools for workers. Every successful call is saved as evidence with an ID the
+model must cite (E12). Output is capped so summarising happens in code, not in context.
+
+Shared across the workers of a drop: one read-only DuckDB connection (a cursor per call),
+a query cache (the same call by two workers runs once), and the evidence store.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from dataclasses import dataclass, field
+
+from research_agent.state.store import Store
+from research_agent.tools.catalog_search import catalog_search
+from research_agent.tools.common import ToolError
+from research_agent.tools.event_study import event_study
+from research_agent.tools.filings import filings
+from research_agent.tools.price_stats import price_stats
+from research_agent.tools.sql import run_sql
+
+MAX_CHARS = 8000  # about 2,000 tokens
+
+_EXCH = {"type": "string", "enum": ["NSE", "US"], "description": "Exchange of the symbol"}
+_DATE = {"type": "string", "description": "YYYY-MM-DD"}
+
+TOOLS = [
+    {"name": "price_stats",
+     "description": "Split/bonus-adjusted return, volatility, drawdown, beta and liquidity for one stock "
+                    "over a window, versus its market benchmark (Nifty 50 for NSE, QQQ for US). "
+                    "Returns are fractions (0.042 = 4.2%).",
+     "input_schema": {"type": "object", "properties": {
+         "symbol": {"type": "string"}, "exchange": _EXCH, "start": _DATE, "end": _DATE},
+         "required": ["symbol", "exchange", "start", "end"], "additionalProperties": False}},
+    {"name": "event_study",
+     "description": "Market-model event study: cumulative abnormal returns (CAR) around event dates with "
+                    "t-statistics. Use for results days, announcements, policy dates. Returns are fractions.",
+     "input_schema": {"type": "object", "properties": {
+         "symbol": {"type": "string"}, "exchange": _EXCH,
+         "event_dates": {"type": "array", "items": {"type": "string"},
+                         "description": "Dates or UTC timestamps; a US filing's `event` field works as is"},
+         "pre": {"type": "integer", "description": "Trading days before day 0 (default 5)"},
+         "post": {"type": "integer", "description": "Trading days after day 0 (default 10)"}},
+         "required": ["symbol", "exchange", "event_dates"], "additionalProperties": False}},
+    {"name": "filings",
+     "description": "US SEC filings for a stock (10-K, 10-Q, 8-K with items; 8-K item 2.02 = results). "
+                    "US only.",
+     "input_schema": {"type": "object", "properties": {
+         "symbol": {"type": "string"},
+         "forms": {"type": "array", "items": {"type": "string"}},
+         "items": {"type": "array", "items": {"type": "string"}},
+         "start": _DATE, "end": _DATE},
+         "required": ["symbol"], "additionalProperties": False}},
+    {"name": "sql",
+     "description": "One read-only DuckDB SQL query over the whole market database (at most 50 rows back; "
+                    "aggregate in SQL). Use views prices_latest, price_adjustments_latest, "
+                    "index_levels_latest, fx_rates_latest and tables securities, security_ids, "
+                    "corporate_actions, index_members, filings, catalog. Use catalog_search first if unsure.",
+     "input_schema": {"type": "object", "properties": {"query": {"type": "string"}},
+                      "required": ["query"], "additionalProperties": False}},
+    {"name": "catalog_search",
+     "description": "Search the data catalog (what datasets exist, their columns and coverage).",
+     "input_schema": {"type": "object", "properties": {"query": {"type": "string"}},
+                      "required": ["query"], "additionalProperties": False}},
+]
+
+
+@dataclass
+class Toolbox:
+    con: object                 # duckdb read-only connection
+    store: Store
+    topic_id: int
+    drop_id: int
+    as_of: object = None
+    cache: dict = field(default_factory=dict)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    key_locks: dict = field(default_factory=dict)
+
+    def _run(self, name: str, a: dict) -> dict:
+        cur = self.con.cursor()
+        try:
+            if name == "price_stats":
+                return price_stats(cur, a["symbol"], a["start"], a["end"], exchange=a.get("exchange", "NSE"),
+                                   as_of=self.as_of)
+            if name == "event_study":
+                return event_study(cur, a["symbol"], a["event_dates"], pre=a.get("pre", 5), post=a.get("post", 10),
+                                   exchange=a.get("exchange", "NSE"), as_of=self.as_of)
+            if name == "filings":
+                return filings(cur, a["symbol"], forms=a.get("forms"), items=a.get("items"), start=a.get("start"),
+                               end=a.get("end"), as_of=self.as_of)
+            if name == "sql":
+                return run_sql(cur, a["query"])
+            if name == "catalog_search":
+                return catalog_search(cur, a["query"])
+        finally:
+            cur.close()
+        raise ToolError(f"unknown tool {name}")
+
+    def call(self, name: str, args: dict, caller: str = "") -> tuple[str, int | None, bool]:
+        """Run a tool. Returns (text for the model, evidence_id or None, is_error)."""
+        key = (name, json.dumps(args, sort_keys=True, default=str))
+        with self.lock:
+            klock = self.key_locks.setdefault(key, threading.Lock())
+        with klock:  # identical calls from parallel workers run once
+            return self._call(name, args, key, caller)
+
+    def _call(self, name: str, args: dict, key, caller: str) -> tuple[str, int | None, bool]:
+        with self.lock:
+            hit = self.cache.get(key)
+        if hit:
+            eid, text = hit
+            return f"evidence_id: E{eid} (cached)\n{text}", eid, False
+        try:
+            out = self._run(name, args)
+        except (ToolError, KeyError, TypeError, ValueError) as e:
+            return f"error: {e}", None, True
+        except Exception as e:  # duckdb errors etc.: report, don't crash the worker
+            return f"error: {e.__class__.__name__}: {e}", None, True
+        text = json.dumps(out, default=str)
+        if len(text) > MAX_CHARS:
+            text = text[:MAX_CHARS] + ' ... [truncated: narrow the query or aggregate in SQL]'
+        eid = self.store.add_evidence(self.topic_id, self.drop_id, "tool",
+                                      f"{name} {key[1]}" + (f" ({caller})" if caller else ""), text)
+        with self.lock:
+            self.cache[key] = (eid, text)
+        return f"evidence_id: E{eid}\n{text}", eid, False

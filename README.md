@@ -8,7 +8,7 @@ design summary" doc.
 Principles: **code handles data, models handle judgement** (numbers come from tools, never
 from model arithmetic); **nothing runs continuously**; **the admin sets rules once**.
 
-## Status: milestone 1, data foundation
+## Status: milestone 2, first research drop
 
 | Piece | State |
 |---|---|
@@ -25,7 +25,9 @@ from model arithmetic); **nothing runs continuously**; **the admin sets rules on
 | US identity: composite FIGI keys (survive ticker changes; reused tickers stay separate), CIK | done |
 | SEC EDGAR filings with acceptance times; `filings` tool; after-close events roll to next session | done |
 | Benchmarks: Nifty 50 (NSE), QQQ / SPY / sector ETFs (US); Nasdaq-100 membership | done |
-| Postgres topic state, research engine, email | later milestones |
+| Admin dashboard and topic state (SQLite now, Postgres later) | done |
+| Research engine: lead plans, workers test in parallel, ledger, critic, verifier, HTML drop | done |
+| Email gateway, reply router, scheduler, telemetry | later milestones |
 
 ## Quick start
 
@@ -107,6 +109,42 @@ Contract for the research engine and scheduler: call `Store.can_run(topic_id)` b
 drop step and model call, and stop when it returns False (paused, closed or deleted). Pausing,
 closing or deleting a topic cancels its queued drops.
 
+## Research drops
+
+```bash
+ant auth login                       # or: export ANTHROPIC_API_KEY=...
+uv run ra drop run --topic 1         # runs the topic's pending drop (requests one if none)
+uv run ra drop run-pending           # every pending drop of every active topic (for cron)
+```
+
+The rendered drop goes to `data/drops/topic<T>-drop<D>.html` and onto the drop's page in the
+dashboard. A drop runs the design doc's six steps:
+
+1. **Context** (code): brief, ledger, open backlog, and each stock's move since the last drop
+   (first drop: last 90 days) from `price_stats`.
+2. **Plan** (lead, `claude-opus-5-5`): 3-6 testable hypotheses with a test and a disproof each,
+   at least 20% the agent's own angles or tests against the current view. A small model reviews
+   it, code checks it, and the lead revises once if either finds problems.
+3. **Test** (workers, `claude-haiku-5-5`, in parallel): each runs the database tools and submits
+   one structured finding. Every tool output is saved as evidence (`E12`); identical calls run
+   once per drop.
+4. **Update confidence** (code): the worker picks a strength bucket; code maps it to a likelihood
+   ratio, downgrades "strong" without n >= 30 and an out-of-sample check, counts each origin
+   once, and caps the move at ±1.5 log-odds per drop.
+5. **Critic** (small model) argues against the biggest moves; **verifier** (code) checks every
+   number in the write-up against the tool outputs. The lead gets one chance to fix untraced
+   numbers; any left are marked ⚠.
+6. **Compose** (lead, JSON) and a template renders HTML. Admin notes at the bottom list the
+   quality gates, plan, cost and tokens (they will be stripped from stakeholder emails).
+
+Hard limits are enforced in code before every model call: topic still active (`can_run`),
+drop tokens, drop time, topic monthly budget, global daily budget, and per worker turns, tool
+calls, tokens and time (wrap-up prompt at 80%). Loop detection stops a worker after the same
+call 3 times, 4 calls with no new evidence, or 3 errors in a row; its partial finding is kept.
+A pause or close mid-drop cancels the drop; a budget stop fails it. Findings already written
+stay in the ledger either way. Models can be changed with `RA_LEAD_MODEL` / `RA_WORKER_MODEL`.
+Lead calls use the API's server-side refusal fallback.
+
 ## Layout
 
 ```
@@ -121,6 +159,7 @@ src/research_agent/
   tools/              research tools; each returns a JSON-ready dict
   state/              topic state: schema, admin rules (config.py), store (the only writer)
   web/                admin dashboard (FastAPI, server-rendered templates)
+  engine/             research drops: budgets, LLM wrapper, toolbox, workers, ledger, verifier, render
   cli.py              `ra` command
 tests/                synthetic market with known answers (split, ISIN change, planted events)
 ```

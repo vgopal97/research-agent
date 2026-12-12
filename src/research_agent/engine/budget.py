@@ -1,0 +1,122 @@
+"""Hard limits for a drop, enforced in code before every LLM call (design doc: guardrails).
+
+One DropBudget per drop, shared by the lead and all workers (thread-safe). Each worker gets
+a WorkerBudget on top. A check that fails raises BudgetStop; the caller keeps partial work.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from dataclasses import dataclass, field
+from datetime import timedelta
+
+from research_agent.state.config import GlobalSettings, TopicConfig
+from research_agent.state.store import Store, utcnow
+
+# USD per million tokens: (input, output, cache read). Cache writes cost 1.25x input.
+# Source: Anthropic price list cached 2026-11; Haiku 5.5 prompts over 100k tokens cost more,
+# which workers never reach (worker budget 150k in total).
+PRICES = {
+    "claude-opus-5-5": (4.00, 20.00, 0.20),
+    "claude-sonnet-5-5": (2.00, 10.00, 0.10),
+    "claude-haiku-5-5": (0.10, 0.50, 0.01),
+}
+FALLBACK_PRICE = (10.00, 50.00, 1.00)  # unknown model: assume expensive
+
+
+def call_cost(model: str, usage) -> float:
+    pin, pout, pcache = PRICES.get(model, FALLBACK_PRICE)
+    g = lambda k: (getattr(usage, k, None) if not isinstance(usage, dict) else usage.get(k)) or 0  # noqa: E731
+    return (g("input_tokens") * pin + g("cache_creation_input_tokens") * pin * 1.25
+            + g("cache_read_input_tokens") * pcache + g("output_tokens") * pout) / 1e6
+
+
+def call_tokens(usage) -> int:
+    g = lambda k: (getattr(usage, k, None) if not isinstance(usage, dict) else usage.get(k)) or 0  # noqa: E731
+    return g("input_tokens") + g("cache_creation_input_tokens") + g("cache_read_input_tokens") + g("output_tokens")
+
+
+class BudgetStop(RuntimeError):
+    """A drop-level limit was hit, or the admin paused/closed the topic. Stops the drop; never retried."""
+
+
+class WorkerStop(BudgetStop):
+    """A worker's own limit was hit. Stops that worker only; its partial finding is kept."""
+
+
+@dataclass
+class DropBudget:
+    store: Store
+    topic_id: int
+    drop_id: int
+    cfg: TopicConfig
+    gs: GlobalSettings
+    started: float = field(default_factory=time.monotonic)
+    tokens: int = 0
+    cost: float = 0.0
+    calls: int = 0
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def check(self, role: str = "") -> None:
+        """Before every drop step and LLM call."""
+        if not self.store.can_run(self.topic_id):
+            raise BudgetStop("topic is no longer active (paused, closed or archived by the admin)")
+        if self.tokens >= self.cfg.drop_token_budget:
+            raise BudgetStop(f"drop token budget reached ({self.tokens:,} of {self.cfg.drop_token_budget:,})")
+        if time.monotonic() - self.started > self.gs.drop_time_limit_min * 60:
+            raise BudgetStop(f"drop time limit reached ({self.gs.drop_time_limit_min} min)")
+        now = utcnow()
+        day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        if self.store.spend_since(day) >= self.gs.global_daily_budget_usd:
+            raise BudgetStop(f"global daily budget reached (${self.gs.global_daily_budget_usd:.2f})")
+        month = day.replace(day=1)
+        if self.store.spend_since(month, self.topic_id) >= self.cfg.monthly_budget_usd:
+            raise BudgetStop(f"topic monthly budget reached (${self.cfg.monthly_budget_usd:.2f})")
+
+    def add(self, model: str, usage) -> tuple[int, float]:
+        t, c = call_tokens(usage), call_cost(model, usage)
+        with self.lock:
+            self.tokens += t
+            self.cost += c
+            self.calls += 1
+            tokens, cost = self.tokens, self.cost
+        self.store.record_drop_usage(self.drop_id, cost, tokens)
+        return t, c
+
+    @property
+    def fraction_used(self) -> float:
+        return self.tokens / self.cfg.drop_token_budget
+
+
+@dataclass
+class WorkerBudget:
+    """Per-worker limits: turns, tool calls, tokens, wall time. wrap_up() is the 80% signal."""
+    max_turns: int
+    max_tool_calls: int
+    max_tokens: int
+    time_limit: timedelta
+    started: float = field(default_factory=time.monotonic)
+    turns: int = 0
+    tool_calls: int = 0
+    tokens: int = 0
+
+    @classmethod
+    def from_settings(cls, gs: GlobalSettings) -> "WorkerBudget":
+        return cls(gs.worker_max_turns, gs.worker_max_tool_calls, gs.worker_token_budget,
+                   timedelta(minutes=gs.worker_time_limit_min))
+
+    def elapsed(self) -> float:
+        return time.monotonic() - self.started
+
+    def check(self) -> None:
+        if self.turns >= self.max_turns:
+            raise WorkerStop(f"worker turn limit ({self.max_turns})")
+        if self.tokens >= self.max_tokens:
+            raise WorkerStop(f"worker token budget ({self.max_tokens:,})")
+        if self.elapsed() > self.time_limit.total_seconds():
+            raise WorkerStop(f"worker time limit ({self.time_limit})")
+
+    def wrap_up(self) -> bool:
+        return (self.turns >= 0.8 * self.max_turns or self.tool_calls >= 0.8 * self.max_tool_calls
+                or self.tokens >= 0.8 * self.max_tokens or self.elapsed() >= 0.8 * self.time_limit.total_seconds())

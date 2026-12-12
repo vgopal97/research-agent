@@ -290,6 +290,118 @@ class Store:
             self._log(c, topic_id, actor, "backlog_add", question.strip()[:200])
         return iid
 
+    # ---- engine write side (research drops) -------------------------------------------
+    def start_drop(self, topic_id: int, drop_id: int, actor: str = "engine") -> None:
+        """pending -> running. Refuses unless the topic is active."""
+        if not self.can_run(topic_id):
+            raise StateError("topic is not active")
+        with self.eng.begin() as c:
+            n = c.execute(update(S.drops).where(S.drops.c.topic_id == topic_id, S.drops.c.drop_id == drop_id,
+                                                S.drops.c.status == "pending")
+                          .values(status="running", started_at=utcnow())).rowcount
+            if not n:
+                raise StateError("only a pending drop can start")
+            self._log(c, topic_id, actor, "drop_start", f"drop {drop_id} started")
+
+    def record_drop_usage(self, drop_id: int, cost_usd: float, tokens: int) -> None:
+        """Running totals, written after every LLM call so spend checks see them."""
+        with self.eng.begin() as c:
+            c.execute(update(S.drops).where(S.drops.c.drop_id == drop_id)
+                      .values(cost_usd=float(cost_usd), tokens=int(tokens)))
+
+    def finish_drop(self, topic_id: int, drop_id: int, *, status: str = "done", summary: str | None = None,
+                    email_html: str | None = None, error: str | None = None, actor: str = "engine") -> None:
+        if status not in ("done", "failed", "cancelled"):
+            raise StateError(f"bad final status {status!r}")
+        with self.eng.begin() as c:
+            c.execute(update(S.drops).where(S.drops.c.topic_id == topic_id, S.drops.c.drop_id == drop_id)
+                      .values(status=status, finished_at=utcnow(), summary=summary, email_html=email_html,
+                              error=error))
+            self._log(c, topic_id, actor, "drop_" + status,
+                      f"drop {drop_id} {status}" + (f": {error[:300]}" if error else ""))
+
+    def add_evidence(self, topic_id: int, drop_id: int | None, source_type: str, source_ref: str,
+                     content: str) -> int:
+        with self.eng.begin() as c:
+            return c.execute(insert(S.evidence).values(
+                topic_id=topic_id, drop_id=drop_id, source_type=source_type, source_ref=source_ref,
+                content=content, created_at=utcnow())).inserted_primary_key[0]
+
+    def evidence(self, topic_id: int, ids: list[int] | None = None, drop_id: int | None = None) -> list[dict]:
+        q = select(S.evidence).where(S.evidence.c.topic_id == topic_id)
+        if ids is not None:
+            q = q.where(S.evidence.c.evidence_id.in_(list(ids)))
+        if drop_id is not None:
+            q = q.where(S.evidence.c.drop_id == drop_id)
+        with self.eng.connect() as c:
+            return [dict(r) for r in c.execute(q.order_by(S.evidence.c.evidence_id)).mappings()]
+
+    def add_finding(self, topic_id: int, claim: str, log_odds: float = 0.0, evidence_ids=(),
+                    actor: str = "engine") -> int:
+        now = utcnow()
+        with self.eng.begin() as c:
+            fid = c.execute(insert(S.findings).values(
+                topic_id=topic_id, claim=claim.strip(), log_odds=float(log_odds), as_of=now,
+                evidence_ids=list(evidence_ids), status="open", updated_at=now)).inserted_primary_key[0]
+            self._log(c, topic_id, actor, "finding_add", f"F{fid}: {claim.strip()[:200]}")
+        return fid
+
+    def update_finding(self, topic_id: int, finding_id: int, *, log_odds: float, evidence_ids, status: str,
+                       drop_id: int | None = None, detail: dict | None = None, actor: str = "engine") -> None:
+        """Ledger update. The history (one audit entry per update, JSON detail) is what the
+        settled-claim rule reads."""
+        import json
+
+        now = utcnow()
+        with self.eng.begin() as c:
+            n = c.execute(update(S.findings).where(S.findings.c.topic_id == topic_id,
+                                                   S.findings.c.finding_id == finding_id)
+                          .values(log_odds=float(log_odds), evidence_ids=list(evidence_ids), status=status,
+                                  as_of=now, updated_at=now)).rowcount
+            if not n:
+                raise StateError("no such finding")
+            self._log(c, topic_id, actor, "ledger_update", json.dumps(
+                {"finding_id": finding_id, "drop_id": drop_id, "log_odds": round(float(log_odds), 4),
+                 "status": status, **(detail or {})}, default=str))
+
+    def ledger_history(self, topic_id: int) -> list[dict]:
+        """Ledger updates oldest first, parsed from the audit log."""
+        import json
+
+        with self.eng.connect() as c:
+            rows = c.execute(select(S.audit_log.c.at, S.audit_log.c.detail).where(
+                S.audit_log.c.topic_id == topic_id, S.audit_log.c.action == "ledger_update")
+                .order_by(S.audit_log.c.entry_id)).all()
+        out = []
+        for at, detail in rows:
+            try:
+                out.append({"at": at, **json.loads(detail)})
+            except (TypeError, ValueError):
+                continue
+        return out
+
+    def set_backlog_status(self, topic_id: int, item_ids, status: str, actor: str = "engine") -> None:
+        if status not in ("open", "planned", "answered", "rejected"):
+            raise StateError(f"bad backlog status {status!r}")
+        ids = list(item_ids)
+        if not ids:
+            return
+        with self.eng.begin() as c:
+            c.execute(update(S.backlog).where(S.backlog.c.topic_id == topic_id, S.backlog.c.item_id.in_(ids))
+                      .values(status=status))
+            self._log(c, topic_id, actor, "backlog_" + status, ", ".join(f"#{i}" for i in ids))
+
+    def log(self, topic_id: int | None, actor: str, action: str, detail: str) -> None:
+        with self.eng.begin() as c:
+            self._log(c, topic_id, actor, action, detail)
+
+    def spend_since(self, since: datetime, topic_id: int | None = None) -> float:
+        q = select(func.coalesce(func.sum(S.drops.c.cost_usd), 0.0)).where(S.drops.c.requested_at >= since)
+        if topic_id is not None:
+            q = q.where(S.drops.c.topic_id == topic_id)
+        with self.eng.connect() as c:
+            return float(c.execute(q).scalar())
+
     def activity(self, topic_id: int | None = None, limit: int = 100) -> list[dict]:
         with self.eng.connect() as c:
             q = select(S.audit_log).order_by(S.audit_log.c.at.desc(), S.audit_log.c.entry_id.desc()).limit(limit)
