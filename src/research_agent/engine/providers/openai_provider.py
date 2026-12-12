@@ -1,20 +1,29 @@
-"""OpenAI Chat Completions adapter (official `openai` SDK). Also works with any
-OpenAI-compatible endpoint via OPENAI_BASE_URL (the SDK reads it)."""
+"""OpenAI adapter (official `openai` SDK).
+
+Default: the Responses API, which current reasoning models need for tool calls with
+reasoning on (GPT-6 models take function calls on Chat Completions only with
+reasoning_effort "none"). Runs with store=False; reasoning items come back encrypted and
+are replayed unchanged within the drop.
+
+RA_OPENAI_API=chat switches to Chat Completions, for OpenAI-compatible endpoints set with
+OPENAI_BASE_URL (the SDK reads it)."""
 
 from __future__ import annotations
 
 import json
+import os
 
 from research_agent.engine.providers.base import ProviderError, Reply, ToolCall, Usage, user_blocks
 
-REASONING_PREFIXES = ("o1", "o3", "o4", "gpt-5")  # models that take reasoning_effort
+REASONING_PREFIXES = ("o1", "o3", "o4", "gpt-5", "gpt-6")  # models that take reasoning_effort
 
 
 class OpenAIProvider:
     name = "openai"
 
-    def __init__(self, client=None):
+    def __init__(self, client=None, api: str | None = None):
         self._client = client
+        self.api = api or os.environ.get("RA_OPENAI_API", "responses")
 
     @property
     def client(self):
@@ -71,10 +80,12 @@ class OpenAIProvider:
     def complete(self, *, model, system, messages, tools=None, schema=None, effort=None, max_tokens=16000) -> Reply:
         import openai
 
-        kw = self.request(model=model, system=system, messages=messages, tools=tools, schema=schema, effort=effort,
-                          max_tokens=max_tokens)
+        chat = self.api == "chat"
+        builder = self.request if chat else self.responses_request
+        kw = builder(model=model, system=system, messages=messages, tools=tools, schema=schema, effort=effort,
+                     max_tokens=max_tokens)
         try:
-            resp = self.client.chat.completions.create(**kw)
+            resp = self.client.chat.completions.create(**kw) if chat else self.client.responses.create(**kw)
         except openai.AuthenticationError:
             raise ProviderError("OpenAI rejected the credentials: check OPENAI_API_KEY") from None
         except openai.RateLimitError as e:
@@ -83,7 +94,92 @@ class OpenAIProvider:
             raise ProviderError(f"OpenAI API error {e.status_code}: {e.message}") from None
         except openai.APIConnectionError as e:
             raise ProviderError(f"cannot reach the OpenAI API: {e}") from None
-        return self.parse(resp, model)
+        return self.parse(resp, model) if chat else self.parse_responses(resp, model)
+
+    # ---- Responses API ----------------------------------------------------------------
+    def to_input(self, messages: list[dict]) -> list[dict]:
+        out: list[dict] = []
+        for m in messages:
+            if m["role"] == "assistant":
+                if m.get("provider") == self.name and m.get("native") is not None:
+                    out += m["native"]  # output items as returned, reasoning included
+                    continue
+                text = "".join(b["text"] for b in m["content"] if b["type"] == "text")
+                if text:
+                    out.append({"role": "assistant", "content": text})
+                out += [{"type": "function_call", "call_id": b["id"], "name": b["name"],
+                         "arguments": json.dumps(b["input"])} for b in m["content"] if b["type"] == "tool_call"]
+                continue
+            texts = []
+            for b in user_blocks(m):
+                if b["type"] == "tool_result":
+                    content = b["content"] if not b.get("is_error") else f"error: {b['content']}"
+                    out.append({"type": "function_call_output", "call_id": b["id"], "output": content})
+                else:
+                    texts.append(b["text"])
+            if texts:
+                out.append({"role": "user", "content": "\n\n".join(texts)})
+        return out
+
+    def responses_request(self, *, model, system, messages, tools=None, schema=None, effort=None,
+                          max_tokens=16000) -> dict:
+        reasoning = model.lower().startswith(REASONING_PREFIXES)
+        kw: dict = dict(model=model, instructions=system, input=self.to_input(messages),
+                        max_output_tokens=max_tokens, store=False)
+        if tools:
+            kw["tools"] = [{"type": "function", "name": t["name"], "description": t["description"],
+                            "parameters": t["input_schema"], "strict": bool(t.get("strict"))} for t in tools]
+        if schema:
+            kw["text"] = {"format": {"type": "json_schema", "name": "output", "schema": schema, "strict": True}}
+        if reasoning:
+            kw["include"] = ["reasoning.encrypted_content"]
+            if effort:
+                kw["reasoning"] = {"effort": effort}
+        return kw
+
+    @staticmethod
+    def _replayable(item: dict) -> dict:
+        # with store=False, item ids can't be looked up server-side; reasoning items keep theirs
+        if item.get("type") != "reasoning":
+            item.pop("id", None)
+        return item
+
+    def parse_responses(self, resp, model: str) -> Reply:
+        texts, calls, refusal = [], [], ""
+        native = []
+        for item in resp.output or []:
+            t = getattr(item, "type", None)
+            if t == "message":
+                for c in item.content or []:
+                    if getattr(c, "type", None) == "output_text":
+                        texts.append(c.text)
+                    elif getattr(c, "type", None) == "refusal":
+                        refusal = c.refusal
+            elif t == "function_call":
+                try:
+                    args = json.loads(item.arguments or "{}")
+                except ValueError:
+                    args = {"_invalid_json": item.arguments}
+                calls.append(ToolCall(item.call_id, item.name, args))
+            native.append(self._replayable(item.model_dump(exclude_none=True, by_alias=True)))
+        reason = getattr(getattr(resp, "incomplete_details", None), "reason", None)
+        if refusal or reason == "content_filter":
+            stop = "refusal"
+        elif calls:
+            stop = "tool_use"
+        elif resp.status == "incomplete" and reason == "max_output_tokens":
+            stop = "max_tokens"
+        else:
+            stop = "end"
+        u = resp.usage
+        det = getattr(u, "input_tokens_details", None) if u else None
+        cached = (getattr(det, "cached_tokens", 0) or 0) if det else 0
+        written = (getattr(det, "cache_write_tokens", 0) or 0) if det else 0
+        usage = Usage(input_tokens=max(0, ((u.input_tokens or 0) if u else 0) - cached - written),
+                      output_tokens=(u.output_tokens or 0) if u else 0, cache_read_tokens=cached,
+                      cache_write_tokens=written)
+        return Reply("".join(texts), calls, stop, usage, getattr(resp, "model", None) or model, self.name,
+                     native=native, detail=refusal or (reason or ""))
 
     def parse(self, resp, model: str) -> Reply:
         ch = resp.choices[0]

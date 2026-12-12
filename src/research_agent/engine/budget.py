@@ -23,6 +23,11 @@ PRICES = {
     "claude-opus-5-5": (4.00, 20.00, 0.20),
     "claude-sonnet-5-5": (2.00, 10.00, 0.10),
     "claude-haiku-5-5": (0.10, 0.50, 0.01),
+    # OpenAI standard tier, short context, from developers.openai.com/api/docs/pricing (2026-12-11)
+    "gpt-6.3-astra": (8.00, 40.00, 0.40),
+    "gpt-6.2-sol": (2.00, 10.00, 0.10),
+    "gpt-6.1-terra": (1.00, 5.00, 0.05),
+    "gpt-6-luna": (0.10, 0.50, 0.01),
 }
 FALLBACK_PRICE = (10.00, 50.00, 1.00)
 

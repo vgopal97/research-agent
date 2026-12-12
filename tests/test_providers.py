@@ -86,7 +86,7 @@ def test_openai_request_and_reply():
         "usage": {"prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150,
                   "prompt_tokens_details": {"cached_tokens": 100}}})
     cap = Capture(resp)
-    p = OpenAIProvider(NS(chat=NS(completions=NS(create=cap))))
+    p = OpenAIProvider(NS(chat=NS(completions=NS(create=cap))), api="chat")
     r = p.complete(model="gpt-5.1", system="sys", messages=convo(), tools=TOOLS, schema=SCHEMA, effort="low")
     kw = cap.kw
     assert kw["reasoning_effort"] == "low" and kw["max_completion_tokens"] == 16000
@@ -111,9 +111,46 @@ def test_openai_refusal():
         "choices": [{"index": 0, "finish_reason": "stop", "message": {
             "role": "assistant", "content": None, "refusal": "can't help"}}],
         "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}})
-    p = OpenAIProvider(NS(chat=NS(completions=NS(create=Capture(resp)))))
+    p = OpenAIProvider(NS(chat=NS(completions=NS(create=Capture(resp)))), api="chat")
     r = p.complete(model="gpt-5.1", system="s", messages=[{"role": "user", "content": "hi"}])
     assert r.stop == "refusal" and r.detail == "can't help"
+
+
+def test_openai_responses_api():
+    from openai.types.responses import Response
+
+    resp = Response.model_validate({
+        "id": "resp_1", "object": "response", "created_at": 0, "model": "gpt-6.2-sol", "status": "completed",
+        "parallel_tool_calls": True, "tool_choice": "auto", "tools": [],
+        "output": [
+            {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "enc"},
+            {"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+             "content": [{"type": "output_text", "text": "ok", "annotations": []}]},
+            {"type": "function_call", "id": "fc_1", "call_id": "call_9", "name": "sql",
+             "arguments": '{"query": "SELECT 5"}', "status": "completed"}],
+        "usage": {"input_tokens": 120, "output_tokens": 30, "total_tokens": 150,
+                  "input_tokens_details": {"cached_tokens": 100, "cache_write_tokens": 0}, "output_tokens_details": {"reasoning_tokens": 10}}})
+    cap = Capture(resp)
+    p = OpenAIProvider(NS(responses=NS(create=cap)))
+    r = p.complete(model="gpt-6.2-sol", system="sys", messages=convo(), tools=TOOLS, schema=SCHEMA, effort="high")
+    kw = cap.kw
+    assert kw["instructions"] == "sys" and kw["store"] is False and kw["reasoning"] == {"effort": "high"}
+    assert kw["include"] == ["reasoning.encrypted_content"] and kw["max_output_tokens"] == 16000
+    assert kw["tools"][0] == {"type": "function", "name": "sql", "description": "run sql",
+                              "parameters": TOOLS[0]["input_schema"], "strict": False}
+    assert kw["text"]["format"]["schema"] == SCHEMA
+    items = kw["input"]
+    assert items[0] == {"role": "user", "content": "brief"}
+    assert items[2]["type"] == "function_call" and items[2]["call_id"] == "c1"
+    assert items[3] == {"type": "function_call_output", "call_id": "c1", "output": "evidence_id: E1\n[1]"}
+    assert items[4] == {"role": "user", "content": "wrap up"}
+    assert r.stop == "tool_use" and r.text == "ok" and r.tool_calls[0].id == "call_9"
+    assert (r.usage.input_tokens, r.usage.cache_read_tokens, r.usage.output_tokens) == (20, 100, 30)
+    # replay: native items go back as input; reasoning keeps id + encrypted content, others drop ids
+    p.complete(model="gpt-6.2-sol", system="s", messages=[{"role": "user", "content": "brief"}, r.as_message()])
+    native = cap.kw["input"][1:]
+    assert native[0]["type"] == "reasoning" and native[0]["id"] == "rs_1" and native[0]["encrypted_content"] == "enc"
+    assert "id" not in native[1] and "id" not in native[2] and native[2]["call_id"] == "call_9"
 
 
 # ---------------------------------------------------------------- Google
