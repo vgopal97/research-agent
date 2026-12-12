@@ -529,6 +529,54 @@ class Store:
                     select(func.coalesce(func.sum(S.llm_usage.c.cost_usd), 0.0)).where(S.llm_usage.c.at >= since)).scalar()
             return {"today": total(day), "month": total(month), "last_7d": total(now - timedelta(days=7))}
 
+    # ---- scheduler (milestone 4) -------------------------------------------------------
+    def last_log(self, action: str, detail_prefix: str = "", topic_id: int | None = None) -> datetime | None:
+        """When an audit entry with this action (and detail prefix) was last written, for dedupe."""
+        q = select(func.max(S.audit_log.c.at)).where(S.audit_log.c.action == action)
+        if detail_prefix:
+            q = q.where(S.audit_log.c.detail.like(detail_prefix.replace("%", r"\%") + "%", escape="\\"))
+        if topic_id is not None:
+            q = q.where(S.audit_log.c.topic_id == topic_id)
+        with self.eng.connect() as c:
+            return c.execute(q).scalar()
+
+    def drops_requested_since(self, topic_id: int, since: datetime, exclude_prefix: str = "retry") -> int:
+        with self.eng.connect() as c:
+            return c.execute(select(func.count()).select_from(S.drops).where(
+                S.drops.c.topic_id == topic_id, S.drops.c.requested_at >= since,
+                S.drops.c.status != "cancelled", ~S.drops.c.trigger.like(exclude_prefix + "%"))).scalar()
+
+    def add_trigger(self, topic_id: int, ref: str, content: str) -> int | None:
+        """An event trigger (unusual move, filing), once per ref. Unclaimed until a drop starts."""
+        with self.eng.begin() as c:
+            if c.execute(select(S.evidence.c.evidence_id).where(
+                    S.evidence.c.topic_id == topic_id, S.evidence.c.source_type == "trigger",
+                    S.evidence.c.source_ref == ref)).first():
+                return None
+            eid = c.execute(insert(S.evidence).values(topic_id=topic_id, drop_id=None, source_type="trigger",
+                                                      source_ref=ref, content=content, created_at=utcnow())
+                            ).inserted_primary_key[0]
+            self._log(c, topic_id, "scheduler", "event_trigger", ref)
+        return eid
+
+    def unclaimed_triggers(self, topic_id: int) -> list[dict]:
+        """Triggers not yet covered by a finished drop: unclaimed, or claimed by a drop that failed."""
+        failed = select(S.drops.c.drop_id).where(S.drops.c.topic_id == topic_id,
+                                                 S.drops.c.status.in_(("failed", "cancelled")))
+        with self.eng.connect() as c:
+            return [dict(r) for r in c.execute(select(S.evidence).where(
+                S.evidence.c.topic_id == topic_id, S.evidence.c.source_type == "trigger",
+                (S.evidence.c.drop_id.is_(None)) | (S.evidence.c.drop_id.in_(failed)))
+                .order_by(S.evidence.c.created_at)).mappings()]
+
+    def claim_triggers(self, topic_id: int, drop_id: int) -> list[dict]:
+        rows = self.unclaimed_triggers(topic_id)
+        if rows:
+            with self.eng.begin() as c:
+                c.execute(update(S.evidence).where(S.evidence.c.evidence_id.in_([r["evidence_id"] for r in rows]))
+                          .values(drop_id=drop_id))
+        return rows
+
     # ---- internals --------------------------------------------------------------------
     def _set_stocks(self, c, tid: int, stocks) -> None:
         c.execute(delete(S.topic_stocks).where(S.topic_stocks.c.topic_id == tid))

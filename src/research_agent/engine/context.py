@@ -25,6 +25,7 @@ def gather(store: Store, tb: Toolbox, topic: dict, drop_id: int) -> dict:
     ledger = [f for f in store.findings(tid) if f["status"] != "dropped"]
     backlog = [b for b in store.backlog(tid) if b["status"] == "open"]
     data_dates = {m: latest_trade_date(tb.con, m) for m in topic["markets"]}
+    triggers = store.claim_triggers(tid, drop_id)
 
     moves = []
     for s in topic["stocks"][:MAX_STOCKS]:
@@ -66,6 +67,8 @@ def gather(store: Store, tb: Toolbox, topic: dict, drop_id: int) -> dict:
                     "status": f["status"], "as_of": str(f["as_of"].date())} for f in ledger],
         "backlog": [{"item_id": b["item_id"], "question": b["question"], "source": b["source"]} for b in backlog],
         "recent_moves": moves,
+        # Why this drop ran early (unusual moves, filings), if it did. Evidence ids are citable.
+        "event_triggers": [{"evidence_id": e["evidence_id"], **json.loads(e["content"])} for e in triggers],
     }
 
 

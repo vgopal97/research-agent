@@ -11,6 +11,7 @@ import json
 import threading
 from dataclasses import dataclass, field
 
+from research_agent.engine import telemetry
 from research_agent.state.store import Store
 from research_agent.tools.catalog_search import catalog_search
 from research_agent.tools.common import ToolError
@@ -101,8 +102,12 @@ class Toolbox:
         key = (name, json.dumps(args, sort_keys=True, default=str))
         with self.lock:
             klock = self.key_locks.setdefault(key, threading.Lock())
-        with klock:  # identical calls from parallel workers run once
-            return self._call(name, args, key, caller)
+        with klock, telemetry.Timer() as tm:  # identical calls from parallel workers run once
+            text, eid, err = self._call(name, args, key, caller)
+        telemetry.emit("tool", topic_id=self.topic_id, drop_id=self.drop_id, worker=caller, tool=name, ok=not err,
+                       ms=tm.ms, evidence_id=eid, cached=text.startswith(f"evidence_id: E{eid} (cached)"),
+                       error=text[:200] if err else None)
+        return text, eid, err
 
     def _call(self, name: str, args: dict, key, caller: str) -> tuple[str, int | None, bool]:
         with self.lock:

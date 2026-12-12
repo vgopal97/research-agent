@@ -94,7 +94,7 @@ def run_worker(llm: LLM, tb: Toolbox, wb: WorkerBudget, hypothesis: dict, brief:
     try:
         while True:
             reply = llm.create(role="worker", system=SYSTEM, messages=messages, tools=TOOLS + [SUBMIT],
-                               effort="medium", max_tokens=8000, worker_budget=wb)
+                               effort="medium", max_tokens=8000, worker_budget=wb, worker=hid)
             messages.append(reply.as_message())
             if not reply.tool_calls:
                 if reply.stop == "max_tokens" or nudged:
@@ -162,12 +162,12 @@ def run_worker(llm: LLM, tb: Toolbox, wb: WorkerBudget, hypothesis: dict, brief:
     return res
 
 
-def _final_submit(llm: LLM, messages: list, res: WorkerResult) -> None:
+def _final_submit(llm: LLM, messages: list, res: WorkerResult) -> None:  # noqa: D401
     """One last turn, outside the worker's own budget (the drop budget still applies), so a
     stopped worker can hand back what it found."""
     try:
         reply = llm.create(role="worker", system=SYSTEM, messages=messages, tools=TOOLS + [SUBMIT],
-                           effort="low", max_tokens=4000)
+                           effort="low", max_tokens=4000, worker=res.hypothesis_id)
     except LLMError:
         return
     for c in reply.tool_calls:

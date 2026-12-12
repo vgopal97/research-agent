@@ -8,7 +8,7 @@ design summary" doc.
 Principles: **code handles data, models handle judgement** (numbers come from tools, never
 from model arithmetic); **nothing runs continuously**; **the admin sets rules once**.
 
-## Status: milestone 3, email drops and replies
+## Status: milestone 4, scheduling, guardrails, telemetry
 
 | Piece | State |
 |---|---|
@@ -28,7 +28,9 @@ from model arithmetic); **nothing runs continuously**; **the admin sets rules on
 | Admin dashboard and topic state (SQLite now, Postgres later) | done |
 | Research engine: lead plans, workers test in parallel, ledger, critic, verifier, HTML drop | done |
 | Email: drops to stakeholders, plan approval, reply router with loop guards (Gmail SMTP + IMAP) | done |
-| Scheduler, telemetry, data agent, sandbox | later milestones |
+| Scheduler (`ra tick` every 15 min via launchd): data loads, scheduled and event drops, retries, mail, alerts | done |
+| Telemetry: a trace line per model and tool call (`data/traces/`), `ra metrics` | done |
+| Data agent, scout, Python sandbox, NSE results dates, fundamentals and news | later milestones |
 
 ## Settings
 
@@ -185,6 +187,56 @@ Claude Opus/Sonnet 5.5 lead calls use Anthropic's server-side refusal fallback.
 Budgets need prices. Anthropic's are built in; add others (USD per million tokens: input,
 output, cached input) with `RA_MODEL_PRICES='{"gpt-5.1": [1.25, 10, 0.125]}'`. Unknown models
 are costed at a deliberately high $10 / $50, so budgets stop early rather than late.
+
+## Scheduler and monitoring
+
+Nothing runs continuously. `ra tick` does whatever is due and exits; on the Mac it runs every
+15 minutes as a LaunchAgent:
+
+```bash
+ra tick                      # one pass by hand (add -v to see each step)
+ra scheduler install         # run `ra tick` every 15 min (macOS launchd); --every 30 to change
+ra scheduler status          # installed / loaded
+ra scheduler uninstall
+tail -f data/logs/tick.log
+```
+
+Run `ra scheduler install` from the project folder: the LaunchAgent starts there, reads `.env`
+from there, and uses the same Python (with `PYTHONPATH=src`, so iCloud's hidden-file flag on the
+venv doesn't matter). No secrets go in the plist. Elsewhere, `ra scheduler install` prints a cron
+line instead. If the log shows "Operation not permitted", macOS is blocking background access to
+~/Documents: allow the Python binary in System Settings > Privacy & Security > Full Disk Access,
+or keep the project outside Documents.
+
+Each tick, in order (a lock file stops two ticks overlapping; a failing step is logged and the
+rest still run):
+
+1. **Data loads.** After 19:00 IST on weekdays, missing NSE days (bhavcopy, corporate actions,
+   indices). After 18:30 New York, missing US days and filings for topic stocks, if
+   `MASSIVE_API_KEY` is set. Tried at most every 2 hours; the first full load is still manual.
+2. **Event triggers** (topics with event triggers on). An unusual move: the latest day's return
+   over the benchmark is beyond 3x its 60-day standard deviation and at least 3%. A new 8-K for
+   a US stock. Each event is recorded once; triggers within the topic's merge window
+   (`event_merge_hours`) become one drop, and the drop's context lists them as citable evidence.
+3. **Scheduled drops** from the topic's cadence, day and time (IST). Scheduled, event and
+   admin drops together stay within `max_drops_per_day` (IST days); retries don't count.
+4. **Retries.** A drop that failed on a model or network error is retried after 30 min, then
+   60 min, then left for you. Budget stops and pauses are never retried.
+5. **Mail.** `ra mail poll`, if mail is set up.
+6. **Plan timeouts.** Plans without an answer after `approval_timeout_hours` go ahead.
+7. **Runs** pending and approved drops and emails them (or the plan, for approval).
+8. **Budget alerts** to the admin, once each: a topic at 50/80/100% of its monthly budget, all
+   topics at those shares of the global daily limit, and a spend spike (over $1 in an hour and
+   over 3x the past week's hourly average). Thresholds are in the dashboard's settings.
+
+Everything the scheduler does is in the dashboard's activity log.
+
+`ra metrics [--days 30] [--json]` reports spend, drops by status, cost per finished drop and per
+finding that moved, numbers the verifier couldn't trace, failed quality gates, peak tokens
+against each topic's drop budget, and per role and model: calls, errors, cost, latency and prompt
+cache hits; per tool: calls, errors, cache hits, latency. Traces are JSON lines in
+`data/traces/YYYY-MM-DD.jsonl` (`RA_TRACE_DIR` to move, `RA_NO_TRACE=1` to switch off), tagged
+with topic, drop, worker and role, and never contain prompts or keys.
 
 ## Email
 

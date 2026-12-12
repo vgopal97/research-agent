@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import sys
 from datetime import date, timedelta
 from pathlib import Path
@@ -87,6 +88,22 @@ def main(argv: list[str] | None = None) -> int:
     ml.add_argument("--drop", type=int)
     ml.add_argument("--state-db", help="topic state database (default: $RA_STATE_DB or data/state.sqlite)")
 
+    tk = sub.add_parser("tick", help="one scheduler pass: load data, find triggers, run due drops, read mail")
+    tk.add_argument("--state-db", help="topic state database (default: $RA_STATE_DB or data/state.sqlite)")
+    tk.add_argument("--out", type=Path, default=Path("data/drops"))
+    tk.add_argument("--no-load", action="store_true", help="skip market data loads")
+    tk.add_argument("--no-run", action="store_true", help="request drops but don't run them")
+    tk.add_argument("--no-email", action="store_true")
+
+    sc = sub.add_parser("scheduler", help="install `ra tick` as a macOS LaunchAgent (every 15 min)")
+    sc.add_argument("action", choices=["install", "uninstall", "status", "show"])
+    sc.add_argument("--every", type=int, default=15, help="minutes between ticks")
+
+    mt = sub.add_parser("metrics", help="cost, quality and cache report from traces and the state DB")
+    mt.add_argument("--days", type=int, default=30)
+    mt.add_argument("--state-db", help="topic state database (default: $RA_STATE_DB or data/state.sqlite)")
+    mt.add_argument("--json", action="store_true")
+
     w = sub.add_parser("web", help="admin dashboard for research topics (localhost)")
     w.add_argument("--state-db", default=None, help="topic state DB: SQLite path or SQLAlchemy URL "
                                                     "(default: $RA_STATE_DB or data/state.sqlite)")
@@ -102,6 +119,12 @@ def main(argv: list[str] | None = None) -> int:
         return _drop(a)
     if a.cmd == "mail":
         return _mail(a)
+    if a.cmd == "tick":
+        return _tick(a)
+    if a.cmd == "scheduler":
+        return _scheduler(a)
+    if a.cmd == "metrics":
+        return _metrics(a)
 
     try:
         if a.cmd in ("init", "load", "check"):
@@ -196,8 +219,85 @@ def _web(a) -> int:
     return 0
 
 
-if __name__ == "__main__":
-    sys.exit(main())
+
+def _tick(a) -> int:
+    from research_agent.engine.llm import models_from_env
+    from research_agent.mail.config import MailConfigError
+    from research_agent.scheduler import TickLock, TickLocked, tick
+    from research_agent.state.store import DEFAULT_STATE_DB, Store, make_engine
+
+    store = Store(make_engine(a.state_db or DEFAULT_STATE_DB))
+    try:
+        models = models_from_env()
+    except Exception as e:  # noqa: BLE001 - bad RA_*_MODEL value: still load data, poll nothing
+        print(f"models not set up ({e}); drops and replies wait", file=sys.stderr)
+        models = None
+    try:
+        mcfg, tr = (None, None) if a.no_email else _mail_setup(required=False)
+    except MailConfigError as e:
+        print(f"mail not set up: {e}", file=sys.stderr)
+        mcfg, tr = None, None
+    from datetime import datetime
+
+    try:
+        with TickLock(Path("data") / "tick.lock"):
+            rep = tick(store, a.db, models=models, mcfg=mcfg, tr=tr, out_dir=a.out,
+                       load_data=not a.no_load, run=not a.no_run)
+    except TickLocked as e:
+        print(e)
+        return 0
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+    for line in rep.lines:
+        print(f"{stamp} {line}")
+    for err in rep.errors:
+        print(f"{stamp} error: {err}", file=sys.stderr)
+    return 1 if rep.errors else 0
+
+
+def _scheduler(a) -> int:
+    import subprocess
+
+    from research_agent.scheduler import LABEL, launchd_plist, plist_path
+
+    project = Path.cwd().resolve()
+    plist = launchd_plist(project, every_min=a.every)
+    if a.action == "show":
+        print(plist)
+        return 0
+    if sys.platform != "darwin":
+        print("launchd is macOS only; elsewhere add a cron line:\n"
+              f"*/{a.every} * * * * cd {project} && PYTHONPATH=src {sys.executable} -m research_agent.cli tick "
+              f">> data/logs/tick.log 2>&1", file=sys.stderr)
+        return 2
+    path, domain = plist_path(), f"gui/{os.getuid()}"
+    if a.action == "status":
+        r = subprocess.run(["launchctl", "print", f"{domain}/{LABEL}"], capture_output=True, text=True)
+        print("installed" if path.exists() else "not installed",
+              "· loaded" if r.returncode == 0 else "· not loaded")
+        return 0
+    subprocess.run(["launchctl", "bootout", f"{domain}/{LABEL}"], capture_output=True)
+    if a.action == "uninstall":
+        path.unlink(missing_ok=True)
+        print("scheduler removed")
+        return 0
+    (project / "data" / "logs").mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(plist)
+    r = subprocess.run(["launchctl", "bootstrap", domain, str(path)], capture_output=True, text=True)
+    if r.returncode:
+        print(f"wrote {path} but launchctl failed: {r.stderr.strip()}", file=sys.stderr)
+        return 1
+    print(f"scheduler installed: `ra tick` every {a.every} min from {project}; log in data/logs/tick.log")
+    return 0
+
+
+def _metrics(a) -> int:
+    from research_agent import metrics
+    from research_agent.state.store import DEFAULT_STATE_DB, Store, make_engine
+
+    r = metrics.report(Store(make_engine(a.state_db or DEFAULT_STATE_DB)), days=a.days)
+    print(json.dumps(r, indent=1, default=str) if a.json else metrics.as_text(r))
+    return 0
 
 
 def _mail_setup(required: bool):
@@ -216,35 +316,15 @@ def _mail_setup(required: bool):
 
 
 def _approve_timed_out(store) -> list[tuple[int, int]]:
-    """Awaiting plans past the topic's approval timeout proceed (design doc: proceed after 24h)."""
-    from datetime import timedelta
+    from research_agent.scheduler import approve_timed_out
 
-    from research_agent.state.store import utcnow
-
-    out = []
-    for t in store.list_topics():
-        hours = t["config"]["approval_timeout_hours"]
-        for d in store.drops(t["topic_id"]):
-            if d["status"] != "awaiting_approval":
-                continue
-            plans = [e for e in store.evidence(t["topic_id"], drop_id=d["drop_id"]) if e["source_type"] == "plan"]
-            if plans and utcnow() - plans[-1]["created_at"] >= timedelta(hours=hours):
-                store.decide_plan(t["topic_id"], d["drop_id"], approve=True, actor="scheduler",
-                                  note="")
-                store.log(t["topic_id"], "scheduler", "plan_timeout",
-                          f"drop {d['drop_id']}: no reply in {hours}h, proceeding")
-                out.append((t["topic_id"], d["drop_id"]))
-    return out
+    return approve_timed_out(store)
 
 
 def _drop(a) -> int:
-    from research_agent.engine.budget import DropBudget
-    from research_agent.engine.drop import run_drop
-    from research_agent.engine.llm import LLM, models_from_env
+    from research_agent.engine.llm import models_from_env
     from research_agent.mail.config import MailConfigError
-    from research_agent.mail.service import send_drop, send_plan
-    from research_agent.mail.transport import TransportError
-    from research_agent.state.config import TopicConfig
+    from research_agent.scheduler import run_and_mail
     from research_agent.state.store import DEFAULT_STATE_DB, StateError, Store, make_engine
 
     store = Store(make_engine(a.state_db or DEFAULT_STATE_DB))
@@ -264,11 +344,10 @@ def _drop(a) -> int:
             return 1
         todo.append((a.topic, did))
     else:
+        from research_agent.scheduler import runnable_drops
+
         _approve_timed_out(store)
-        for t in store.list_topics():
-            if store.can_run(t["topic_id"]):
-                todo += [(t["topic_id"], d["drop_id"]) for d in store.drops(t["topic_id"])
-                         if d["status"] in ("pending", "approved")]
+        todo = runnable_drops(store)
     if not todo:
         print("no pending drops")
         return 0
@@ -284,32 +363,10 @@ def _drop(a) -> int:
         return 2
     print("models: " + ", ".join(f"{role} {spec}" for role, spec in models.items()))
     con = db.connect_readonly(a.db)
-    rc = 0
-    for tid, did in todo:
-        t = store.get_topic(tid)
-        budget = DropBudget(store, tid, did, TopicConfig.model_validate(t["config"]), store.get_settings())
-        llm = LLM(budget, models=models)
-        print(f"topic {tid} drop {did}: running")
-        run_drop(store, llm, con, tid, did, out_dir=a.out, as_of=a.as_of)
-        d = store.get_drop(tid, did)
-        print(f"topic {tid} drop {did}: {d['status']} · ${d['cost_usd']:.2f} · {d['tokens']:,} tokens"
-              + (f" · {d['error']}" if d["error"] else "")
-              + (f" · {a.out / f'topic{tid}-drop{did}.html'}" if d["status"] == "done" else ""))
-        try:
-            if d["status"] == "awaiting_approval":
-                if mcfg:
-                    send_plan(store, tr, mcfg, tid, did)
-                    print(f"  plan emailed to the admin for approval")
-                else:
-                    print(f"  plan waits for approval in the dashboard")
-            elif d["status"] == "done" and mcfg:
-                r = send_drop(store, tr, mcfg, tid, did)
-                print(f"  emailed to {len(r['sent'])} stakeholder(s) and the admin")
-        except TransportError as e:
-            print(f"  email failed: {e}", file=sys.stderr)
-            rc = 1
-        rc = rc or (0 if d["status"] in ("done", "awaiting_approval") else 1)
-    return rc
+    try:
+        return run_and_mail(store, con, todo, models, mcfg, tr, a.out, as_of=a.as_of)
+    finally:
+        con.close()
 
 
 def _mail(a) -> int:
@@ -345,3 +402,7 @@ def _mail(a) -> int:
         print(f"error: {e}", file=sys.stderr)
         return 1
     return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

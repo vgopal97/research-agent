@@ -21,6 +21,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import ValidationError
 
 from research_agent.markets import MARKETS
+from research_agent.scheduler import next_scheduled_drop  # noqa: F401 - also used by tests
 from research_agent.state import schema as S
 from research_agent.state.config import CADENCES, SOURCES, WEEKDAYS, GlobalSettings, TopicConfig
 from research_agent.state.store import TRANSITIONS, StateError, Store, resolve_stocks, utcnow
@@ -40,35 +41,6 @@ def ist(dt: datetime | None, fmt: str = "%d %b %Y, %H:%M") -> str:
     if dt is None:
         return "—"
     return dt.replace(tzinfo=ZoneInfo("UTC")).astimezone(IST).strftime(fmt) + " IST"
-
-
-def next_scheduled_drop(t: dict, now_utc: datetime) -> datetime | None:
-    """Next scheduled drop time (naive UTC) from the topic's cadence, or None."""
-    if t["status"] != S.ACTIVE:
-        return None
-    cfg = t["config"]
-    if cfg["cadence"] == "manual":
-        return None
-    hh, mm = map(int, cfg["drop_time_ist"].split(":"))
-    now = now_utc.replace(tzinfo=ZoneInfo("UTC")).astimezone(IST)
-    cand = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
-    if cfg["cadence"] == "daily":
-        if cand <= now:
-            cand += timedelta(days=1)
-    elif cfg["cadence"] == "monthly":
-        cand = cand.replace(day=1)
-        if cand <= now:
-            cand = (cand + timedelta(days=32)).replace(day=1)
-    else:  # weekly / fortnightly on drop_weekday
-        wd = WEEKDAYS.index(cfg["drop_weekday"])
-        cand += timedelta(days=(wd - cand.weekday()) % 7)
-        if cand <= now:
-            cand += timedelta(days=7)
-        last = t.get("last_drop")
-        if cfg["cadence"] == "fortnightly" and last is not None:
-            while cand.astimezone(ZoneInfo("UTC")).replace(tzinfo=None) - last < timedelta(days=13):
-                cand += timedelta(days=7)
-    return cand.astimezone(ZoneInfo("UTC")).replace(tzinfo=None)
 
 
 def parse_stocks(text: str, markets: list[str]) -> list[tuple[str, str]]:

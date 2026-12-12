@@ -17,6 +17,7 @@ import os
 import threading
 from dataclasses import dataclass, field
 
+from research_agent.engine import telemetry
 from research_agent.engine.budget import BudgetStop, DropBudget
 from research_agent.engine.providers import ModelSpec, Provider, ProviderError, Reply, make_provider, parse_spec
 
@@ -71,19 +72,28 @@ class LLM:
 
     def create(self, *, role: str, system: str, messages: list, tools: list | None = None,
                schema: dict | None = None, effort: str | None = None, max_tokens: int = 16000,
-               worker_budget=None) -> Reply:
+               worker_budget=None, worker: str | None = None) -> Reply:
         """One model call. Checks the drop (and worker) budget first; raises BudgetStop."""
         self.budget.check(role)
         if worker_budget is not None:
             worker_budget.check()
         spec = self.spec_for(role)
+        tags = dict(topic_id=getattr(self.budget, "topic_id", None), drop_id=getattr(self.budget, "drop_id", None),
+                    role=role, worker=worker, provider=spec.provider, model=spec.model)
         try:
-            reply = self.provider(spec.provider).complete(model=spec.model, system=system, messages=messages,
-                                                          tools=tools, schema=schema, effort=effort,
-                                                          max_tokens=max_tokens)
+            with telemetry.Timer() as tm:
+                reply = self.provider(spec.provider).complete(model=spec.model, system=system, messages=messages,
+                                                              tools=tools, schema=schema, effort=effort,
+                                                              max_tokens=max_tokens)
         except ProviderError as e:
+            telemetry.emit("llm", **tags, ok=False, error=str(e)[:300])
             raise LLMError(f"{role}: {e}") from None
         tokens, cost = self.budget.add(reply.model or spec.model, reply.usage)
+        u = reply.usage
+        telemetry.emit("llm", **tags, ok=True, ms=tm.ms, stop=reply.stop, answered_by=reply.model,
+                       input=u.input_tokens, output=u.output_tokens, cache_read=u.cache_read_tokens,
+                       cache_write=u.cache_write_tokens, tokens=tokens, cost=round(cost, 6),
+                       tool_calls=len(reply.tool_calls))
         if worker_budget is not None:
             worker_budget.tokens += tokens
             worker_budget.turns += 1

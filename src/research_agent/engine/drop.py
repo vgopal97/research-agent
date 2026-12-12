@@ -387,6 +387,11 @@ def run_drop(store: Store, llm: LLM, market_con, topic_id: int, drop_id: int, ou
             out_dir.mkdir(parents=True, exist_ok=True)
             (out_dir / f"topic{topic_id}-drop{drop_id}.html").write_text(html)
         store.finish_drop(topic_id, drop_id, status="done", summary=run.composed.get("headline"), email_html=html)
+        store.log(topic_id, "engine", "drop_quality", json.dumps({
+            "drop_id": drop_id, "gates": {g["gate"]: g["ok"] for g in run.gates}, "untraced": len(run.unverified),
+            "findings_moved": sum(1 for u in run.updates if u["counted"]), "hypotheses": len(run.plan["hypotheses"]),
+            "workers": [{"id": r.hypothesis_id, "tokens": r.tokens, "tool_calls": r.tool_calls, "stopped": r.stopped}
+                        for r in run.results]}))
     except BudgetStop as e:
         status = "cancelled" if "no longer active" in str(e) else "failed"
         store.finish_drop(topic_id, drop_id, status=status, error=f"stopped at {run.step}: {e}")
