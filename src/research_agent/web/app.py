@@ -340,16 +340,18 @@ def create_app(store: Store, password: str, market_db: str | Path | None = None)
     async def save_settings(request: Request, _=Depends(admin)):
         form = await request.form()
         try:
-            gs = GlobalSettings(
-                global_daily_budget_usd=form.get("global_daily_budget_usd") or 0,
-                worker_token_budget=form.get("worker_token_budget") or 150_000,
-                lead_max_turns=form.get("lead_max_turns") or 30,
-                worker_max_turns=form.get("worker_max_turns") or 15,
-                worker_max_tool_calls=form.get("worker_max_tool_calls") or 15,
-                worker_time_limit_min=form.get("worker_time_limit_min") or 10,
-                drop_time_limit_min=form.get("drop_time_limit_min") or 60,
-                default_topic=parse_config(form),
-            )
+            gs = GlobalSettings(**{
+                **store.get_settings().model_dump(),   # keeps fields not on the form (alert thresholds)
+                "data_feedback_rounds": form.get("data_feedback_rounds") or 2,
+                "global_daily_budget_usd": form.get("global_daily_budget_usd") or 0,
+                "worker_token_budget": form.get("worker_token_budget") or 150_000,
+                "lead_max_turns": form.get("lead_max_turns") or 30,
+                "worker_max_turns": form.get("worker_max_turns") or 15,
+                "worker_max_tool_calls": form.get("worker_max_tool_calls") or 15,
+                "worker_time_limit_min": form.get("worker_time_limit_min") or 10,
+                "drop_time_limit_min": form.get("drop_time_limit_min") or 60,
+                "default_topic": parse_config(form),
+            })
             store.save_settings(gs)
         except ValidationError as e:
             return back("/settings", err=_err_text(e))
@@ -358,8 +360,9 @@ def create_app(store: Store, password: str, market_db: str | Path | None = None)
     @app.get("/data", response_class=HTMLResponse)
     def data_page(request: Request, _=Depends(admin)):
         titles = {t["topic_id"]: t["title"] for t in store.list_topics(include_archived=True)}
-        return render(request, "data.html", requests=store.data_requests()[:200], feeds=store.feeds(),
-                      titles=titles)
+        reqs = store.data_requests()[:200]
+        return render(request, "data.html", requests=reqs, feeds=store.feeds(), titles=titles,
+                      feedback={r["request_id"]: store.feedback(r["request_id"]) for r in reqs})
 
     @app.post("/data/feeds/{fid}/{action}")
     def feed_action(fid: int, action: str, _=Depends(admin)):
@@ -385,14 +388,20 @@ def create_app(store: Store, password: str, market_db: str | Path | None = None)
     def request_action(rid: int, action: str, _=Depends(admin)):
         from research_agent.dataagent import service as DS
 
-        if action not in ("accept", "reject"):
-            raise HTTPException(404)
         try:
-            DS.decide_scope(store, rid, accept=action == "accept")
+            if action in ("accept", "reject"):
+                DS.decide_scope(store, rid, accept=action == "accept")
+                msg = ("Request accepted; the data agent picks it up next tick." if action == "accept"
+                       else "Request rejected.")
+            elif action in ("accept_data", "end"):
+                DS.decide_arbitration(store, rid, accept=action == "accept_data")
+                msg = ("Research will use the data as is and state its limits." if action == "accept_data"
+                       else "Request ended as not feasible.")
+            else:
+                raise HTTPException(404)
         except StateError as e:
             return back("/data", err=str(e))
-        return back("/data", msg="Request accepted; the data agent picks it up next tick." if action == "accept"
-                    else "Request rejected.")
+        return back("/data", msg=msg)
 
     @app.get("/activity", response_class=HTMLResponse)
     def activity(request: Request, _=Depends(admin)):

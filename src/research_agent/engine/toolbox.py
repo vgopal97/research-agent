@@ -72,6 +72,10 @@ TOOLS = [
          "required": ["need", "link"], "additionalProperties": False}},
 ]
 
+from research_agent.dataagent.feedback import TOOL as _DISPUTE  # noqa: E402
+
+TOOLS.append(_DISPUTE)
+
 
 @dataclass
 class Toolbox:
@@ -110,6 +114,16 @@ class Toolbox:
         """Run a tool. Returns (text for the model, evidence_id or None, is_error)."""
         if name == "request_data":
             return self._request_data(args, caller)
+        if name == "dispute_data":
+            from research_agent.dataagent.feedback import dispute
+
+            topic = self.topic or self.store.get_topic(self.topic_id)
+            hid = caller.split()[-1] if caller.startswith("worker ") else ""
+            text, err = dispute(self.store, topic, self.drop_id, hid, str(args.get("dataset", "")),
+                                str(args.get("problem", "")), str(args.get("detail", "")))
+            telemetry.emit("tool", topic_id=self.topic_id, drop_id=self.drop_id, worker=caller, tool=name,
+                           ok=not err, ms=0, evidence_id=None, cached=False, error=text[:200] if err else None)
+            return text, None, err
         key = (name, json.dumps(args, sort_keys=True, default=str))
         with self.lock:
             klock = self.key_locks.setdefault(key, threading.Lock())

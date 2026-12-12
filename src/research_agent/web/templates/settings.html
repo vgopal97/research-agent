@@ -13,6 +13,7 @@
     <div><label>Lead max turns</label><input type="number" min="1" name="lead_max_turns" value="{{ gs.lead_max_turns }}"></div>
     <div><label>Worker max turns</label><input type="number" min="1" name="worker_max_turns" value="{{ gs.worker_max_turns }}"></div>
     <div><label>Worker max tool calls</label><input type="number" min="1" name="worker_max_tool_calls" value="{{ gs.worker_max_tool_calls }}"></div>
+    <div><label>Data feedback rounds before a judge decides</label><input type="number" min="1" max="5" name="data_feedback_rounds" value="{{ gs.data_feedback_rounds }}"></div>
     <div><label>Worker token budget</label><input type="number" min="1000" step="1000" name="worker_token_budget" value="{{ gs.worker_token_budget }}"></div>
     <div><label>Worker time limit (min)</label><input type="number" min="1" name="worker_time_limit_min" value="{{ gs.worker_time_limit_min }}"></div>
     <div><label>Drop time limit (min)</label><input type="number" min="1" name="drop_time_limit_min" value="{{ gs.drop_time_limit_min }}"></div>

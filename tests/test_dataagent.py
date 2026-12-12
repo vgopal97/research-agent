@@ -29,7 +29,7 @@ from research_agent.web.app import create_app
 from test_engine import make_topic, market_db, mkt, store  # noqa: F401 (fixtures)
 
 MODELS = {r: ModelSpec("fake", f"fake-{r}") for r in
-          ("lead", "worker", "reviewer", "critic", "router", "data", "scout", "scope")}
+          ("lead", "worker", "reviewer", "critic", "router", "data", "scout", "scope", "judge")}
 
 MEETINGS_CSV = (b"SYMBOL,PURPOSE,MEETING DATE\n"
                 b"ALPHA,Financial Results,15-Jan-2025\n"
@@ -477,3 +477,125 @@ def test_paid_source_emails_admin_with_cost_and_reply_ok_approves(store, market_
     tr.deliver(inbound(cfg.admin, "OK", reply_to=ask))
     poll(store, tr, cfg, lambda t: None)
     assert "Nothing changed" in tr.sent[-1].get_body(("plain",)).get_content()
+
+
+# ---------------------------------------------------------------- feedback loop + arbitration
+
+def _built_feed(store, market_db, mdb, **topic_kw):
+    tid = make_topic(store, market_db, **topic_kw)
+    _, rid = DS.submit_request(store, store.get_topic(tid), None, set(), "admin", "NSE board meeting dates (results)",
+                               "results days for ALPHA and BETA")
+    store.update_data_request(rid, scope="in_scope")
+    DS.process_requests(store, mdb, make_llm_factory(store, Script(data=agent_script())), DS.Notes(),
+                        scout_fn=lambda llm, q: dict(FINDINGS))
+    assert store.data_request(rid)["status"] == "done"
+    return tid, rid
+
+
+def _dispute(store, tid, problem="coverage", detail="Only 3 meetings in 2025; ALPHA had 4 results days per "
+                                                     "year in prices_daily volume spikes"):
+    t = store.get_topic(tid)
+    did = store.request_drop(tid, trigger="admin")
+    store.cancel_drop(tid, did)
+    con = db.connect_readonly(store._mdb)
+    try:
+        tb = Toolbox(con, store, tid, did, topic=t, hypothesis_ids={"H1"})
+        return tb.call("dispute_data", {"dataset": "ds_nse_board_meetings_latest", "problem": problem,
+                                        "detail": detail}, caller="worker H1")
+    finally:
+        con.close()
+
+
+def _judge(verdict, conf=0.9, limitation="covers only announced meetings"):
+    return reply(text=json.dumps({"verdict": verdict, "confidence": conf, "reason": "the record shows it",
+                                  "limitation": limitation if verdict == "accept_data" else ""}))
+
+
+def test_feedback_rounds_then_judge_accepts(store, market_db, mdb, web):
+    store._mdb = mdb
+    tid, rid = _built_feed(store, market_db, mdb)
+    text, _, err = _dispute(store, tid)
+    assert not err and "round 1 of 2" in text
+    assert store.data_request(rid)["status"] == "open"
+    text, _, err = _dispute(store, tid)
+    assert "already under review" in text                                  # one open round at a time
+
+    # round 1: the data agent stands by the data
+    seen = []
+    defend = [lambda m: seen.append(m[0]["content"]) or reply([("describe_dataset", {"name": "ds_nse_board_meetings"})]),
+              reply([("submit", {"decision": "already_have", "dataset": "ds_nse_board_meetings",
+                                 "note": "NSE lists every board meeting; the 4th was a postal ballot"})])]
+    notes = DS.Notes()
+    DS.process_requests(store, mdb, make_llm_factory(store, Script(data=defend)), notes)
+    prompt = json.loads(seen[0])
+    assert prompt["feedback"][0]["problem"] == "coverage" and prompt["current_table"] == "ds_nse_board_meetings"
+    assert store.feedback(rid)[0]["outcome"] == "defended" and store.data_request(rid)["status"] == "done"
+
+    # round 2: the data agent tries a fix
+    assert "round 2 of 2" in _dispute(store, tid, "gaps", "Still missing the Q3 meeting for BETA in Oct 2025")[0]
+    DS.process_requests(store, mdb, make_llm_factory(store, Script(data=agent_script()[2:])), DS.Notes(),
+                        scout_fn=lambda llm, q: dict(FINDINGS))
+    assert [f["outcome"] for f in store.feedback(rid)] == ["defended", "retried"]
+
+    # round 3: out of rounds, so an arbiter decides
+    text = _dispute(store, tid, "gaps", "BETA Oct 2025 meeting is still not there after the fix")[0]
+    assert "an arbiter decides" in text and store.data_request(rid)["status"] == "arbitration"
+    notes = DS.Notes()
+    DS.arbitrate(store, mdb, make_llm_factory(store, Script(judge=[_judge("accept_data")])), notes)
+    r = store.data_request(rid)
+    assert r["status"] == "done" and r["detail"].startswith("arbitrated (judge)") and "announced meetings" in r["detail"]
+    assert any("accepted the data as is" in a for a in notes.admin)
+    assert any("arbitrated" in n for n in DS.data_notes(store, tid, None))
+
+    # research can't reopen it: told to use the data and state the limit
+    text, _, err = _dispute(store, tid, "gaps", "BETA Oct 2025 meeting still missing, one more time please")
+    assert not err and "already decided" in text and "accepted the data" in text
+    assert store.feedback(rid)[-1]["outcome"] == "closed" and store.data_request(rid)["status"] == "done"
+    acts = [e["action"] for e in store.activity(tid)]
+    assert acts.count("data_feedback") == 4 and "data_arbitration" in acts
+
+
+def test_unsure_judge_goes_to_admin_and_dashboard_decides(store, market_db, mdb, web, monkeypatch):
+    monkeypatch.setenv("RA_WEB_URL", "http://192.168.1.20:8765")
+    store._mdb = mdb
+    s = store.get_settings()
+    store.save_settings(s.model_copy(update={"data_feedback_rounds": 1}))
+    tid, rid = _built_feed(store, market_db, mdb)
+    assert "round 1 of 1" in _dispute(store, tid)[0]
+    DS.process_requests(store, mdb, make_llm_factory(store, Script(data=[reply([("submit", {
+        "decision": "already_have", "dataset": "ds_nse_board_meetings", "note": "it is complete"})])])), DS.Notes())
+    assert "arbiter decides" in _dispute(store, tid)[0]
+    notes = DS.Notes()
+    DS.arbitrate(store, mdb, make_llm_factory(store, Script(judge=[_judge("not_feasible", conf=0.4)])), notes)
+    r = store.data_request(rid)
+    assert r["status"] == "awaiting_admin" and r["detail"].startswith("arbiter unsure")
+    assert any("http://192.168.1.20:8765/data" in a and "Accept the data as is" in a for a in notes.admin)
+    c = TestClient(create_app(store, "pw"))
+    page = c.get("/data", auth=("admin", "pw")).text
+    assert "Accept data as is" in page and "Round 1" in page
+    c.post(f"/data/requests/{rid}/end", auth=("admin", "pw"))
+    r = store.data_request(rid)
+    assert r["status"] == "not_feasible" and "admin" in r["detail"]
+    assert "already decided" in _dispute(store, tid)[0]
+
+
+def test_judge_can_end_request_and_bad_disputes_are_refused(store, market_db, mdb, web):
+    store._mdb = mdb
+    tid, rid = _built_feed(store, market_db, mdb)
+    text, _, err = _dispute(store, tid, "coverage", "too few")
+    assert err and "say exactly what is wrong" in text
+    t = store.get_topic(tid)
+    from research_agent.dataagent import feedback as FB
+
+    assert FB.dispute(store, t, None, "H1", "prices_daily", "gaps", "x" * 30)[1]          # not a data-agent table
+    assert FB.feed_name("scratch_nse_board_meetings_latest") == "nse_board_meetings"
+    for _ in range(2):
+        _dispute(store, tid)
+        DS.process_requests(store, mdb, make_llm_factory(store, Script(data=[reply([("submit", {
+            "decision": "not_feasible", "note": "no source has more"})])])), DS.Notes())
+        if store.data_request(rid)["status"] == "not_feasible":
+            store.update_data_request(rid, status="done")
+    _dispute(store, tid)
+    DS.arbitrate(store, mdb, make_llm_factory(store, Script(judge=[_judge("not_feasible")])), DS.Notes())
+    assert store.data_request(rid)["status"] == "not_feasible"
+    assert [f["outcome"] for f in store.feedback(rid)] == ["conceded", "conceded", "not_feasible"]

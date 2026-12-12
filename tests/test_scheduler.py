@@ -69,7 +69,9 @@ def test_manual_topic_never_scheduled(store, market_db):
 
 # ---------------------------------------------------------------- event triggers
 
-def test_unusual_move_trigger_merges_and_respects_cap(store, event_db, mkt):
+def test_unusual_move_trigger_merges_and_respects_cap(store, event_db, mkt, monkeypatch):
+    # "today" spans the whole test, even when +3h crosses midnight IST
+    monkeypatch.setattr(SC, "ist_day_start", lambda now: utcnow() - timedelta(hours=12))
     tid = make_topic(store, event_db, cadence="manual", event_merge_hours=2, max_drops_per_day=1)
     when = datetime.combine(mkt.days[300], datetime.min.time()) + timedelta(days=1)
     con = db.connect_readonly(event_db)

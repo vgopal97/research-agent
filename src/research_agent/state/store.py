@@ -656,6 +656,25 @@ class Store:
         self.update_feed(feed_id, status=status)
         self.log(None, actor, "feed_" + status, f["name"])
 
+    def add_feedback(self, **fields) -> int:
+        now = utcnow()
+        with self.eng.begin() as c:
+            fid = c.execute(insert(S.data_feedback).values(created_at=now, updated_at=now, **fields)
+                            ).inserted_primary_key[0]
+            self._log(c, fields.get("topic_id"), "engine", "data_feedback",
+                      f"R{fields['request_id']} round {fields['round']} {fields['problem']}: {fields['detail'][:200]}")
+        return fid
+
+    def feedback(self, request_id: int) -> list[dict]:
+        with self.eng.connect() as c:
+            return [dict(r) for r in c.execute(select(S.data_feedback).where(
+                S.data_feedback.c.request_id == request_id).order_by(S.data_feedback.c.feedback_id)).mappings()]
+
+    def update_feedback(self, feedback_id: int, **fields) -> None:
+        with self.eng.begin() as c:
+            c.execute(update(S.data_feedback).where(S.data_feedback.c.feedback_id == feedback_id)
+                      .values(updated_at=utcnow(), **fields))
+
     # ---- internals --------------------------------------------------------------------
     def _set_stocks(self, c, tid: int, stocks) -> None:
         c.execute(delete(S.topic_stocks).where(S.topic_stocks.c.topic_id == tid))

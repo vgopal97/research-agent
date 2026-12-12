@@ -516,6 +516,7 @@ def data_step(store: Store, market_db: Path, now: datetime, models, providers, m
     if make_llm is not None:
         DS.classify_open(store, make_llm, notes)
         DS.process_requests(store, market_db, make_llm, notes, scout_fn=scout_fn)
+        DS.arbitrate(store, market_db, make_llm, notes)
     for line in notes.lines:
         rep.add(line)
     if notes.approvals and mcfg is not None:

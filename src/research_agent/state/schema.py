@@ -228,3 +228,23 @@ feeds = Table(
     Column("created_at", DateTime, nullable=False),
     Column("updated_at", DateTime, nullable=False),
 )
+
+# Research disputing delivered data. One row per round. problem: coverage | gaps | wrong_field |
+# stale | other. outcome: pending | retried | defended | arbitration | accepted | not_feasible |
+# admin | closed (raised after arbitration: research uses the data as is)
+data_feedback = Table(
+    "data_feedback", metadata,
+    Column("feedback_id", Integer, primary_key=True),
+    Column("request_id", Integer, nullable=False),
+    Column("feed_id", Integer),
+    Column("topic_id", Integer, ForeignKey("topics.topic_id", ondelete="CASCADE")),
+    Column("drop_id", Integer, ForeignKey("drops.drop_id", ondelete="SET NULL")),
+    Column("hypothesis_id", String(20)),
+    Column("round", Integer, nullable=False),
+    Column("problem", String(20), nullable=False),
+    Column("detail", Text, nullable=False),
+    Column("agent_reply", Text),
+    Column("outcome", String(20), nullable=False),
+    Column("created_at", DateTime, nullable=False),
+    Column("updated_at", DateTime, nullable=False),
+)

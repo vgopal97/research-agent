@@ -54,4 +54,6 @@ class GlobalSettings(BaseModel):
     worker_time_limit_min: int = Field(10, ge=1)
     drop_time_limit_min: int = Field(60, ge=1)
     alert_thresholds_pct: list[int] = Field(default_factory=lambda: [50, 80, 100])
+    # Data feedback: rounds of "research disputes the data, data agent retries" before a judge decides
+    data_feedback_rounds: int = Field(2, ge=1, le=5)
     default_topic: TopicConfig = Field(default_factory=TopicConfig)

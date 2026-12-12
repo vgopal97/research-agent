@@ -34,6 +34,12 @@ Steps:
    row) and test again. A spec passes when test_spec says "ok": true.
 4. Submit decision "feed" with the passing spec, or "not_feasible" with what blocked you.
 
+If the request carries "feedback" (research objected to what you delivered): read each round,
+check the current feed with describe_dataset and test_spec, then either fix it (same name), or
+submit already_have naming the current table with a note explaining why the data is right or the
+best available, or submit not_feasible if the need can't be met. Don't repeat a fix that was
+already tried.
+
 Rules: prefer free official sources; pick a paid source only when no free one covers the need,
 and then copy the scout's price_note and license_note into the spec's source (the admin decides
 on cost from them; a paid API's key goes in api_key_env as an env var name like NAME_API_KEY,
@@ -240,8 +246,14 @@ class DataAgent:
         return self.res
 
 
-def request_prompt(req: dict, topic: dict | None) -> str:
-    return json.dumps({
+def request_prompt(req: dict, topic: dict | None, feedback: list[dict] | None = None,
+                   feed: dict | None = None) -> str:
+    extra = {}
+    if feedback:
+        extra = {"feedback": feedback, "current_feed": feed["spec"] if feed else None,
+                 "current_table": (("scratch_" if feed["status"] == "one_off" else "ds_") + feed["name"])
+                 if feed else None}
+    return json.dumps({**extra,
         "request": {"id": f"R{req['request_id']}", "data_needed": req["need"], "link_to_stocks": req["link"],
                     "scope": req.get("scope")},
         "topic": None if topic is None else {

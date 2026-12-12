@@ -297,6 +297,17 @@ until it validates, then:
 - adjacent data: a one-off fetch into `scratch_<name>`, labelled unvalidated in the catalog and in
   the next drop's "Data notes"; a daily feed for it needs your approval.
 
+If research finds a delivered dataset falls short (missing stocks or dates, gaps, a wrong field,
+stale data), a worker calls `dispute_data` with the problem and the query result that shows it.
+The request reopens and the data agent gets every round of feedback: it fixes the feed, explains
+why the data is right (or the best available), or concedes. After `data_feedback_rounds` rounds
+(default 2, on the Settings page) a judge model (`RA_JUDGE_MODEL`, default the worker model)
+reads the request, every round and a code-built summary of what was delivered, and decides:
+accept the data (research uses it and states the limitation the judge names) or end the request
+as not feasible. If the judge is unsure, you decide: it's in the data updates email and on the
+Data page (Accept data as is / End). After a decision, further disputes are answered with it and
+nothing reopens. Every round is kept in `data_feedback` and shown on the Data page.
+
 A feed spec is data, not code: a URL template (`{d:%d%m%Y}` for daily files, `{symbol}` per stock),
 the file format (CSV, zipped CSV, JSON), which columns to keep with their types, the row key, and
 how rows map to our stocks. A generic loader runs it, stages rows in `stg_<name>`, validates

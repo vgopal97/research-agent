@@ -15,6 +15,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Callable
 
+from research_agent.dataagent import feedback as FB
 from research_agent.dataagent import pipeline, scope
 from research_agent.dataagent import spec as S
 from research_agent.dataagent.agent import DataAgent, _hosts, repair_prompt, request_prompt
@@ -133,11 +134,13 @@ def process_requests(store: Store, market_db: Path, make_llm: Callable[[int | No
         rid = r["request_id"]
         topic = store.get_topic(r["topic_id"]) if r["topic_id"] else None
         store.update_data_request(rid, status="working", attempts=r["attempts"] + 1)
+        fb = FB.history(store, rid)
+        feed = store.feed(r["feed_id"]) if r["feed_id"] else None
         con = db.connect_readonly(market_db)
         try:
             agent = DataAgent(make_llm(r["topic_id"]), con, symbols=_symbols(store), allowed=_known_hosts(store),
                               scout_fn=scout_fn)
-            res = agent.run(request_prompt(r, topic))
+            res = agent.run(request_prompt(r, topic, fb, feed))
         except BudgetStop as e:
             store.update_data_request(rid, status="open", detail=f"waiting: {e}")
             notes.add(f"R{rid}: waits ({e})")
@@ -145,6 +148,10 @@ def process_requests(store: Store, market_db: Path, make_llm: Callable[[int | No
         finally:
             con.close()
         findings = json.dumps([f.get("summary") for f in res.findings])[:1500]
+        if any(x["outcome"] == "pending" for x in fb):
+            FB.record_reply(store, rid, res.decision, res.note)
+            if res.decision == "already_have":
+                notes.add(f"R{rid}: the data agent stands by {res.dataset}: {res.note[:200]}")
         if res.decision == "already_have":
             store.update_data_request(rid, status="done", detail=f"already in {res.dataset}: {res.note}")
             notes.add(f"R{rid}: already have it in {res.dataset}")
@@ -349,13 +356,75 @@ def decide_scope(store: Store, request_id: int, accept: bool) -> None:
     store.log(r["topic_id"], "admin", "data_request_" + ("accept" if accept else "reject"), f"R{request_id}")
 
 
+# ---- arbitration ------------------------------------------------------------------------------
+def arbitrate(store: Store, market_db: Path, make_llm: Callable[[int | None], object], notes: Notes) -> None:
+    from research_agent import db
+
+    for r in store.data_requests(status="arbitration"):
+        rid = r["request_id"]
+        rows = store.feedback(rid)
+        row = next(x for x in reversed(rows) if x["outcome"] == "arbitration")
+        feed = store.feed(r["feed_id"]) if r["feed_id"] else None
+        con = db.connect_readonly(market_db)
+        try:
+            delivered = FB.delivered_summary(con, feed) if feed else {}
+        finally:
+            con.close()
+        try:
+            v = FB.judge(make_llm(r["topic_id"]), r, FB.history(store, rid), delivered)
+        except (BudgetStop, LLMError) as e:
+            notes.add(f"R{rid}: arbitration waits ({e})")
+            continue
+        _settle(store, r, row, v, notes, actor="judge")
+
+
+def _settle(store: Store, req: dict, row: dict, v: dict, notes: Notes, actor: str) -> None:
+    rid = req["request_id"]
+    link = ""
+    if v["verdict"] == "accept_data":
+        lim = v.get("limitation") or "state what the data doesn't cover"
+        store.update_feedback(row["feedback_id"], outcome="accepted", agent_reply=f"{v['reason']} Limitation: {lim}")
+        store.update_data_request(rid, status="done", detail=f"arbitrated ({actor}): use the data as is; "
+                                                             f"limitation: {lim}")
+        notes.add(f"R{rid} ({req['need'][:80]}): {actor} accepted the data as is. {v['reason']}", tell_admin=True)
+    elif v["verdict"] == "not_feasible":
+        store.update_feedback(row["feedback_id"], outcome="not_feasible", agent_reply=v["reason"])
+        store.update_data_request(rid, status="not_feasible", detail=f"arbitrated ({actor}): {v['reason']}")
+        notes.add(f"R{rid} ({req['need'][:80]}): {actor} ended it as not feasible. {v['reason']}", tell_admin=True)
+    else:
+        try:
+            from research_agent.mail.service import dashboard_url
+            link = f" Decide on the Data page: {dashboard_url('/data')}"
+        except Exception:  # noqa: BLE001
+            link = ""
+        store.update_feedback(row["feedback_id"], outcome="admin", agent_reply=v["reason"])
+        store.update_data_request(rid, status="awaiting_admin", detail=f"arbiter unsure: {v['reason']}")
+        notes.add(f"R{rid} ({req['need'][:80]}): research and the data agent still disagree after "
+                  f"{row['round'] - 1} rounds and the arbiter can't tell ({v['reason']}). Accept the data as is, "
+                  f"or end the request?{link}", tell_admin=True)
+    store.log(req["topic_id"], actor, "data_arbitration", f"R{rid}: {v['verdict']}: {v['reason'][:300]}")
+
+
+def decide_arbitration(store: Store, request_id: int, accept: bool) -> None:
+    """The admin settles a dispute the judge couldn't."""
+    req = store.data_request(request_id)
+    row = next((x for x in reversed(store.feedback(request_id)) if x["outcome"] == "admin"), None)
+    if row is None:
+        raise StateError(f"R{request_id} isn't waiting for an arbitration decision")
+    v = {"verdict": "accept_data" if accept else "not_feasible", "confidence": 1.0,
+         "reason": "decided by the admin", "limitation": "the admin accepted it as is; state what it doesn't cover"}
+    _settle(store, req, row, v, Notes(), actor="admin")
+
+
 def data_notes(store: Store, topic_id: int, since: datetime | None) -> list[str]:
     """For the drop: datasets new since the last drop, and one-off (unvalidated) fetches."""
     out = []
     for r in store.data_requests(topic_id=topic_id):
         if since and r["updated_at"] < since:
             continue
-        if r["status"] == "one_off":
+        if (r["detail"] or "").startswith("arbitrated"):
+            out.append(f"R{r['request_id']} ({r['need'][:80]}): {r['detail'][:250]}")
+        elif r["status"] == "one_off":
             out.append(f"R{r['request_id']}: {r['detail'][:200]} — unvalidated, used with care")
         elif r["status"] == "done" and r["feed_id"]:
             f = store.feed(r["feed_id"])
@@ -363,5 +432,5 @@ def data_notes(store: Store, topic_id: int, since: datetime | None) -> list[str]
     return out
 
 
-__all__ = ["Notes", "submit_request", "classify_open", "process_requests", "run_due_feeds", "run_feed",
+__all__ = ["arbitrate", "decide_arbitration", "Notes", "submit_request", "classify_open", "process_requests", "run_due_feeds", "run_feed",
            "approve_feed", "decide_scope", "data_notes", "repair", "_hosts"]

@@ -37,12 +37,21 @@ live on their own and are reported; paid or scraped sources wait for you here. T
 <tr><td>R{{ r.request_id }}</td>
 <td>{% if r.topic_id %}<a href="/topics/{{ r.topic_id }}">{{ titles.get(r.topic_id, "#" ~ r.topic_id) }}</a>{% else %}—{% endif %}
   {% if r.hypothesis_id %}<br><span class="small muted">{{ r.hypothesis_id }}</span>{% endif %}</td>
-<td>{{ r.need }}<br><span class="small muted">Link: {{ r.link }}</span></td>
+<td>{{ r.need }}<br><span class="small muted">Link: {{ r.link }}</span>
+{% for f in feedback.get(r.request_id, []) if f.outcome != "closed" %}
+<div class="small" style="margin-top:6px;padding-left:8px;border-left:2px solid var(--line)">
+Round {{ f.round }} · research: <b>{{ f.problem }}</b> — {{ f.detail[:220] }}
+{% if f.agent_reply %}<br>{{ "data agent" if f.outcome in ("retried", "defended", "conceded") else "decision" }}: {{ f.agent_reply[:220] }}{% endif %}
+<span class="muted">({{ f.outcome }})</span></div>
+{% endfor %}</td>
 <td class="small">{{ r.scope or "—" }}</td>
 <td class="small">{{ r.status }}{% if r.detail %}<br><span class="muted">{{ r.detail[:240] }}</span>{% endif %}</td>
 <td style="white-space:nowrap">{% if r.status == "awaiting_admin" and not r.feed_id %}
 <form method="post" action="/data/requests/{{ r.request_id }}/accept" style="display:inline"><button class="btn primary">Accept</button></form>
 <form method="post" action="/data/requests/{{ r.request_id }}/reject" style="display:inline"><button class="btn danger">Reject</button></form>
+{% elif r.status == "awaiting_admin" and r.feed_id and r.detail and r.detail.startswith("arbiter unsure") %}
+<form method="post" action="/data/requests/{{ r.request_id }}/accept_data" style="display:inline"><button class="btn primary">Accept data as is</button></form>
+<form method="post" action="/data/requests/{{ r.request_id }}/end" style="display:inline"><button class="btn danger">End: not feasible</button></form>
 {% endif %}</td></tr>
 {% endfor %}</table>
 {% else %}<p class="empty" style="padding:16px 20px">No data requests yet.</p>{% endif %}
