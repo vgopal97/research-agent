@@ -21,6 +21,14 @@ dependencies = [
 [project.scripts]
 ra = "research_agent.cli:main"
 
+[project.optional-dependencies]
+openai = [
+    "openai>=3.68.0",
+]
+google = [
+    "google-genai>=3.9.0",
+]
+
 [dependency-groups]
 dev = ["pytest>=8"]
 

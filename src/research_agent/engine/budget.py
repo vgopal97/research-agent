@@ -15,26 +15,41 @@ from research_agent.state.config import GlobalSettings, TopicConfig
 from research_agent.state.store import Store, utcnow
 
 # USD per million tokens: (input, output, cache read). Cache writes cost 1.25x input.
-# Source: Anthropic price list cached 2026-11; Haiku 5.5 prompts over 100k tokens cost more,
-# which workers never reach (worker budget 150k in total).
+# Anthropic prices from its price list (cached 2026-11). Other vendors' prices change often:
+# set them with RA_MODEL_PRICES='{"gpt-5.1": [1.25, 10, 0.125]}' (keys match a model name or
+# its prefix). Unknown models are costed at FALLBACK_PRICE, deliberately high, so budgets
+# stop early rather than late.
 PRICES = {
     "claude-opus-5-5": (4.00, 20.00, 0.20),
     "claude-sonnet-5-5": (2.00, 10.00, 0.10),
     "claude-haiku-5-5": (0.10, 0.50, 0.01),
 }
-FALLBACK_PRICE = (10.00, 50.00, 1.00)  # unknown model: assume expensive
+FALLBACK_PRICE = (10.00, 50.00, 1.00)
+
+
+def price_for(model: str) -> tuple[float, float, float]:
+    import json
+    import os
+
+    table = dict(PRICES)
+    try:
+        table.update({k: tuple(v) for k, v in json.loads(os.environ.get("RA_MODEL_PRICES", "{}")).items()})
+    except (ValueError, TypeError):
+        pass
+    if model in table:
+        return table[model]
+    best = max((k for k in table if model.startswith(k)), key=len, default=None)
+    return table[best] if best else FALLBACK_PRICE
 
 
 def call_cost(model: str, usage) -> float:
-    pin, pout, pcache = PRICES.get(model, FALLBACK_PRICE)
-    g = lambda k: (getattr(usage, k, None) if not isinstance(usage, dict) else usage.get(k)) or 0  # noqa: E731
-    return (g("input_tokens") * pin + g("cache_creation_input_tokens") * pin * 1.25
-            + g("cache_read_input_tokens") * pcache + g("output_tokens") * pout) / 1e6
+    pin, pout, pcache = price_for(model)
+    return (usage.input_tokens * pin + usage.cache_write_tokens * pin * 1.25
+            + usage.cache_read_tokens * pcache + usage.output_tokens * pout) / 1e6
 
 
 def call_tokens(usage) -> int:
-    g = lambda k: (getattr(usage, k, None) if not isinstance(usage, dict) else usage.get(k)) or 0  # noqa: E731
-    return g("input_tokens") + g("cache_creation_input_tokens") + g("cache_read_input_tokens") + g("output_tokens")
+    return usage.total
 
 
 class BudgetStop(RuntimeError):

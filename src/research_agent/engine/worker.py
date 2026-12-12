@@ -77,6 +77,12 @@ class WorkerResult:
     tokens: int = 0
 
 
+def _take_finding(call, res: WorkerResult) -> None:
+    f = dict(call.input)
+    f["evidence_ids"] = [i for i in f.get("evidence_ids", []) if i in res.evidence_ids]
+    res.finding = f
+
+
 def run_worker(llm: LLM, tb: Toolbox, wb: WorkerBudget, hypothesis: dict, brief: str) -> WorkerResult:
     hid = hypothesis["id"]
     res = WorkerResult(hid, None)
@@ -87,40 +93,37 @@ def run_worker(llm: LLM, tb: Toolbox, wb: WorkerBudget, hypothesis: dict, brief:
     nudged = warned = False
     try:
         while True:
-            resp = llm.create(role="worker", system=SYSTEM, messages=messages, tools=TOOLS + [SUBMIT],
-                              effort="medium", max_tokens=8000, worker_budget=wb)
-            messages.append({"role": "assistant", "content": resp.content})
-            uses = [b for b in resp.content if getattr(b, "type", None) == "tool_use"]
-            if not uses:
-                if resp.stop_reason == "max_tokens" or nudged:
+            reply = llm.create(role="worker", system=SYSTEM, messages=messages, tools=TOOLS + [SUBMIT],
+                               effort="medium", max_tokens=8000, worker_budget=wb)
+            messages.append(reply.as_message())
+            if not reply.tool_calls:
+                if reply.stop == "max_tokens" or nudged:
                     res.stopped = "ended without submitting a finding"
                     break
                 nudged = True
                 messages.append({"role": "user", "content": "Call submit_finding now with what you have."})
                 continue
             results, stop = [], None
-            for u in uses:
-                if u.name == "submit_finding":
-                    f = dict(u.input)
-                    f["evidence_ids"] = [i for i in f.get("evidence_ids", []) if i in res.evidence_ids]
-                    res.finding = f
-                    results.append({"type": "tool_result", "tool_use_id": u.id, "content": "received"})
+            for c in reply.tool_calls:
+                if c.name == "submit_finding":
+                    _take_finding(c, res)
+                    results.append({"type": "tool_result", "id": c.id, "name": c.name, "content": "received"})
                     continue
-                key = u.name + json.dumps(u.input, sort_keys=True, default=str)
+                key = c.name + json.dumps(c.input, sort_keys=True, default=str)
                 seen_calls[key] = seen_calls.get(key, 0) + 1
                 if seen_calls[key] >= 3:
                     stop = "same tool call 3 times"
                 wb.tool_calls += 1
                 res.tool_calls += 1
-                text, eid, err = tb.call(u.name, dict(u.input), caller=f"worker {hid}")
+                text, eid, err = tb.call(c.name, dict(c.input), caller=f"worker {hid}")
                 if eid is not None and eid not in res.evidence_ids:
                     res.evidence_ids.append(eid)
                     no_new_evidence = 0
                 else:
                     no_new_evidence += 1
                 consecutive_errors = consecutive_errors + 1 if err else 0
-                results.append({"type": "tool_result", "tool_use_id": u.id, "content": text,
-                                **({"is_error": True} if err else {})})
+                results.append({"type": "tool_result", "id": c.id, "name": c.name, "content": text,
+                                "is_error": err})
             if res.finding is not None:
                 break
             if no_new_evidence >= 4:
@@ -142,16 +145,16 @@ def run_worker(llm: LLM, tb: Toolbox, wb: WorkerBudget, hypothesis: dict, brief:
     except WorkerStop as e:
         res.stopped = f"budget: {e}"
         if res.finding is None:
-            if messages[-1]["role"] == "assistant":
-                pending = [b for b in messages[-1]["content"] if getattr(b, "type", None) == "tool_use"]
+            note = {"type": "text", "text": f"Stop: {e}. Call submit_finding now; no more tools."}
+            last = messages[-1]
+            if last["role"] == "assistant":
                 messages.append({"role": "user", "content": [
-                    *({"type": "tool_result", "tool_use_id": b.id, "content": "not run: budget"} for b in pending),
-                    {"type": "text", "text": f"Stop: {e}. Call submit_finding now; no more tools."}]})
+                    *({"type": "tool_result", "id": b["id"], "name": b["name"], "content": "not run: budget",
+                       "is_error": True} for b in last["content"] if b["type"] == "tool_call"), note]})
             else:
-                messages[-1] = {"role": "user", "content": (
-                    messages[-1]["content"] if isinstance(messages[-1]["content"], list)
-                    else [{"type": "text", "text": messages[-1]["content"]}])
-                    + [{"type": "text", "text": f"Stop: {e}. Call submit_finding now; no more tools."}]}
+                content = last["content"] if isinstance(last["content"], list) else [
+                    {"type": "text", "text": last["content"]}]
+                messages[-1] = {"role": "user", "content": content + [note]}
             _final_submit(llm, messages, res)
     except LLMError as e:
         res.stopped = str(e)
@@ -163,12 +166,10 @@ def _final_submit(llm: LLM, messages: list, res: WorkerResult) -> None:
     """One last turn, outside the worker's own budget (the drop budget still applies), so a
     stopped worker can hand back what it found."""
     try:
-        resp = llm.create(role="worker", system=SYSTEM, messages=messages, tools=TOOLS + [SUBMIT],
-                          effort="low", max_tokens=4000)
+        reply = llm.create(role="worker", system=SYSTEM, messages=messages, tools=TOOLS + [SUBMIT],
+                           effort="low", max_tokens=4000)
     except LLMError:
         return
-    for u in (b for b in resp.content if getattr(b, "type", None) == "tool_use"):
-        if u.name == "submit_finding":
-            f = dict(u.input)
-            f["evidence_ids"] = [i for i in f.get("evidence_ids", []) if i in res.evidence_ids]
-            res.finding = f
+    for c in reply.tool_calls:
+        if c.name == "submit_finding":
+            _take_finding(c, res)

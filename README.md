@@ -142,8 +142,34 @@ drop tokens, drop time, topic monthly budget, global daily budget, and per worke
 calls, tokens and time (wrap-up prompt at 80%). Loop detection stops a worker after the same
 call 3 times, 4 calls with no new evidence, or 3 errors in a row; its partial finding is kept.
 A pause or close mid-drop cancels the drop; a budget stop fails it. Findings already written
-stay in the ledger either way. Models can be changed with `RA_LEAD_MODEL` / `RA_WORKER_MODEL`.
-Lead calls use the API's server-side refusal fallback.
+stay in the ledger either way. 
+### Models and providers
+
+The engine talks to one provider-neutral interface (`engine/providers/`), with adapters for
+Anthropic, OpenAI and Google Gemini. Pick a model per role with `provider:model` specs:
+
+```bash
+export RA_LEAD_MODEL=anthropic:claude-opus-5-5      # plan + compose (default)
+export RA_WORKER_MODEL=anthropic:claude-haiku-5-5   # workers, and reviewer/critic unless set (default)
+export RA_REVIEWER_MODEL=google:gemini-3-flash-preview   # optional
+export RA_CRITIC_MODEL=openai:gpt-5.1                    # optional
+```
+
+| Provider | Install | Credentials |
+|---|---|---|
+| `anthropic` | included | `ant auth login`, or `ANTHROPIC_API_KEY` |
+| `openai` | `uv sync --extra openai` | `OPENAI_API_KEY` (`OPENAI_BASE_URL` for compatible endpoints) |
+| `google` | `uv sync --extra google` | `GEMINI_API_KEY`, or Vertex AI env vars |
+
+Each adapter maps the same features: tools, JSON-schema structured output, effort (Anthropic
+effort, OpenAI `reasoning_effort` on reasoning models, Gemini 3 thinking level), refusals,
+and token usage including cache reads. Each provider's own assistant turns are replayed
+unchanged, so Anthropic thinking blocks and Gemini thought signatures survive tool loops.
+Claude Opus/Sonnet 5.5 lead calls use Anthropic's server-side refusal fallback.
+
+Budgets need prices. Anthropic's are built in; add others (USD per million tokens: input,
+output, cached input) with `RA_MODEL_PRICES='{"gpt-5.1": [1.25, 10, 0.125]}'`. Unknown models
+are costed at a deliberately high $10 / $50, so budgets stop early rather than late.
 
 ## Layout
 

@@ -72,7 +72,7 @@ def main(argv: list[str] | None = None) -> int:
     c = sub.add_parser("catalog", help="search the dataset catalog")
     c.add_argument("query")
     sub.add_parser("check", help="run data quality checks")
-    dr = sub.add_parser("drop", help="run research drops (needs ANTHROPIC_API_KEY or `ant auth login`)")
+    dr = sub.add_parser("drop", help="run research drops (models per role: RA_LEAD_MODEL, RA_WORKER_MODEL, ...)")
     dr.add_argument("action", choices=["run", "run-pending"],
                     help="run: one topic's pending drop (requests one if none); run-pending: all active topics")
     dr.add_argument("--topic", type=int, help="topic id (for run)")
@@ -194,7 +194,7 @@ if __name__ == "__main__":
 def _drop(a) -> int:
     from research_agent.engine.budget import DropBudget
     from research_agent.engine.drop import run_drop
-    from research_agent.engine.llm import LLM, make_client
+    from research_agent.engine.llm import LLM, models_from_env
     from research_agent.state.store import DEFAULT_STATE_DB, StateError, Store, make_engine
 
     store = Store(make_engine(a.state_db or DEFAULT_STATE_DB))
@@ -220,7 +220,12 @@ def _drop(a) -> int:
     if not todo:
         print("no pending drops")
         return 0
-    client = make_client()
+    try:
+        models = models_from_env()
+    except Exception as e:  # noqa: BLE001 - bad RA_*_MODEL value
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    print("models: " + ", ".join(f"{role} {spec}" for role, spec in models.items()))
     con = db.connect_readonly(a.db)
     rc = 0
     for tid, did in todo:
@@ -228,7 +233,7 @@ def _drop(a) -> int:
         from research_agent.state.config import TopicConfig
 
         budget = DropBudget(store, tid, did, TopicConfig.model_validate(t["config"]), store.get_settings())
-        llm = LLM(client, budget)
+        llm = LLM(budget, models=models)
         print(f"topic {tid} drop {did}: running")
         run_drop(store, llm, con, tid, did, out_dir=a.out, as_of=a.as_of)
         d = store.get_drop(tid, did)

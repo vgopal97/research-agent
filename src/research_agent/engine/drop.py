@@ -357,7 +357,9 @@ def run_drop(store: Store, llm: LLM, market_con, topic_id: int, drop_id: int, ou
     except BudgetStop as e:
         status = "cancelled" if "no longer active" in str(e) else "failed"
         store.finish_drop(topic_id, drop_id, status=status, error=f"stopped at {run.step}: {e}")
-    except (LLMError, StateError) as e:
+    except LLMError as e:
+        store.finish_drop(topic_id, drop_id, status="failed", error=str(e))
+    except StateError as e:
         store.finish_drop(topic_id, drop_id, status="failed", error=f"{run.step}: {e}")
     except Exception as e:  # noqa: BLE001 - record, then re-raise for the operator
         store.finish_drop(topic_id, drop_id, status="failed", error=f"{run.step}: {e.__class__.__name__}: {e}")

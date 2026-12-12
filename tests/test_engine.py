@@ -14,6 +14,7 @@ from research_agent.engine import worker as W
 from research_agent.engine.budget import DropBudget, call_cost
 from research_agent.engine.drop import run_drop
 from research_agent.engine.llm import LLM
+from research_agent.engine.providers import ModelSpec, Reply, ToolCall, Usage
 from research_agent.engine.verify import check_text, numbers_in_text
 from research_agent.market import ingest
 from research_agent.state.config import GlobalSettings, TopicConfig
@@ -57,20 +58,27 @@ def make_topic(store, market_db, **cfg):
 # ---------------------------------------------------------------- fake model
 
 def text(t):
-    return NS(type="text", text=t)
+    return ("text", t)
 
 
 def tool_use(i, name, inp):
-    return NS(type="tool_use", id=f"tu{i}", name=name, input=inp)
+    return ("tool", ToolCall(f"tu{i}", name, inp))
 
 
 def resp(content, stop="end_turn", usage=None):
-    return NS(content=content, stop_reason=stop, model="fake",
-              usage=usage or {"input_tokens": 1000, "output_tokens": 200})
+    u = usage or {"input_tokens": 1000, "output_tokens": 200}
+    return Reply(text="".join(c[1] for c in content if c[0] == "text"),
+                 tool_calls=[c[1] for c in content if c[0] == "tool"],
+                 stop={"end_turn": "end", "tool_use": "tool_use"}.get(stop, stop),
+                 usage=Usage(u["input_tokens"], u["output_tokens"]), model="fake", provider="fake")
+
+
+FAKE_MODELS = {r: ModelSpec("fake", f"fake-{r}") for r in ("lead", "worker", "reviewer", "critic")}
 
 
 class FakeModel:
-    """Routes on the system prompt / schema, like a model playing each role."""
+    """A provider that routes on the system prompt / schema, like a model playing each role."""
+    name = "fake"
 
     def __init__(self, mkt, on_worker=None, worker_script=None):
         self.mkt, self.n = mkt, 0
@@ -78,13 +86,12 @@ class FakeModel:
         self.on_worker = on_worker
         self.worker_script = worker_script
         self.compose_calls = 0
-        self.messages = NS(create=self.create)
-        self.beta = NS(messages=NS(create=self.create))
+        self.seen_models: set[str] = set()
 
-    def create(self, **kw):
+    def complete(self, *, model, system, messages, tools=None, schema=None, effort=None, max_tokens=16000):
         self.n += 1
-        sysmsg = kw["system"][0]["text"]
-        schema = (kw.get("output_config") or {}).get("format", {}).get("schema")
+        self.seen_models.add(model)
+        sysmsg = system
         if sysmsg == P.LEAD_SYSTEM and schema is P.PLAN_SCHEMA:
             self.log.append("plan")
             return resp([text(json.dumps(self.plan()))])
@@ -93,19 +100,19 @@ class FakeModel:
             return resp([text(json.dumps({"ok": True, "issues": []}))])
         if sysmsg == P.CRITIC_SYSTEM:
             self.log.append("critic")
-            prompt = kw["messages"][0]["content"]
+            prompt = messages[0]["content"]
             fid = int(re.search(r'"finding_id": (\d+)', prompt).group(1))
             return resp([text(json.dumps({"objections": [
                 {"finding_id": fid, "objection": "One window only.", "severity": "major"}]}))])
         if sysmsg == P.LEAD_SYSTEM and schema is P.COMPOSE_SCHEMA:
             self.log.append("compose")
             self.compose_calls += 1
-            return resp([text(json.dumps(self.compose(kw["messages"][0]["content"])))])
+            return resp([text(json.dumps(self.compose(messages[0]["content"])))])
         if sysmsg == W.SYSTEM:
             self.log.append("worker")
             if self.on_worker:
                 self.on_worker()
-            return self.worker(kw["messages"])
+            return self.worker(messages)
         raise AssertionError("unexpected call")
 
     def plan(self):
@@ -168,7 +175,8 @@ def run(store, market_db, fake, tid, **budget_kw):
     did = store.request_drop(tid)
     t = store.get_topic(tid)
     gs = GlobalSettings(**budget_kw)
-    llm = LLM(fake, DropBudget(store, tid, did, TopicConfig.model_validate(t["config"]), gs))
+    llm = LLM(DropBudget(store, tid, did, TopicConfig.model_validate(t["config"]), gs), models=FAKE_MODELS,
+              providers={"fake": fake})
     con = db.connect_readonly(market_db)
     try:
         return did, run_drop(store, llm, con, tid, did)
@@ -211,7 +219,8 @@ def test_verifier():
 
 
 def test_cost():
-    assert math.isclose(call_cost("claude-opus-5-5", {"input_tokens": 1_000_000, "output_tokens": 100_000}), 6.0)
+    assert math.isclose(call_cost("claude-opus-5-5", Usage(1_000_000, 100_000)), 6.0)
+    assert math.isclose(call_cost("claude-haiku-5-5-20261201", Usage(0, 1_000_000)), 0.5)  # prefix match
 
 
 # ---------------------------------------------------------------- end to end
@@ -222,6 +231,7 @@ def test_drop_end_to_end(store, market_db, mkt, tmp_path):
     did, r = run(store, market_db, fake, tid)
     d = store.get_drop(tid, did)
     assert d["status"] == "done", d["error"]
+    assert fake.seen_models == {"fake-lead", "fake-worker", "fake-reviewer", "fake-critic"}
     assert fake.log[:2] == ["plan", "review"] and fake.log.count("compose") == 2  # verifier forced one revision
     assert r.unverified == []
     html = d["email_html"]
@@ -257,10 +267,16 @@ def test_drop_end_to_end(store, market_db, mkt, tmp_path):
 
 def test_pause_mid_drop_cancels(store, market_db, mkt):
     tid = make_topic(store, market_db)
-    fake = FakeModel(mkt, on_worker=lambda: store.transition(tid, "pause"))
+    def pause():  # parallel workers: only the first one pauses
+        if store.get_topic(tid)["status"] == "active":
+            try:
+                store.transition(tid, "pause")
+            except Exception:
+                pass
+    fake = FakeModel(mkt, on_worker=pause)
     did, r = run(store, market_db, fake, tid)
     d = store.get_drop(tid, did)
-    assert d["status"] == "cancelled" and "no longer active" in d["error"]
+    assert d["status"] == "cancelled" and "no longer active" in d["error"], d["error"]
     assert "compose" not in fake.log
     assert fake.log.count("worker") <= 3   # each worker stops at its next check
 
@@ -268,13 +284,13 @@ def test_pause_mid_drop_cancels(store, market_db, mkt):
 def test_drop_token_budget_stops(store, market_db, mkt):
     tid = make_topic(store, market_db, drop_token_budget=10_000)
     fake = FakeModel(mkt)
-    big = fake.create
+    big = fake.complete
 
-    def create(**kw):
+    def complete(**kw):
         r = big(**kw)
-        r.usage = {"input_tokens": 9_000, "output_tokens": 2_000}
+        r.usage = Usage(9_000, 2_000)
         return r
-    fake.messages.create = fake.beta.messages.create = create
+    fake.complete = complete
     did, _ = run(store, market_db, fake, tid)
     d = store.get_drop(tid, did)
     assert d["status"] == "failed" and "token budget" in d["error"]
