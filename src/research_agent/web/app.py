@@ -1,7 +1,8 @@
 """Admin dashboard: see each research topic, and create, edit, pause, resume, close or delete it.
 
 Server-rendered pages with plain HTML forms (no JavaScript build). Run with `ra web`; it
-listens on localhost and asks for the admin password (HTTP Basic, user "admin").
+listens on the LAN by default (RA_WEB_HOST) and asks for the admin password (HTTP Basic,
+user "admin"); repeated wrong passwords lock the address out for 15 minutes.
 """
 
 from __future__ import annotations
@@ -112,11 +113,21 @@ def create_app(store: Store, password: str, market_db: str | Path | None = None)
     app = FastAPI(title="Research agent admin", docs_url=None, redoc_url=None, openapi_url=None)
     security = HTTPBasic(realm="research-agent")
 
-    def admin(creds: HTTPBasicCredentials = Depends(security)) -> str:
+    failures: dict[str, list[datetime]] = {}
+
+    def admin(request: Request, creds: HTTPBasicCredentials = Depends(security)) -> str:
+        # On the LAN, slow down password guessing: 10 wrong tries in 15 minutes locks that address out.
+        ip = request.client.host if request.client else "?"
+        now = datetime.now()
+        recent = [t for t in failures.get(ip, []) if now - t < timedelta(minutes=15)]
+        if len(recent) >= 10:
+            raise HTTPException(429, "too many wrong passwords; try again in 15 minutes")
         ok_user = secrets.compare_digest(creds.username.encode(), b"admin")
         ok_pw = secrets.compare_digest(creds.password.encode(), password.encode())
         if not (ok_user and ok_pw):
+            failures[ip] = recent + [now]
             raise HTTPException(401, "wrong password", headers={"WWW-Authenticate": 'Basic realm="research-agent"'})
+        failures.pop(ip, None)
         return "admin"
 
     @app.middleware("http")

@@ -102,14 +102,20 @@ A full year of NSE bhavcopies is about 250 requests; the client waits between re
 
 ## Admin dashboard
 
-A local web page to see every research topic and manage it: create, edit, pause, resume,
+A web page to see every research topic and manage it: create, edit, pause, resume,
 close, run a drop now, and delete. Deleting archives the topic first (drops stop, findings
 are kept); a permanent delete needs the title retyped.
 
 ```bash
-export RA_ADMIN_PASSWORD=...        # otherwise a one-time password is printed at start
-uv run ra web                       # http://127.0.0.1:8765, user "admin"
+uv run ra web        # prints its addresses: http://<WiFi IP>:8765, http://<name>.local:8765; user "admin"
 ```
+
+By default it listens on every interface, so phones and laptops on the same WiFi can open it
+at the machine's WiFi IP. That needs `RA_ADMIN_PASSWORD` in `.env` (12+ characters; it won't
+start without one), and ten wrong passwords lock that address out for 15 minutes. It is plain
+http, so keep it to your home network and don't forward the port on your router. For this
+machine only, set `RA_WEB_HOST=127.0.0.1` (or `--host 127.0.0.1`); `RA_WEB_PORT` changes the
+port. Usually you don't start it by hand: `ra service install` keeps it running.
 
 Topic state (topics, stakeholders, drops, findings ledger, evidence, backlog, settings, audit
 log) lives in its own database, `data/state.sqlite` (override with `--state-db` or
@@ -190,23 +196,53 @@ are costed at a deliberately high $10 / $50, so budgets stop early rather than l
 
 ## Scheduler and monitoring
 
-Nothing runs continuously. `ra tick` does whatever is due and exits; on the Mac it runs every
-15 minutes as a LaunchAgent:
+Nothing runs continuously except the dashboard. `ra tick` does whatever is due and exits.
+One command installs both background jobs, the same way on a Mac and on Linux (a Raspberry Pi):
 
 ```bash
-ra tick                      # one pass by hand (add -v to see each step)
-ra scheduler install         # run `ra tick` every 15 min (macOS launchd); --every 30 to change
-ra scheduler status          # installed / loaded
-ra scheduler uninstall
-tail -f data/logs/tick.log
+ra service install           # `ra tick` every 15 min + the dashboard, always on
+ra service install --no-web  # scheduler only; --every 30 to tick less often
+ra service status
+ra service show              # print the job files without installing
+ra service uninstall
+tail -f data/logs/tick.log data/logs/web.log
 ```
 
-Run `ra scheduler install` from the project folder: the LaunchAgent starts there, reads `.env`
-from there, and uses the same Python (with `PYTHONPATH=src`, so iCloud's hidden-file flag on the
-venv doesn't matter). No secrets go in the plist. Elsewhere, `ra scheduler install` prints a cron
-line instead. If the log shows "Operation not permitted", macOS is blocking background access to
-~/Documents: allow the Python binary in System Settings > Privacy & Security > Full Disk Access,
-or keep the project outside Documents.
+It picks the platform's own service manager: LaunchAgents (launchd) on macOS, systemd user
+units (a timer for the tick, an auto-restarting service for the dashboard) on Linux, and on
+anything else it prints the cron lines to add. Run it from the project folder: the jobs start
+there, read `.env` and `data/` from there, and use the same Python with `PYTHONPATH=src`, so the
+venv's name (.venv, or .venv.nosync on an iCloud Mac) doesn't matter. No secrets go in the job
+files. (`ra scheduler ...` still works as an alias.)
+
+On macOS, if `data/logs/tick.log` shows "Operation not permitted", macOS is blocking background
+access to ~/Documents: allow the Python binary in System Settings > Privacy & Security > Full
+Disk Access, or keep the project outside Documents. The first time the dashboard starts, macOS
+may ask whether Python may accept incoming connections: allow it.
+
+### Moving to a Raspberry Pi
+
+Test on the Mac first, then move. Needs a 64-bit OS (Raspberry Pi OS 64-bit or Ubuntu arm64;
+DuckDB has no 32-bit ARM build), a Pi 4 or 5 with 4 GB+, and ideally an SSD rather than the SD
+card, since the databases are written daily.
+
+```bash
+# on the Pi
+curl -LsSf https://astral.sh/uv/install.sh | sh        # uv also installs Python 3.11+
+git clone https://github.com/vgopal97/research-agent.git ~/research-agent
+cd ~/research-agent && uv sync --extra openai          # plus --extra google if you use Gemini
+
+# on the Mac: stop its jobs FIRST (two schedulers would send every email twice), then copy
+ra service uninstall
+rsync -a data/ .env pi@raspberrypi.local:research-agent/      # databases, drops, settings
+
+# on the Pi
+chmod 600 .env
+uv run ra service install
+sudo loginctl enable-linger $USER      # keep the jobs running after reboot without a login
+```
+
+The dashboard is then at `http://<pi's WiFi IP>:8765` or `http://raspberrypi.local:8765`.
 
 Each tick, in order (a lock file stops two ticks overlapping; a failing step is logged and the
 rest still run):

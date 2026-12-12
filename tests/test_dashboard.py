@@ -125,6 +125,9 @@ def test_requires_password(store):
     assert c.get("/").status_code == 401
     assert c.get("/", auth=("admin", "nope")).status_code == 401
     assert c.get("/", auth=AUTH).status_code == 200
+    for _ in range(10):
+        c.get("/", auth=("admin", "nope"))
+    assert c.get("/", auth=AUTH).status_code == 429     # locked out after 10 wrong tries
 
 
 def test_create_pause_delete_via_web(client, store):

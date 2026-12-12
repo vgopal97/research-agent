@@ -20,7 +20,6 @@ import json
 import logging
 import math
 import os
-import sys
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -491,41 +490,3 @@ def _poll_mail(store: Store, mcfg, tr, models: dict, providers, rep: TickReport)
                                                   **({"providers": providers} if providers else {})))
     if res.handled:
         rep.add(f"mail: {len(res.handled)} message(s) handled")
-
-
-# ---- launchd (macOS) ------------------------------------------------------------------
-LABEL = "com.research-agent.tick"
-
-
-def launchd_plist(project: Path, every_min: int = 15, python: str | None = None) -> str:
-    """A LaunchAgent that runs `ra tick` every N minutes from the project folder.
-
-    PYTHONPATH=src sidesteps the hidden .pth flag iCloud puts on the venv; .env is read from
-    the project folder, so no secrets go in the plist."""
-    from xml.sax.saxutils import escape
-
-    py = python or sys.executable
-    logs = project / "data" / "logs"
-    args = "".join(f"<string>{escape(a)}</string>" for a in (py, "-m", "research_agent.cli", "tick"))
-    return f"""<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>{LABEL}</string>
-  <key>ProgramArguments</key><array>{args}</array>
-  <key>WorkingDirectory</key><string>{escape(str(project))}</string>
-  <key>EnvironmentVariables</key><dict>
-    <key>PYTHONPATH</key><string>{escape(str(project / "src"))}</string>
-    <key>PATH</key><string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin</string>
-  </dict>
-  <key>StartInterval</key><integer>{every_min * 60}</integer>
-  <key>RunAtLoad</key><true/>
-  <key>StandardOutPath</key><string>{escape(str(logs / "tick.log"))}</string>
-  <key>StandardErrorPath</key><string>{escape(str(logs / "tick.log"))}</string>
-</dict>
-</plist>
-"""
-
-
-def plist_path() -> Path:
-    return Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"

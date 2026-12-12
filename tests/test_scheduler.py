@@ -261,11 +261,47 @@ def test_tick_lock(tmp_path):
         pass
 
 
-def test_launchd_plist(tmp_path):
-    p = plistlib.loads(SC.launchd_plist(tmp_path / "proj & co", every_min=10, python="/x/python").encode())
-    assert p["Label"] == SC.LABEL and p["StartInterval"] == 600
+def test_service_files_mac_and_linux(tmp_path):
+    from research_agent import service as SV
+
+    proj = tmp_path / "proj & co"
+    tick, web = SV.jobs(every_min=10)
+    p = plistlib.loads(SV.launchd_plist(tick, proj, python="/x/python").encode())
+    assert p["Label"] == "com.research-agent.tick" and p["StartInterval"] == 600
     assert p["ProgramArguments"] == ["/x/python", "-m", "research_agent.cli", "tick"]
     assert p["EnvironmentVariables"]["PYTHONPATH"].endswith("proj & co/src")
     assert p["WorkingDirectory"].endswith("proj & co")
     assert not any("KEY" in k or "PASSWORD" in k for k in p["EnvironmentVariables"])
     assert os.path.basename(p["StandardOutPath"]) == "tick.log"
+    w = plistlib.loads(SV.launchd_plist(web, proj, python="/x/python").encode())
+    assert w["KeepAlive"] is True and "StartInterval" not in w and w["ProgramArguments"][-1] == "web"
+
+    u = SV.systemd_units(tick, proj, python="/x/python")
+    svc, tmr = u["research-agent-tick.service"], u["research-agent-tick.timer"]
+    assert "ExecStart=/x/python -m research_agent.cli tick" in svc and "Type=oneshot" in svc
+    assert f"WorkingDirectory={proj}" in svc and f"PYTHONPATH={proj / 'src'}" in svc
+    assert "OnUnitActiveSec=10min" in tmr and "Persistent=true" in tmr
+    uw = SV.systemd_units(web, proj, python="/x/python")
+    assert list(uw) == ["research-agent-web.service"]
+    assert "Restart=always" in uw["research-agent-web.service"] and "WantedBy=default.target" in uw["research-agent-web.service"]
+    cron = SV.cron_lines([tick, web], proj, python="/x/python")
+    assert cron[0].startswith("*/10 * * * * ") and cron[1].startswith("@reboot ")
+    assert [j.name for j in SV.jobs(web=False)] == ["tick"]
+
+
+def test_web_urls():
+    from research_agent import service as SV
+
+    assert SV.web_urls("127.0.0.1", 8765) == ["http://127.0.0.1:8765"]
+    urls = SV.web_urls("0.0.0.0", 8765)
+    assert urls[-1] == "http://localhost:8765" and any(u.endswith(".local:8765") for u in urls)
+
+
+def test_web_refuses_network_without_password(monkeypatch, capsys):
+    from research_agent import cli
+
+    monkeypatch.delenv("RA_ADMIN_PASSWORD", raising=False)
+    assert cli.main(["web", "--host", "0.0.0.0"]) == 2
+    assert "RA_ADMIN_PASSWORD is required" in capsys.readouterr().err
+    monkeypatch.setenv("RA_ADMIN_PASSWORD", "short")
+    assert cli.main(["web", "--host", "0.0.0.0"]) == 2

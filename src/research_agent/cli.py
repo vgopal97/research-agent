@@ -95,9 +95,12 @@ def main(argv: list[str] | None = None) -> int:
     tk.add_argument("--no-run", action="store_true", help="request drops but don't run them")
     tk.add_argument("--no-email", action="store_true")
 
-    sc = sub.add_parser("scheduler", help="install `ra tick` as a macOS LaunchAgent (every 15 min)")
+    sc = sub.add_parser("service", aliases=["scheduler"],
+                        help="background jobs: `ra tick` every 15 min and the dashboard, always on "
+                             "(launchd on macOS, systemd on Linux / Raspberry Pi)")
     sc.add_argument("action", choices=["install", "uninstall", "status", "show"])
     sc.add_argument("--every", type=int, default=15, help="minutes between ticks")
+    sc.add_argument("--no-web", action="store_true", help="scheduler only, no dashboard job")
 
     mt = sub.add_parser("metrics", help="cost, quality and cache report from traces and the state DB")
     mt.add_argument("--days", type=int, default=30)
@@ -107,8 +110,10 @@ def main(argv: list[str] | None = None) -> int:
     w = sub.add_parser("web", help="admin dashboard for research topics (localhost)")
     w.add_argument("--state-db", default=None, help="topic state DB: SQLite path or SQLAlchemy URL "
                                                     "(default: $RA_STATE_DB or data/state.sqlite)")
-    w.add_argument("--host", default="127.0.0.1")
-    w.add_argument("--port", type=int, default=8765)
+    w.add_argument("--host", default=os.environ.get("RA_WEB_HOST", "0.0.0.0"),
+                   help="address to listen on (default: $RA_WEB_HOST or 0.0.0.0, i.e. the WiFi/LAN IP too; "
+                        "127.0.0.1 for this machine only)")
+    w.add_argument("--port", type=int, default=int(os.environ.get("RA_WEB_PORT", "8765")))
 
     a = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO if a.verbose else logging.WARNING, format="%(levelname)s %(message)s")
@@ -121,8 +126,8 @@ def main(argv: list[str] | None = None) -> int:
         return _mail(a)
     if a.cmd == "tick":
         return _tick(a)
-    if a.cmd == "scheduler":
-        return _scheduler(a)
+    if a.cmd in ("service", "scheduler"):
+        return _service(a)
     if a.cmd == "metrics":
         return _metrics(a)
 
@@ -199,25 +204,33 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _web(a) -> int:
-    import os
     import secrets
 
     import uvicorn
 
+    from research_agent.service import web_urls
     from research_agent.state.store import DEFAULT_STATE_DB, Store, make_engine
     from research_agent.web.app import create_app
 
+    local = a.host in ("127.0.0.1", "localhost", "::1")
     pw = os.environ.get("RA_ADMIN_PASSWORD")
     if not pw:
+        if not local:
+            print("RA_ADMIN_PASSWORD is required when the dashboard is reachable on the network; set it in "
+                  ".env (or use --host 127.0.0.1)", file=sys.stderr)
+            return 2
         pw = secrets.token_urlsafe(12)
         print(f"RA_ADMIN_PASSWORD not set; using a one-time password for this run: {pw}")
-    if a.host not in ("127.0.0.1", "localhost", "::1"):
-        print(f"warning: listening on {a.host}, reachable from other machines", file=sys.stderr)
+    elif not local and len(pw) < 12:
+        print("RA_ADMIN_PASSWORD must be at least 12 characters when the dashboard is on the network",
+              file=sys.stderr)
+        return 2
     store = Store(make_engine(a.state_db or DEFAULT_STATE_DB))
-    print(f"admin dashboard on http://{a.host}:{a.port}  (user: admin)")
+    print("admin dashboard (user: admin): " + "  ".join(web_urls(a.host, a.port)), flush=True)
+    if not local:
+        print("reachable from your network over plain http: use it on your home WiFi only", flush=True)
     uvicorn.run(create_app(store, pw, a.db), host=a.host, port=a.port, log_level="warning")
     return 0
-
 
 
 def _tick(a) -> int:
@@ -254,40 +267,31 @@ def _tick(a) -> int:
     return 1 if rep.errors else 0
 
 
-def _scheduler(a) -> int:
-    import subprocess
-
-    from research_agent.scheduler import LABEL, launchd_plist, plist_path
+def _service(a) -> int:
+    from research_agent import service as SV
 
     project = Path.cwd().resolve()
-    plist = launchd_plist(project, every_min=a.every)
-    if a.action == "show":
-        print(plist)
-        return 0
-    if sys.platform != "darwin":
-        print("launchd is macOS only; elsewhere add a cron line:\n"
-              f"*/{a.every} * * * * cd {project} && PYTHONPATH=src {sys.executable} -m research_agent.cli tick "
-              f">> data/logs/tick.log 2>&1", file=sys.stderr)
+    if not (project / "src" / "research_agent").is_dir():
+        print("run this from the project folder (the one with src/research_agent)", file=sys.stderr)
         return 2
-    path, domain = plist_path(), f"gui/{os.getuid()}"
-    if a.action == "status":
-        r = subprocess.run(["launchctl", "print", f"{domain}/{LABEL}"], capture_output=True, text=True)
-        print("installed" if path.exists() else "not installed",
-              "· loaded" if r.returncode == 0 else "· not loaded")
-        return 0
-    subprocess.run(["launchctl", "bootout", f"{domain}/{LABEL}"], capture_output=True)
-    if a.action == "uninstall":
-        path.unlink(missing_ok=True)
-        print("scheduler removed")
-        return 0
-    (project / "data" / "logs").mkdir(parents=True, exist_ok=True)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(plist)
-    r = subprocess.run(["launchctl", "bootstrap", domain, str(path)], capture_output=True, text=True)
-    if r.returncode:
-        print(f"wrote {path} but launchctl failed: {r.stderr.strip()}", file=sys.stderr)
+    js = SV.jobs(every_min=a.every, web=not a.no_web)
+    try:
+        if a.action == "show":
+            print(SV.show(js, project))
+            return 0
+        if a.action == "install":
+            out = SV.install(js, project)
+        elif a.action == "uninstall":
+            out = SV.uninstall(js)
+        else:
+            out = SV.status(js)
+    except RuntimeError as e:
+        print(f"error: {e}", file=sys.stderr)
         return 1
-    print(f"scheduler installed: `ra tick` every {a.every} min from {project}; log in data/logs/tick.log")
+    print("\n".join(out))
+    if a.action == "install" and not a.no_web:
+        print("dashboard: " + "  ".join(SV.web_urls(os.environ.get("RA_WEB_HOST", "0.0.0.0"),
+                                                    int(os.environ.get("RA_WEB_PORT", "8765")))))
     return 0
 
 
