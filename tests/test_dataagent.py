@@ -384,7 +384,7 @@ def test_tick_runs_data_step_and_emails_admin(store, market_db, mdb, web, monkey
     rep = SC.tick(store, mdb, now_utc=utcnow(), models=MODELS, providers={"fake": prov}, mcfg=cfg, tr=tr,
                   load_data=False, run=False, scout_fn=lambda llm, q: dict(FINDINGS))
     assert rep.errors == [] and store.data_request(rid)["status"] == "done"
-    [m] = [m for m in tr.sent if m["Subject"] == "Research agent: data updates"]
+    [m] = [m for m in tr.sent if m["Subject"] == "[ADMIN_ONLY] Data updates"]
     assert "nse_board_meetings" in m.get_body(("plain",)).get_content()
 
 
@@ -449,7 +449,7 @@ def test_paid_source_emails_admin_with_cost_and_reply_ok_approves(store, market_
     monkeypatch.setattr(SC, "find_triggers", lambda *a, **k: None)
     SC.tick(store, mdb, now_utc=utcnow(), models=MODELS, providers={"fake": Script(data=agent_script(paid_spec))},
             mcfg=cfg, tr=tr, load_data=False, run=False, scout_fn=lambda llm, q: dict(paid))
-    [ask] = [m for m in tr.sent if m["Subject"].startswith("Approve data source")]
+    [ask] = [m for m in tr.sent if m["Subject"].startswith("[ADMIN_ONLY] [REPLY NEEDED] Approve data source")]
     body = ask.get_body(("plain",)).get_content()
     assert ask["To"] == "boss@example.com" and "+f" in ask["Reply-To"]
     for want in ("NSE board meeting dates feed", "Cost: Basic plan $29/month", "Licence: internal use only",

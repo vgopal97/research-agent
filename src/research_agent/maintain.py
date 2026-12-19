@@ -228,7 +228,7 @@ def maintain(project: Path, market_db: Path, state_db: str, store, *, now_utc: d
             if mcfg is not None and tr is not None:
                 from research_agent.mail import messages as M
 
-                tr.send(M.build(mcfg, to=mcfg.admin, subject="Research agent: needs a look",
+                tr.send(M.build(mcfg, to=mcfg.admin, subject=M.admin_subject("Research agent needs a look"),
                                 text="\n\n".join(rep.problems)))
                 rep.add("health: emailed the admin")
     return rep

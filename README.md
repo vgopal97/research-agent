@@ -394,6 +394,10 @@ uv run ra drop run-pending   # runs approved drops; plans with no reply proceed 
   and unregistered senders are ignored; at most 5 answers per sender per hour and 20 per thread
   per day; duplicate Message-IDs are skipped; outgoing mail carries `Auto-Submitted`. Raw mail
   is kept in the state DB for audit and never goes into prompts.
+- **Subjects**: everything only the admin gets starts with `[ADMIN_ONLY]`, and what waits for the
+  admin's answer (plan and data-source approvals) also has `[REPLY NEEDED]`. Per drop the admin
+  gets at most: the plan (first `plan_approval_drops` drops), a receipt for the reply, and the
+  report with admin notes. Stakeholders get the report without tags or notes.
 - **Shared inbox** (`RA_MAIL_SHARED=1`): when another program reads the same mailbox, the agent
   takes only unread mail sent to its plus addresses (`name+tag@...`, the Reply-To of everything
   it sends) and leaves every other message unread for the other program. Mail sent to the bare

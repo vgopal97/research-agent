@@ -95,9 +95,11 @@ def test_plan_approval_then_drop_email(store, market_db, setup):
 
     # the admin approves by email, with a comment the lead must apply
     tr.deliver(inbound(CFG.admin, "OK, but also compare with the Nifty Bank index.\n\nOn Sat, X wrote:\n> plan",
-                       reply_to=plan_mail))
+                       reply_to=plan_mail, subject="Re: " + plan_mail["Subject"]))
+    assert plan_mail["Subject"].startswith("[ADMIN_ONLY] [REPLY NEEDED] Approve plan: ")
     res = poll(store, tr, CFG, router_llm(store, fake))
     assert res.handled[0]["status"] == "approval"
+    assert tr.sent[-1]["Subject"].startswith("Re: [ADMIN_ONLY] Approve plan: ")   # the receipt needs no reply
     assert store.get_drop(tid, did)["status"] == "approved"
     assert tr.sent[-1]["To"] == CFG.admin and "Approved" in tr.sent[-1].get_content()
     notes = [e for e in store.evidence(tid, drop_id=did) if e["source_type"] == "plan_note"]
@@ -116,7 +118,7 @@ def test_plan_approval_then_drop_email(store, market_db, setup):
         html = m.get_body(("html",)).get_content()
         assert "Admin notes" not in html and "unsubscribe" in html
         assert m["Auto-Submitted"] == "auto-generated" and re.search(r"\+s[0-9a-f]+@gmail\.com", m["Reply-To"])
-    admin = [m for m in tr.sent if m["Subject"].startswith("[admin copy]")]
+    admin = [m for m in tr.sent if m["Subject"].startswith("[ADMIN_ONLY] Report with admin notes: ")]
     assert "Admin notes" in admin[0].get_body(("html",)).get_content()
     assert send_drop(store, tr, CFG, tid, did)["sent"] == []          # idempotent
 

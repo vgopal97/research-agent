@@ -212,3 +212,11 @@ def test_shared_inbox_leaves_other_mail_unread(monkeypatch):
     fake2 = FakeImap({b"1": ours, b"2": theirs})
     monkeypatch.setattr("research_agent.mail.transport.imaplib.IMAP4_SSL", fake2)
     assert len(SmtpImapTransport(CFG).fetch_new()) == 2 and fake2.seen == {b"1", b"2"}   # not shared: all
+
+
+def test_admin_subjects_are_tagged():
+    from research_agent.mail import messages as M
+
+    assert M.admin_subject("Approve plan: X (drop 3)", reply_needed=True) == \
+        "[ADMIN_ONLY] [REPLY NEEDED] Approve plan: X (drop 3)"
+    assert M.admin_subject("Budget alert") == "[ADMIN_ONLY] Budget alert"

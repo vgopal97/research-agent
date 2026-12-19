@@ -164,7 +164,7 @@ def test_budget_alerts_once_and_emailed(store, market_db):
     SC.send_alerts(store, utcnow(), CFG, tr, rep)
     keys = [m["Subject"] for m in tr.sent]
     texts = [m.get_body(("plain",)).get_content() for m in tr.sent]
-    assert keys == ["Research agent: budget alert"]
+    assert keys == ["[ADMIN_ONLY] Budget alert"]
     assert "80%+" in texts[0] and "$0.85 of $1.00" in texts[0]
     assert tr.sent[0]["To"] == "boss@example.com"
     SC.send_alerts(store, utcnow(), CFG, tr, rep)

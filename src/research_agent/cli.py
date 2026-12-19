@@ -489,7 +489,7 @@ def _mail(a) -> int:
     try:
         cfg, tr = _mail_setup(required=True)
         if a.action == "test":
-            tr.send(M.build(cfg, to=cfg.admin, subject="Research agent: test email",
+            tr.send(M.build(cfg, to=cfg.admin, subject=M.admin_subject("Test email"),
                             text="Mail is set up. Replies to this address are read by `ra mail poll`."))
             print(f"test email sent to the admin address; reading the inbox: {len(tr.fetch_new())} unread")
         elif a.action == "send-drop":

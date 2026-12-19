@@ -88,7 +88,8 @@ def send_drop(store: Store, tr: Transport, cfg: MailConfig, topic_id: int, drop_
                       reply_tag=f"s{sess['token']}")
         _send(store, tr, msg, kind="drop", topic_id=topic_id, session_id=sess["session_id"], drop_id=drop_id)
         sent.append(to)
-    admin_msg = M.build(cfg, to=cfg.admin, subject="[admin copy] " + subject,
+    admin_msg = M.build(cfg, to=cfg.admin, subject=M.admin_subject(
+                            f"Report with admin notes: {t['title']} · drop {drop_id}: {d['summary'] or 'update'}"),
                         text=M.html_to_text(d["email_html"]), html=d["email_html"])
     _send(store, tr, admin_msg, kind="drop_admin", topic_id=topic_id, drop_id=drop_id)
     store.log(topic_id, "mailer", "drop_sent", f"drop {drop_id} sent to {len(sent)} stakeholder(s)")
@@ -110,7 +111,7 @@ def send_plan(store: Store, tr: Transport, cfg: MailConfig, topic_id: int, drop_
                   f"   Disproved if: {h['disproof']}", ""]
     lines += ["Reply OK to approve, NO to cancel this drop, or reply with comments: the lead applies them "
               "and the drop goes ahead.", f"With no reply within {hours} hours, the drop goes ahead as planned."]
-    msg = M.build(cfg, to=cfg.admin, subject=f"Approve plan: {t['title']} (drop {drop_id})", text="\n".join(lines),
+    msg = M.build(cfg, to=cfg.admin, subject=M.admin_subject(f"Approve plan: {t['title']} (drop {drop_id})", reply_needed=True), text="\n".join(lines),
                   reply_tag=f"p{drop_id}")
     _send(store, tr, msg, kind="plan", topic_id=topic_id, drop_id=drop_id)
 
@@ -166,7 +167,8 @@ def send_feed_approval(store: Store, tr: Transport, cfg: MailConfig, feed_id: in
               "Nothing is bought or signed up for automatically."]
     if not missing and sp.get("api_key_env"):
         lines[-1] += f" ({sp['api_key_env']} is already set.)"
-    msg = M.build(cfg, to=cfg.admin, subject=f"Approve data source: {src['name']} for {sp['title']}"[:180],
+    msg = M.build(cfg, to=cfg.admin, subject=M.admin_subject(f"Approve data source: {src['name']} for {sp['title']}",
+                                                 reply_needed=True)[:180],
                   text="\n".join(lines), reply_tag=f"f{feed_id}")
     _send(store, tr, msg, kind="feed_approval", topic_id=topic["topic_id"] if topic else None,
           detail=f"feed {feed_id}")
@@ -199,6 +201,7 @@ class PollResult:
 def _reply(store: Store, tr: Transport, cfg: MailConfig, m: M.Inbound, text: str, *, kind: str, topic_id=None,
            session=None, tag: str | None = None) -> None:
     subj = m.subject if m.subject.lower().startswith("re:") else f"Re: {m.subject}"
+    subj = subj.replace(f"{M.REPLY_NEEDED} ", "")   # our answer to a reply needs no reply
     msg = M.build(cfg, to=m.from_addr, subject=subj, text=text + f"\n\n--\n{SHORT_DISCLAIMER}",
                   reply_tag=tag, in_reply_to=m.message_id, references=" ".join(m.references), auto="auto-replied")
     _send(store, tr, msg, kind=kind, topic_id=topic_id, session_id=(session or {}).get("session_id"))
