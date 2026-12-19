@@ -6,7 +6,10 @@ from __future__ import annotations
 import imaplib
 import smtplib
 import ssl
+from email import policy
 from email.message import EmailMessage
+from email.parser import BytesHeaderParser
+from email.utils import getaddresses
 from typing import Protocol
 
 from research_agent.mail.config import MailConfig
@@ -56,14 +59,29 @@ class SmtpImapTransport:
                 if typ != "OK":
                     raise TransportError(f"IMAP search failed: {typ}")
                 for num in data[0].split():
-                    typ, msg = m.fetch(num, "(RFC822)")  # marks it \\Seen
+                    if self.cfg.shared and not self._addressed_to_us(m, num):
+                        continue  # another program's mail: leave it unread
+                    typ, msg = m.fetch(num, "(BODY.PEEK[])")
                     if typ == "OK" and msg and isinstance(msg[0], tuple):
                         out.append(msg[0][1])
+                        m.store(num, "+FLAGS", "\\Seen")
         except imaplib.IMAP4.error as e:
             raise TransportError(f"IMAP failed (check the app password and that IMAP is on): {e}") from None
         except OSError as e:
             raise TransportError(f"IMAP connection failed: {e}") from None
         return out
+
+    def _addressed_to_us(self, m: imaplib.IMAP4, num: bytes) -> bool:
+        typ, msg = m.fetch(num, "(BODY.PEEK[HEADER.FIELDS (TO CC DELIVERED-TO)])")
+        if typ != "OK" or not msg or not isinstance(msg[0], tuple):
+            return False
+        return headers_to_us(self.cfg, msg[0][1])
+
+
+def headers_to_us(cfg: MailConfig, raw_headers: bytes) -> bool:
+    h = BytesHeaderParser(policy=policy.default).parsebytes(raw_headers)
+    addrs = [a for k in ("To", "Cc", "Delivered-To") for _, a in getaddresses([str(v) for v in h.get_all(k, [])])]
+    return cfg.is_ours(addrs)
 
 
 class MemoryTransport:

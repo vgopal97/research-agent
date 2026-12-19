@@ -267,7 +267,8 @@ def test_service_files_mac_and_linux(tmp_path):
     from research_agent import service as SV
 
     proj = tmp_path / "proj & co"
-    tick, web = SV.jobs(every_min=10)
+    tick, maint, web = SV.jobs(every_min=10)
+    assert maint.name == "maintain" and maint.every_min == 60
     p = plistlib.loads(SV.launchd_plist(tick, proj, python="/x/python").encode())
     assert p["Label"] == "com.research-agent.tick" and p["StartInterval"] == 600
     assert p["ProgramArguments"] == ["/x/python", "-m", "research_agent.cli", "tick"]
@@ -286,9 +287,9 @@ def test_service_files_mac_and_linux(tmp_path):
     uw = SV.systemd_units(web, proj, python="/x/python")
     assert list(uw) == ["research-agent-web.service"]
     assert "Restart=always" in uw["research-agent-web.service"] and "WantedBy=default.target" in uw["research-agent-web.service"]
-    cron = SV.cron_lines([tick, web], proj, python="/x/python")
-    assert cron[0].startswith("*/10 * * * * ") and cron[1].startswith("@reboot ")
-    assert [j.name for j in SV.jobs(web=False)] == ["tick"]
+    cron = SV.cron_lines([tick, maint, web], proj, python="/x/python")
+    assert cron[0].startswith("*/10 * * * * ") and cron[1].startswith("7 * * * * ") and cron[2].startswith("@reboot ")
+    assert [j.name for j in SV.jobs(web=False)] == ["tick", "maintain"]
 
 
 def test_web_urls():

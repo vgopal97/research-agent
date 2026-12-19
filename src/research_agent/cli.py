@@ -95,6 +95,11 @@ def main(argv: list[str] | None = None) -> int:
     tk.add_argument("--no-run", action="store_true", help="request drops but don't run them")
     tk.add_argument("--no-email", action="store_true")
 
+    mn = sub.add_parser("maintain", help="hourly housekeeping: daily backup, log rotation, disk and scheduler health")
+    mn.add_argument("--state-db", help="topic state database (default: $RA_STATE_DB or data/state.sqlite)")
+    mn.add_argument("--backup-now", action="store_true", help="back up now, even if today's backup exists")
+    mn.add_argument("--no-email", action="store_true")
+
     sc = sub.add_parser("service", aliases=["scheduler"],
                         help="background jobs: `ra tick` every 15 min and the dashboard, always on "
                              "(launchd on macOS, systemd on Linux / Raspberry Pi)")
@@ -137,6 +142,8 @@ def main(argv: list[str] | None = None) -> int:
         return _tick(a)
     if a.cmd in ("service", "scheduler"):
         return _service(a)
+    if a.cmd == "maintain":
+        return _maintain(a)
     if a.cmd == "metrics":
         return _metrics(a)
     if a.cmd == "data":
@@ -278,6 +285,28 @@ def _tick(a) -> int:
     return 1 if rep.errors else 0
 
 
+def _maintain(a) -> int:
+    from research_agent.mail.config import MailConfigError
+    from research_agent.maintain import maintain
+    from research_agent.state.store import DEFAULT_STATE_DB, Store, make_engine
+
+    state_db = a.state_db or DEFAULT_STATE_DB
+    store = Store(make_engine(state_db)) if "://" in state_db or Path(state_db).exists() else None
+    try:
+        mcfg, tr = (None, None) if a.no_email else _mail_setup(required=False)
+    except MailConfigError:
+        mcfg, tr = None, None
+    rep = maintain(Path.cwd().resolve(), a.db, state_db, store, mcfg=mcfg, tr=tr, force_backup=a.backup_now)
+    from datetime import datetime
+
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+    for line in rep.lines:
+        print(f"{stamp} {line}")
+    for p in rep.problems:
+        print(f"{stamp} problem: {p}", file=sys.stderr)
+    return 1 if rep.problems else 0
+
+
 def _service(a) -> int:
     from research_agent import service as SV
 
@@ -293,7 +322,7 @@ def _service(a) -> int:
         if a.action == "install":
             out = SV.install(js, project)
         elif a.action == "uninstall":
-            out = SV.uninstall(js)
+            out = SV.uninstall(SV.jobs(every_min=a.every, web=True))
         else:
             out = SV.status(js)
     except RuntimeError as e:
