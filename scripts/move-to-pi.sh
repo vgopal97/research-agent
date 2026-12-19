@@ -71,6 +71,10 @@ else
   } > "$envfile"
   echo "built from your shell settings: $(grep -c '=' "$envfile" | tr -d ' ') keys"
 fi
+# models: if none are set, keep the defaults .env.example names (else the code falls back to Anthropic)
+for k in RA_LEAD_MODEL RA_WORKER_MODEL; do
+  grep -q "^$k=" "$envfile" || grep "^$k=" .env.example >> "$envfile" || true
+done
 grep -q '^RA_MAIL_SHARED=' "$envfile" || printf '# the mailbox is shared with another program on the Pi: read only our +tag mail\nRA_MAIL_SHARED=1\n' >> "$envfile"
 grep -Eq '^RA_ADMIN_PASSWORD=.{12,}' "$envfile" || echo "note: no RA_ADMIN_PASSWORD (12+ chars) yet; the dashboard waits for it (add it to $DIR/.env on the Pi)"
 grep -oE '^[A-Z0-9_]+' "$envfile" | sed 's/^/  /'
