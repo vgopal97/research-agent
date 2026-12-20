@@ -58,15 +58,19 @@ class MassiveClient:
         self.client = httpx.Client(timeout=timeout, follow_redirects=True)
 
     def _get(self, url: str, params: dict | None = None) -> dict:
-        params = dict(params or {})
-        if "apiKey=" not in url:
-            params["apiKey"] = self.key
+        # httpx replaces a URL's query with `params`, which would drop next_url's paging cursor:
+        # merge the key (and any params) into the URL instead
+        full = httpx.URL(url if url.startswith("http") else self.base + url)
+        merged = dict(params or {})
+        if "apiKey" not in full.params:
+            merged["apiKey"] = self.key
+        full = full.copy_merge_params(merged)
         for attempt in range(1, 6):
             wait = self.min_interval - (time.monotonic() - self._last)
             if wait > 0:
                 time.sleep(wait)
             self._last = time.monotonic()
-            r = self.client.get(url if url.startswith("http") else self.base + url, params=params)
+            r = self.client.get(full)
             if r.status_code == 429:
                 log.warning("rate limited; waiting 60s")
                 time.sleep(60)
@@ -78,7 +82,7 @@ class MassiveClient:
                 raise RuntimeError(f"Massive refused the request ({r.status_code}): {r.text[:200]}")
             r.raise_for_status()
             return r.json()
-        raise RuntimeError(f"Massive request kept failing: {url}")
+        raise RuntimeError(f"Massive request kept failing: {full.copy_remove_param('apiKey')}")
 
     def _paged(self, path: str, params: dict) -> list[dict]:
         out, data = [], self._get(path, params)

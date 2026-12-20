@@ -131,6 +131,8 @@ def main(argv: list[str] | None = None) -> int:
 
     a = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO if a.verbose else logging.WARNING, format="%(levelname)s %(message)s")
+    for noisy in ("httpx", "httpcore"):   # their request lines carry full URLs, API keys included
+        logging.getLogger(noisy).setLevel(logging.WARNING)
 
     if a.cmd == "web":
         return _web(a)
