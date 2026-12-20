@@ -220,3 +220,23 @@ def test_admin_subjects_are_tagged():
     assert M.admin_subject("Approve plan: X (drop 3)", reply_needed=True) == \
         "[ADMIN_ONLY] [REPLY NEEDED] Approve plan: X (drop 3)"
     assert M.admin_subject("Budget alert") == "[ADMIN_ONLY] Budget alert"
+
+
+def test_planned_pause_is_not_an_alert(proj, monkeypatch):
+    import os
+
+    monkeypatch.setenv("RA_BACKUP_HOUR", "25")
+    store = _store(proj)
+    store.log(None, "scheduler", "tick", "tick")
+    later = datetime.now(timezone.utc) + timedelta(hours=3)
+    pause = proj / "data" / "scheduler.paused"
+    pause.write_text("US backfill")
+    args = (proj, proj / "data" / "market.duckdb", str(proj / "data" / "state.sqlite"), store)
+    tr = MemoryTransport()
+    rep = MN.maintain(*args, now_utc=later, mcfg=CFG, tr=tr, lock_wait_s=0)
+    assert not rep.problems and not tr.sent and any("paused on purpose (US backfill)" in x for x in rep.lines)
+
+    old = (later - timedelta(hours=30)).timestamp()
+    os.utime(pause, (old, old))             # forgotten for over a day: alert after all
+    rep = MN.maintain(*args, now_utc=later, mcfg=CFG, tr=tr, lock_wait_s=0)
+    assert rep.problems and len(tr.sent) == 1

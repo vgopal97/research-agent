@@ -235,7 +235,9 @@ The hourly `maintain` job keeps an unattended machine healthy:
 - **Logs** in `data/logs/` are rotated past 5 MB (three old copies kept); traces older than
   `RA_TRACE_KEEP_DAYS` (default 180) are deleted.
 - **Health.** If the disk has under 2 GB free, or no tick has run for over an hour, the admin gets
-  one email a day about it.
+  one email a day about it. To stop the scheduler on purpose for a long job (a big backfill) without an
+  alert, put the reason in `data/scheduler.paused` and delete the file afterwards; after 24 hours
+  the alert comes back anyway.
 
 ### Moving to a Raspberry Pi
 

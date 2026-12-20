@@ -8,7 +8,9 @@
   2. rotates logs in data/logs/ past 5 MB (copy, then truncate, so running jobs keep writing)
   3. deletes telemetry traces older than $RA_TRACE_KEEP_DAYS (default 180)
   4. emails the admin, once a day at most, if the disk is nearly full or no tick has run for
-     over an hour (a stopped timer is otherwise silent)
+     over an hour (a stopped timer is otherwise silent). A long job that stops the scheduler on
+     purpose writes its reason to data/scheduler.paused and deletes it after; while that file is
+     under 24 hours old, a stopped scheduler is not reported
 """
 
 from __future__ import annotations
@@ -162,7 +164,22 @@ def check_disk(path: Path, rep: Report, low: int = LOW_DISK_BYTES) -> None:
                             f"RA_BACKUP_KEEP, move RA_BACKUP_DIR to a USB drive, or free some space.")
 
 
-def check_tick(store, now_utc: datetime, rep: Report) -> None:
+PAUSE_FILE = "scheduler.paused"   # in data/: the scheduler is stopped on purpose (e.g. a long backfill)
+PAUSE_MAX = timedelta(hours=24)
+
+
+def planned_pause(project: Path, now_utc: datetime) -> str | None:
+    """The reason in data/scheduler.paused, if the scheduler was stopped on purpose within 24h."""
+    f = project / "data" / PAUSE_FILE
+    if not f.exists():
+        return None
+    since = datetime.fromtimestamp(f.stat().st_mtime, timezone.utc)
+    if now_utc - since > PAUSE_MAX:
+        return None   # a pause that long is forgotten, not planned: alert again
+    return f.read_text().strip() or "no reason given"
+
+
+def check_tick(store, now_utc: datetime, rep: Report, project: Path | None = None) -> None:
     last = store.last_log("tick")
     if last is None:
         rep.add("tick: has never run")
@@ -171,7 +188,10 @@ def check_tick(store, now_utc: datetime, rep: Report) -> None:
         last = last.replace(tzinfo=timezone.utc)
     age = now_utc - last
     rep.add(f"tick: last ran {age.total_seconds() / 60:.0f} min ago")
-    if age > TICK_STALE:
+    pause = planned_pause(project, now_utc) if project is not None else None
+    if age > TICK_STALE and pause:
+        rep.add(f"tick: paused on purpose ({pause}); no alert")
+    elif age > TICK_STALE:
         rep.problems.append(f"The scheduler has not run since {last:%Y-%m-%d %H:%M} UTC, so no data loads, drops "
                             f"or email replies are happening. On the machine, run `ra service status` and look at "
                             f"data/logs/tick.log; `ra service install` restarts it.")
@@ -220,7 +240,7 @@ def maintain(project: Path, market_db: Path, state_db: str, store, *, now_utc: d
                  _env_int("RA_TRACE_KEEP_DAYS", 180), rep)
     check_disk(backup_dir(project) if backup_dir(project).exists() else project, rep)
     if store is not None:
-        check_tick(store, now, rep)
+        check_tick(store, now, rep, project)
     if rep.problems and store is not None:
         key = f"{today.isoformat()}:"
         if store.last_log("health_alert", key) is None:
