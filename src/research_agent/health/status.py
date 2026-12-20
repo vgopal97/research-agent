@@ -225,6 +225,9 @@ def timeline(d: dict, steps: list[dict]) -> list[dict]:
         out.append({"step": "queued", "at": None, "state": "waiting", "detail": "runs on the next scheduler tick"})
     elif st == "done":
         out.append({"step": "finished", "at": d["finished_at"], "state": "done", "detail": d.get("summary") or ""})
+    elif st == "held":
+        out.append({"step": "held back (not sent)", "at": d["finished_at"], "state": "done",
+                    "detail": (d.get("summary") or "")[6:]})
     elif st in ("failed", "cancelled") and not any(x["state"] == "failed" for x in out):
         out.append({"step": st, "at": d["finished_at"], "state": "failed", "detail": d.get("error") or ""})
     return out
@@ -278,7 +281,7 @@ def topic_health(store: Store, t: dict, now: datetime | None = None, sched: dict
             cur = (steps.get(did) or [{"step": "starting", "at": d["started_at"]}])[-1]
             out.append(_b(INFO, f"Drop {did} is running: {cur['step']} since {_t((cur['at'] or now))}.",
                           link=link, logs=logs))
-    last = next((d for d in reversed(drops) if d["status"] in ("done", "failed", "cancelled")), None)
+    last = next((d for d in reversed(drops) if d["status"] in ("done", "held", "failed", "cancelled")), None)
     has_open = any(d["status"] in S.DROP_OPEN_STATUSES for d in drops)
     if last is not None and last["status"] == "failed" and not has_open:
         did = last["drop_id"]

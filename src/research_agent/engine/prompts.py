@@ -78,3 +78,22 @@ COMPOSE_SCHEMA = obj({
 })
 
 assert set(BUCKETS)  # schema enums for workers live in worker.py
+
+
+# The lead's schedule_wakeup calls at the end of each round. A rule, never a computed date: code
+# resolves it from the database (results dates, trading sessions) and re-resolves it every tick.
+WAKEUP_SCHEMA = obj({
+    "schedule_wakeup": {"type": "array", "description": "0-3 calls; empty if the fallback schedule is enough",
+                        "items": obj({
+        "anchor": {"type": "string", "enum": ["results", "sessions", "time"],
+                   "description": "results: a stock's next results; sessions: N more trading sessions of data; "
+                                  "time: a fixed IST time"},
+        "symbol": {"type": "string", "description": "for results: the topic stock; else empty"},
+        "exchange": {"type": "string", "description": "NSE or US; empty for time"},
+        "offset_sessions": {"type": "integer", "description": "results: sessions after results day (0 = that day); "
+                                                              "sessions: how many more sessions (1-21); time: 0"},
+        "at_ist": {"type": "string", "description": "time only: 'YYYY-MM-DD HH:MM' IST; else empty"},
+        "reason": {"type": "string", "description": "What to check then, and why it can't be checked now"},
+        "hypothesis_id": {"type": "string", "description": "the hypothesis it follows up, or empty"},
+    })},
+})

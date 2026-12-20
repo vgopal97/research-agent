@@ -9,7 +9,7 @@
   </div>
   <div class="actions">
     {% if t.status == "active" %}
-    <form class="inline" method="post" action="/topics/{{ t.topic_id }}/drops"><button class="btn primary">Run a drop now</button></form>
+    <form class="inline" method="post" action="/topics/{{ t.topic_id }}/drops"><button class="btn primary" title="Runs a research round now and sends it, whatever the readiness rules say">Run drop now</button></form>
     {% endif %}
     {% for a in actions if a not in ("archive", "close") %}
     <form class="inline" method="post" action="/topics/{{ t.topic_id }}/action/{{ a }}"><button class="btn">{{ labels[a] }}</button></form>
@@ -21,7 +21,8 @@
 <div class="tiles">
   <div class="tile"><div class="n">{{ drops|selectattr("status","equalto","done")|list|length }}</div><div class="l">Drops sent</div></div>
   <div class="tile"><div class="n small" style="font-size:15px">{{ ist(t.last_drop) }}</div><div class="l">Last drop</div></div>
-  <div class="tile"><div class="n small" style="font-size:15px">{% if t.next_drop %}{{ ist(t.next_drop) }}{% elif t.status == "active" %}On request{% else %}Not scheduled{% endif %}</div><div class="l">Next scheduled drop</div></div>
+  <div class="tile"><div class="n">{{ drops|selectattr("status","equalto","held")|list|length }}</div><div class="l">Rounds held back</div></div>
+  <div class="tile"><div class="n small" style="font-size:15px">{% if t.next_wake %}{{ ist(t.next_wake) }}{% elif t.next_drop %}{{ ist(t.next_drop) }}{% elif t.status == "active" %}On request{% else %}Not scheduled{% endif %}</div><div class="l">{{ "Next wake-up" if t.next_wake else "Fallback round" }}</div></div>
   <div class="tile"><div class="n">${{ "%.2f"|format(t.month_spend) }}</div><div class="l">of ${{ "%.0f"|format(c.monthly_budget_usd) }} this month</div>
     <div class="meter {{ 'over' if c.monthly_budget_usd and t.month_spend > c.monthly_budget_usd }}"><span style="width:{{ [100, (100 * t.month_spend / c.monthly_budget_usd) if c.monthly_budget_usd else 0]|min }}%"></span></div></div>
   <div class="tile"><div class="n">{{ findings|length }}</div><div class="l">Findings</div></div>
@@ -47,7 +48,9 @@
 <div class="card">
   <h2>Rules</h2>
   <table class="small">
-    <tr><th>Schedule</th><td>{{ c.cadence }}{% if c.cadence in ("weekly","fortnightly") %} on {{ c.drop_weekday }}{% endif %}{% if c.cadence != "manual" %} at {{ c.drop_time_ist }} IST{% endif %}; at most {{ c.max_drops_per_day }} per day</td></tr>
+    <tr><th>Sends</th><td>when ready: a claim moves {{ c.confidence_move_pts }}+ points or crosses 70% / 30%, or a stakeholder question is covered; at least {{ "%g"|format(c.min_days_between_drops) }} day(s) apart; a short update after {{ c.max_silent_days }} quiet days; first drop within {{ c.first_drop_max_days }} day(s)</td></tr>
+    <tr><th>Fallback round</th><td>{% if c.cadence == "manual" %}none (manual: rounds only when you run one){% else %}{{ c.cadence }}{% if c.cadence in ("weekly","fortnightly") %} on {{ c.drop_weekday }}{% endif %} at {{ c.drop_time_ist }} IST, if nothing else woke the topic{% endif %}; at most {{ c.max_drops_per_day }} round(s) a day{% if c.weekly_round_budget_usd %}, ${{ "%.2f"|format(c.weekly_round_budget_usd) }} per 7 days{% endif %}</td></tr>
+    <tr><th>Agent's timers</th><td>up to {{ c.max_wakeups }} at once, 1 hour to 30 days ahead</td></tr>
     <tr><th>Event triggers</th><td>{{ "on, merged within %d h"|format(c.event_merge_hours) if c.event_triggers else "off" }}</td></tr>
     <tr><th>Scope</th><td>{{ c.scope_width }}{{ "; adds free feeds without asking" if c.auto_free_feeds }}</td></tr>
     <tr><th>Sources</th><td>{% for s in c.approved_sources %}<span class="chip" title="{{ sources.get(s, s) }}">{{ s }}</span>{% endfor %}</td></tr>
@@ -59,7 +62,21 @@
 </div>
 
 <div class="card">
-  <h2>Drops</h2>
+  <h2>Wake-ups</h2>
+  {% if wakeups %}
+  <table><tr><th>#</th><th>Kind</th><th>Status</th><th>Rule</th><th>Expected (IST)</th><th>Reason</th><th>Now</th></tr>
+  {% for w in wakeups %}
+  <tr><td>W{{ w.wakeup_id }}</td><td>{{ "data ready" if w.kind == "data" else "timer" }}</td>
+  <td><span class="badge s-{{ w.status }}">{{ w.status }}</span></td><td class="small">{{ w.rule }}</td>
+  <td class="small">{{ ist(w.due_at) if w.due_at else "—" }}</td><td class="small">{{ w.reason|truncate(160) }}</td>
+  <td class="small">{{ (w.detail or "")|truncate(140) }}</td></tr>
+  {% endfor %}</table>
+  {% else %}<p class="empty">None waiting. Events, stakeholder questions and the fallback round wake the topic.</p>{% endif %}
+</div>
+
+<div class="card">
+  <h2>Research rounds</h2>
+  <p class="small muted" style="margin-top:0">Each round researches and updates the findings. "done" rounds were sent to stakeholders; "held" rounds were kept back until the research is ready.</p>
   {% if drops %}
   <table><tr><th>#</th><th>Trigger</th><th>Status</th><th>Requested</th><th>Finished</th><th>Cost</th><th>Summary</th><th></th></tr>
   {% for d in drops %}
@@ -69,7 +86,7 @@
   <td class="small">{{ (d.summary or d.error or "")|truncate(140) }}</td>
   <td>{% if d.status == "pending" %}<form class="inline" method="post" action="/topics/{{ t.topic_id }}/drops/{{ d.drop_id }}/cancel"><button class="btn small">Cancel</button></form>{% endif %}</td></tr>
   {% endfor %}</table>
-  {% else %}<p class="empty">No drops yet.{% if t.status == "draft" %} Start the topic to schedule the first one.{% endif %}</p>{% endif %}
+  {% else %}<p class="empty">No rounds yet.{% if t.status == "draft" %} Start the topic and the first round begins at the next scheduler tick.{% elif t.status == "active" %} The first round begins at the next scheduler tick.{% endif %}</p>{% endif %}
 </div>
 
 <div class="grid">

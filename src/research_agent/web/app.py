@@ -85,6 +85,12 @@ def _bool(form, key) -> bool:
     return form.get(key) in ("on", "true", "1", "yes")
 
 
+def _num(form, key: str, default):
+    """A number field where 0 is a real answer; a missing or blank field takes the default."""
+    v = form.get(key)
+    return default if v is None or str(v).strip() == "" else v
+
+
 def parse_config(form) -> TopicConfig:
     return TopicConfig(
         cadence=form.get("cadence", "weekly"),
@@ -103,6 +109,12 @@ def parse_config(form) -> TopicConfig:
         approval_timeout_hours=form.get("approval_timeout_hours") or 24,
         time_limit_days=form.get("time_limit_days") or 90,
         auto_close_on_convergence=_bool(form, "auto_close_on_convergence"),
+        confidence_move_pts=form.get("confidence_move_pts") or 15,
+        min_days_between_drops=_num(form, "min_days_between_drops", 2),
+        max_silent_days=form.get("max_silent_days") or 14,
+        first_drop_max_days=_num(form, "first_drop_max_days", 3),
+        weekly_round_budget_usd=_num(form, "weekly_round_budget_usd", 15.0),
+        max_wakeups=_num(form, "max_wakeups", 3),
     )
 
 
@@ -210,11 +222,16 @@ def create_app(store: Store, password: str, market_db: str | Path | None = None)
         done = [d for d in drops if d["status"] == "done"]
         t["last_drop"] = max((d["finished_at"] for d in done if d["finished_at"]), default=None)
         t["next_drop"] = next_scheduled_drop(t, utcnow())
+        from research_agent.engine.wakeups import describe
+
+        wakeups = [{**w, "rule": describe(w["spec"])} for w in reversed(store.wakeups(tid))][:20]
+        t["next_wake"] = min((w["due_at"] for w in wakeups if w["status"] in ("waiting", "due") and w["due_at"]),
+                             default=None)
         month_start = utcnow().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
         t["month_spend"] = sum(d["cost_usd"] or 0 for d in drops if d["requested_at"] >= month_start)
         th = H.topic_health(store, t, utcnow(), H.scheduler_state(store),
                             {r["service"]: r for r in H.service_rows(store)})
-        return render(request, "topic.html", t=t, drops=drops, findings=store.findings(tid), health=th,
+        return render(request, "topic.html", t=t, drops=drops, findings=store.findings(tid), health=th, wakeups=wakeups,
                       backlog=store.backlog(tid), activity=store.activity(tid, 50),
                       actions=ACTIONS_BY_STATUS[t["status"]], labels=ACTION_LABELS, sources=SOURCES)
 
@@ -270,7 +287,8 @@ def create_app(store: Store, password: str, market_db: str | Path | None = None)
             did = store.request_drop(tid)
         except StateError as e:
             return back(f"/topics/{tid}", err=str(e))
-        return back(f"/topics/{tid}", msg=f"Drop {did} queued. It runs when the scheduler next picks it up.")
+        return back(f"/topics/{tid}", msg=f"Drop {did} queued. It runs when the scheduler next picks it up, "
+                                          "and is sent whatever the readiness rules say.")
 
     @app.post("/topics/{tid}/drops/{did}/cancel")
     def cancel_drop(tid: int, did: int, _=Depends(admin)):
@@ -288,7 +306,7 @@ def create_app(store: Store, password: str, market_db: str | Path | None = None)
         except StateError:
             raise HTTPException(404, "no such drop") from None
         plan = None
-        if d["status"] in ("awaiting_approval", "approved", "running", "done"):
+        if d["status"] in ("awaiting_approval", "approved", "running", "done", "held"):
             import json as _json
 
             plans = [e for e in store.evidence(tid, drop_id=did) if e["source_type"] == "plan"]

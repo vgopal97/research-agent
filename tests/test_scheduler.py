@@ -219,7 +219,7 @@ def test_tick_runs_due_drop_and_traces(store, market_db, mkt, tmp_path, monkeypa
                   out_dir=tmp_path / "drops", load_data=False)
     assert rep.errors == []
     [d] = store.drops(tid)
-    assert d["trigger"] == "schedule" and d["status"] == "done", d["error"]
+    assert d["trigger"] == "start" and d["status"] == "done", d["error"]   # a new topic starts at once
     assert (tmp_path / "drops" / f"topic{tid}-drop{d['drop_id']}.html").exists()
     assert {m["To"] for m in tr.sent} >= {"asha@example.com", "boss@example.com"}
 

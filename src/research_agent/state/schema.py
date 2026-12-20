@@ -187,6 +187,8 @@ llm_usage = Table(
 # Drop statuses beyond pending/running/done/failed/cancelled (milestone 3, plan approval):
 #   awaiting_approval: plan made, waiting for the admin (proceeds after approval_timeout_hours)
 #   approved: the admin approved (or the timeout passed); the engine resumes it from "test"
+# Send when ready: every drop row is a research round. A round that the readiness check sends
+# ends "done" (emailed); one it holds back ends "held" (findings kept, nothing emailed).
 DROP_OPEN_STATUSES = ("pending", "running", "awaiting_approval", "approved")
 
 # ---- Milestone 5: data requests and feeds ------------------------------------------------
@@ -278,3 +280,31 @@ api_usage = Table(
     Column("ms_total", Integer, nullable=False, default=0),
     Column("tokens", Integer, nullable=False, default=0),
 )
+
+# ---- Send when ready: wake-ups -------------------------------------------------------------
+
+# Why a topic should run its next research round. kind:
+#   data:  a hypothesis was parked waiting on a data request (request_id); due when the data lands
+#   timer: the lead booked it (schedule_wakeup). spec holds the rule, never a model-computed date:
+#          {"anchor": "results" | "sessions" | "time", "symbol", "exchange", "offset_sessions", "at_ist"}
+#          Code resolves it on every tick (due_at is code's latest estimate, naive UTC).
+# status: waiting | due | claimed (a round picked it up) | cancelled | expired
+wakeups = Table(
+    "wakeups", metadata,
+    Column("wakeup_id", Integer, primary_key=True),
+    Column("topic_id", Integer, ForeignKey("topics.topic_id", ondelete="CASCADE"), nullable=False),
+    Column("kind", String(10), nullable=False),
+    Column("status", String(12), nullable=False),
+    Column("reason", Text, nullable=False),
+    Column("spec", JSON, nullable=False),
+    Column("hypothesis", JSON),                          # parked hypothesis (data kind), re-planned when due
+    Column("request_id", Integer),                       # data request it waits on, if any
+    Column("due_at", DateTime),                          # code's resolved time (estimate until due)
+    Column("detail", Text),                              # what it is waiting for, in plain words
+    Column("created_drop_id", Integer),
+    Column("claimed_drop_id", Integer),
+    Column("expires_at", DateTime, nullable=False),
+    Column("created_at", DateTime, nullable=False),
+    Column("updated_at", DateTime, nullable=False),
+)
+WAKEUP_OPEN = ("waiting", "due")

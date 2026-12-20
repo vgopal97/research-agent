@@ -90,6 +90,9 @@ Bracketed references like [E12] point to the stored tool output behind each figu
 {% if admin %}<!--ADMIN-->
 <div style="margin-top:28px;padding-top:12px;border-top:2px dashed #d6d3d1;font-size:12px;color:#57534e;">
 <p style="margin:0 0 6px;"><b>Admin notes</b> (not sent to stakeholders) · cost ${{ '%.2f' % cost }} · {{ '{:,}'.format(tokens) }} tokens · {{ calls }} model calls</p>
+{% if why %}<p style="margin:0 0 6px;"><b>Why this drop went out:</b> {{ why }}</p>{% endif %}
+{% if booked %}<p style="margin:0 0 4px;"><b>Wake-ups</b></p>
+<ul style="margin:0 0 8px;padding-left:18px;">{% for b in booked %}<li>{{ b }}</li>{% endfor %}</ul>{% endif %}
 <p style="margin:0 0 4px;"><b>Quality gates</b></p>
 <ul style="margin:0 0 8px;padding-left:18px;">{% for g in gates %}<li>{{ '✓' if g.ok else '✗' }} {{ g.gate }}{% if g.detail %} — {{ g.detail }}{% endif %}</li>{% endfor %}</ul>
 <p style="margin:0 0 4px;"><b>Plan</b>{% if plan.notes %}: {{ plan.notes }}{% endif %}</p>
@@ -128,7 +131,8 @@ def render_html(run, admin: bool = True) -> str:
     now = datetime.now(timezone.utc).astimezone(IST)
     return _tmpl.render(
         title=run.ctx.get("title", run.topic["title"]), n=run.ctx.get("drop_number", "?"),
-        when=now.strftime("%d %b %Y, %H:%M IST"), c=run.composed, updates=run.updates,
+        when=now.strftime("%d %b %Y, %H:%M IST"), c=run.composed, updates=getattr(run, "view", None) or run.updates,
+        why=run.decision.why if getattr(run, "decision", None) else "", booked=getattr(run, "booked", []),
         questions={q["item_id"]: q["question"] for q in run.ctx.get("backlog", [])},
         data_as_of=run.ctx.get("data_as_of", {}), data_notes=run.ctx.get("data_notes", []), unverified=run.unverified, gates=run.gates,
         plan=run.plan, worker_note=worker_note, admin=admin, cost=b.cost, tokens=b.tokens, calls=b.calls,

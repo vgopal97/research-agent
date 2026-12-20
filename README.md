@@ -126,7 +126,8 @@ log) lives in its own database, `data/state.sqlite` (override with `--state-db` 
 apart from the market store. Stocks are stored as `(exchange, security_id)` resolved from
 `market.duckdb` when it exists; the symbol is a display label.
 
-Per-topic rules set in the form: drop cadence, day and time (IST), event triggers, scope
+Per-topic rules set in the form: when drops are sent (readiness rules, below), the fallback
+round's cadence, day and time (IST), event triggers, scope
 width, approved sources, monthly budget, token budget and workers per drop, plan approval
 for the first N drops, approval timeout, time limit, and auto-close. Settings holds global
 limits (daily spend cap, turns, tool calls, time limits) and the defaults for new topics.
@@ -134,6 +135,36 @@ limits (daily spend cap, turns, tool calls, time limits) and the defaults for ne
 Contract for the research engine and scheduler: call `Store.can_run(topic_id)` before every
 drop step and model call, and stop when it returns False (paused, closed or deleted). Pausing,
 closing or deleting a topic cancels its queued drops.
+
+## Send when ready
+
+Research runs in **rounds**; a drop is sent only when the research is ready. Each drop row in
+the dashboard is a round: `done` was emailed, `held` was kept back (its findings stay in the
+ledger and the next sent drop covers them).
+
+What wakes a topic (each starts a round, within `max_drops_per_day` and the topic's
+`weekly_round_budget_usd` over 7 days):
+- **A new topic**: its first round starts at the next tick.
+- **Data ready**: a hypothesis blocked on a data request is parked; when the data agent
+  delivers, the next round re-tests it.
+- **The agent's own timers**: after each round the lead may call `schedule_wakeup` with a rule,
+  not a date: `results` (N trading sessions after a stock's next results), `sessions` (N more
+  sessions of data) or `time` (a fixed IST time). Code checks the limits (`max_wakeups` at once,
+  1 hour to 30 days ahead) and resolves the rule on every tick: results dates from US 8-K item
+  2.02 filings or any feed with a results / board-meeting date column (on NSE, code asks the
+  data agent for a results calendar if none exists); sessions are counted in the loaded price
+  data, so holidays are skipped. If a results date moves, the wake-up moves.
+- **Events** (unusual moves, 8-Ks) and **new stakeholder questions**.
+- **The fallback round** on the topic's cadence, skipped when another round ran lately.
+  `manual` topics only run when the admin presses Run drop now.
+
+After each round code decides (`engine/readiness.py`): send if a claim moved
+`confidence_move_pts` since the last sent drop or crossed 70% / 30%, a new claim starts at 70%+
+or 30%-, or a stakeholder question was covered; never within `min_days_between_drops` of the
+last drop (a wake-up is booked for when the gap ends); a short "nothing changed yet" drop after
+`max_silent_days`; the first drop once every hypothesis is tested, or after
+`first_drop_max_days`. Untraced numbers or an unanswered major critic objection hold a drop
+back too, unless the admin asked or a limit forces it. Run drop now always sends.
 
 ## Research drops
 
@@ -297,8 +328,8 @@ rest still run):
    over the benchmark is beyond 3x its 60-day standard deviation and at least 3%. A new 8-K for
    a US stock. Each event is recorded once; triggers within the topic's merge window
    (`event_merge_hours`) become one drop, and the drop's context lists them as citable evidence.
-3. **Scheduled drops** from the topic's cadence, day and time (IST). Scheduled, event and
-   admin drops together stay within `max_drops_per_day` (IST days); retries don't count.
+3. **Wake-ups and the fallback round** (see Send when ready). Rounds stay within
+   `max_drops_per_day` (IST days; retries don't count) and the weekly round budget.
 4. **Retries.** A drop that failed on a model or network error is retried after 30 min, then
    60 min, then left for you. Budget stops and pauses are never retried.
 5. **Mail.** `ra mail poll`, if mail is set up.
