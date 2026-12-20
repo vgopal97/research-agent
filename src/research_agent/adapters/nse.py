@@ -24,6 +24,8 @@ from datetime import date, datetime, timedelta
 import httpx
 import pandas as pd
 
+from research_agent.health import apis
+
 log = logging.getLogger(__name__)
 
 EXCHANGE = "NSE"
@@ -188,7 +190,7 @@ class NSEClient:
 
     def __init__(self, pause: float = 0.6, retries: int = 3, timeout: float = 30.0):
         self.pause, self.retries = pause, retries
-        self.client = httpx.Client(headers=self.HEADERS, timeout=timeout, follow_redirects=True)
+        self.client = apis.client("nse", headers=self.HEADERS, timeout=timeout, follow_redirects=True)
         self._warmed = False
 
     def _warm(self) -> None:

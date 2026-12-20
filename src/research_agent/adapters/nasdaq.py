@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import httpx
 import pandas as pd
+
+from research_agent.health import apis
 
 NASDAQ100_URL = "https://api.nasdaq.com/api/quote/list-type/nasdaq100"
 HEADERS = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
@@ -13,9 +14,10 @@ HEADERS = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleW
 
 
 def fetch_nasdaq100() -> dict:
-    r = httpx.get(NASDAQ100_URL, headers=HEADERS, timeout=30, follow_redirects=True)
-    r.raise_for_status()
-    return r.json()
+    with apis.client("nasdaq", headers=HEADERS, timeout=30, follow_redirects=True) as c:
+        r = c.get(NASDAQ100_URL)
+        r.raise_for_status()
+        return r.json()
 
 
 def _find_rows(obj):

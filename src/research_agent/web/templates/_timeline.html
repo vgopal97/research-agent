@@ -1,0 +1,7 @@
+{# steps: from health.status.timeline #}
+<ul class="tl">
+{% for s in steps %}
+<li class="{{ s.state }}"><b>{{ s.step }}</b> <span class="muted small">{{ ist(s.at) if s.at else "" }}</span>
+  {% if s.detail %}<div class="small {{ 'lv-text-bad' if s.state == 'failed' else 'muted' }}">{{ s.detail }}</div>{% endif %}</li>
+{% endfor %}
+</ul>

@@ -20,6 +20,7 @@ import pandas as pd
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from research_agent.dataagent import fetch
+from research_agent.health import apis
 
 NAME_RE = r"^[a-z][a-z0-9_]{2,40}$"
 SOURCE_KINDS = ("official", "free_api", "rss", "paid", "scrape")
@@ -223,7 +224,8 @@ def run(spec: FeedSpec, start: date | None = None, end: date | None = None, symb
     for url, ctx in urls_for(spec, start, end, symbols)[:limit_urls]:
         stats["urls"] += 1
         try:
-            raw, _, _ = fetch.get(url, params=params or None, headers=headers or None, allowed_hosts={spec.host})
+            raw, _, _ = fetch.get(url, params=params or None, headers=headers or None, allowed_hosts={spec.host},
+                                  service=apis.FEED_PREFIX + spec.name)
         except fetch.FetchError as e:
             if "HTTP 404" in str(e) and spec.mode == "daily":
                 stats["missing"] += 1

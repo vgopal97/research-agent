@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from research_agent.engine import telemetry
 from research_agent.engine.budget import BudgetStop, DropBudget
 from research_agent.engine.providers import ModelSpec, Provider, ProviderError, Reply, make_provider, parse_spec
+from research_agent.health import apis
 
 log = logging.getLogger(__name__)
 
@@ -86,14 +87,20 @@ class LLM:
         tags = dict(topic_id=getattr(self.budget, "topic_id", None), drop_id=getattr(self.budget, "drop_id", None),
                     role=role, worker=worker, provider=spec.provider, model=spec.model)
         try:
+            apis.check(spec.provider)
+        except apis.ServiceDisabled as e:
+            raise LLMError(f"{role}: {e}") from None
+        try:
             with telemetry.Timer() as tm:
                 reply = self.provider(spec.provider).complete(model=spec.model, system=system, messages=messages,
                                                               tools=tools, schema=schema, effort=effort,
                                                               max_tokens=max_tokens)
         except ProviderError as e:
             telemetry.emit("llm", **tags, ok=False, error=str(e)[:300])
+            apis.record(spec.provider, ok=False, error=f"{spec.model}: {e}")
             raise LLMError(f"{role}: {e}") from None
         tokens, cost = self.budget.add(reply.model or spec.model, reply.usage, role=role)
+        apis.record(spec.provider, ok=True, ms=tm.ms, tokens=tokens)
         u = reply.usage
         telemetry.emit("llm", **tags, ok=True, ms=tm.ms, stop=reply.stop, answered_by=reply.model,
                        input=u.input_tokens, output=u.output_tokens, cache_read=u.cache_read_tokens,
