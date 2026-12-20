@@ -6,6 +6,9 @@
   RA_MAIL_NAME       display name (default "Research Agent")
   RA_SMTP_HOST / RA_SMTP_PORT   default smtp.gmail.com:465 (SSL)
   RA_IMAP_HOST / RA_IMAP_PORT   default imap.gmail.com:993 (SSL)
+  RA_MAIL_SHARED     1 when another program reads the same inbox: the agent then takes only
+                     unread mail sent to its plus addresses (name+tag@...), the ones its emails
+                     ask people to reply to, and leaves every other message unread
 """
 
 from __future__ import annotations
@@ -28,6 +31,16 @@ class MailConfig:
     smtp_port: int = 465
     imap_host: str = "imap.gmail.com"
     imap_port: int = 993
+    shared: bool = False
+
+    def is_ours(self, addrs: list[str]) -> bool:
+        """In a shared inbox: is any of these recipients one of the agent's plus addresses?"""
+        local, dom = self.address.split("@", 1)
+        for a in addrs:
+            al, _, ad = a.strip().lower().partition("@")
+            if ad == dom and al.startswith(local + "+"):
+                return True
+        return False
 
     @property
     def domain(self) -> str:
@@ -52,4 +65,5 @@ class MailConfig:
                    smtp_host=os.environ.get("RA_SMTP_HOST", "smtp.gmail.com"),
                    smtp_port=int(os.environ.get("RA_SMTP_PORT", "465")),
                    imap_host=os.environ.get("RA_IMAP_HOST", "imap.gmail.com"),
-                   imap_port=int(os.environ.get("RA_IMAP_PORT", "993")))
+                   imap_port=int(os.environ.get("RA_IMAP_PORT", "993")),
+                   shared=os.environ.get("RA_MAIL_SHARED", "").strip().lower() in ("1", "true", "yes", "on"))

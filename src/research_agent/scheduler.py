@@ -415,7 +415,7 @@ def send_alerts(store: Store, now_utc: datetime, mcfg, tr, rep: TickReport) -> N
         store.log(None, "scheduler", "budget_alert", f"{key}: {msg}")
         rep.add(f"alert: {msg}")
         if mcfg:
-            tr.send(M.build(mcfg, to=mcfg.admin, subject="Research agent: budget alert",
+            tr.send(M.build(mcfg, to=mcfg.admin, subject=M.admin_subject("Budget alert"),
                             text=msg + "\n\nSpend and limits are on the dashboard's Settings page."))
 
 
@@ -528,5 +528,5 @@ def data_step(store: Store, market_db: Path, now: datetime, models, providers, m
     if notes.admin and mcfg is not None:
         from research_agent.mail import messages as M
 
-        tr.send(M.build(mcfg, to=mcfg.admin, subject="Research agent: data updates",
+        tr.send(M.build(mcfg, to=mcfg.admin, subject=M.admin_subject("Data updates"),
                         text="\n\n".join(notes.admin) + "\n\nDetails are on the dashboard's Data page."))

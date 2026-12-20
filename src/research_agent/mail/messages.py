@@ -26,6 +26,15 @@ def html_to_text(html: str) -> str:
     return re.sub(r"\n\s*\n+", "\n\n", t).strip()
 
 
+# Subject tags, so the admin sees at a glance what an email is. Stakeholder mail carries none.
+ADMIN = "[ADMIN_ONLY]"          # only the admin gets it
+REPLY_NEEDED = "[REPLY NEEDED]"  # waits for the admin's answer
+
+
+def admin_subject(text: str, reply_needed: bool = False) -> str:
+    return f"{ADMIN} {REPLY_NEEDED + ' ' if reply_needed else ''}{text}"
+
+
 def build(cfg: MailConfig, *, to: str, subject: str, text: str, html: str | None = None, reply_tag: str | None = None,
           in_reply_to: str | None = None, references: str | None = None, auto: str = "auto-generated") -> EmailMessage:
     """One recipient per message, always: no stakeholder ever sees another's address."""

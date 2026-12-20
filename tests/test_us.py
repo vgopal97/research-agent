@@ -154,3 +154,21 @@ def test_checks_clean_for_us(us_db):
     res = checks.run_checks(ro(us_db), exchange="US")
     bad = [r for r in res if not r["ok"] and "40%" not in r["check"]]
     assert bad == [], bad
+
+
+def test_paging_keeps_the_cursor(monkeypatch):
+    import httpx
+
+    seen = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req.url)
+        if "cursor" not in req.url.params:
+            return httpx.Response(200, json={"results": [1], "next_url": "https://api.example.com/v3/x?cursor=abc"})
+        return httpx.Response(200, json={"results": [2]})
+
+    c = massive.MassiveClient(api_key="k123", base_url="https://api.example.com", calls_per_min=10_000)
+    c.client = httpx.Client(transport=httpx.MockTransport(handler))
+    assert c._paged("/v3/x", {"limit": 1000}) == [1, 2]
+    assert seen[1].params["cursor"] == "abc" and seen[1].params["apiKey"] == "k123"
+    assert seen[0].params["limit"] == "1000" and len(seen) == 2

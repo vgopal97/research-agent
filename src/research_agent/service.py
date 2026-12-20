@@ -1,8 +1,9 @@
 """Background jobs, the same on a Mac and on Linux (e.g. a Raspberry Pi).
 
-Two jobs, both started from the project folder so they read its `.env` and data/:
-  tick  `ra tick` every N minutes (scheduler; does what is due and exits)
-  web   `ra web`, always on, restarted if it stops (the admin dashboard on the LAN)
+Three jobs, all started from the project folder so they read its `.env` and data/:
+  tick      `ra tick` every N minutes (scheduler; does what is due and exits)
+  maintain  `ra maintain` hourly (daily backup, log rotation, disk and scheduler health)
+  web       `ra web`, always on, restarted if it stops (the admin dashboard on the LAN)
 macOS gets LaunchAgents (launchd), Linux gets systemd user units, and anything else gets the
 commands to put in cron. Every job runs `python -m research_agent.cli` with PYTHONPATH=src,
 which works whatever the venv is called (.venv, or .venv.nosync on an iCloud-synced Mac).
@@ -38,8 +39,11 @@ class Job:
         return f"{PREFIX}-{self.name}"
 
 
+ALL_JOBS = ("tick", "maintain", "web")
+
+
 def jobs(every_min: int = 15, web: bool = True) -> list[Job]:
-    out = [Job("tick", ["tick"], every_min)]
+    out = [Job("tick", ["tick"], every_min), Job("maintain", ["maintain"], 60)]
     if web:
         out.append(Job("web", ["web"], None))
     return out
@@ -102,6 +106,10 @@ StandardError=append:{log}
 Description=Run research agent {job.name} every {job.every_min} minutes
 
 [Timer]
+# OnActiveSec: also fire a minute after the timer (re)starts. Without it, a timer restarted by
+# `ra service install` after boot has no next run: OnBootSec has passed and OnUnitActiveSec
+# counts from a service run that never comes.
+OnActiveSec=1min
 OnBootSec=2min
 OnUnitActiveSec={job.every_min}min
 Persistent=true
@@ -121,7 +129,12 @@ def cron_lines(js: list[Job], project: Path, python: str | None = None) -> list[
     out = []
     for j in js:
         cmd = f"cd {project} && PYTHONPATH=src {' '.join(_cmd(j, py))} >> data/logs/{j.name}.log 2>&1"
-        out.append(f"*/{j.every_min} * * * * {cmd}" if j.every_min else f"@reboot {cmd}")
+        if j.every_min is None:
+            out.append(f"@reboot {cmd}")
+        elif j.every_min % 60 == 0:
+            out.append(f"7 */{j.every_min // 60} * * * {cmd}" if j.every_min > 60 else f"7 * * * * {cmd}")
+        else:
+            out.append(f"*/{j.every_min} * * * * {cmd}")
     return out
 
 

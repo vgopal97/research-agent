@@ -8,7 +8,7 @@ design summary" doc.
 Principles: **code handles data, models handle judgement** (numbers come from tools, never
 from model arithmetic); **nothing runs continuously**; **the admin sets rules once**.
 
-## Status: milestone 5, data agent and scout
+## Status: milestone 5, data agent and scout; runs on a Raspberry Pi
 
 | Piece | State |
 |---|---|
@@ -200,10 +200,10 @@ are costed at a deliberately high $10 / $50, so budgets stop early rather than l
 ## Scheduler and monitoring
 
 Nothing runs continuously except the dashboard. `ra tick` does whatever is due and exits.
-One command installs both background jobs, the same way on a Mac and on Linux (a Raspberry Pi):
+One command installs the background jobs, the same way on a Mac and on Linux (a Raspberry Pi):
 
 ```bash
-ra service install           # `ra tick` every 15 min + the dashboard, always on
+ra service install           # `ra tick` every 15 min, `ra maintain` hourly, the dashboard always on
 ra service install --no-web  # scheduler only; --every 30 to tick less often
 ra service status
 ra service show              # print the job files without installing
@@ -223,29 +223,50 @@ access to ~/Documents: allow the Python binary in System Settings > Privacy & Se
 Disk Access, or keep the project outside Documents. The first time the dashboard starts, macOS
 may ask whether Python may accept incoming connections: allow it.
 
+### Housekeeping (`ra maintain`)
+
+The hourly `maintain` job keeps an unattended machine healthy:
+
+- **Backups.** Once a day, after `RA_BACKUP_HOUR` (default 3, local time), both databases are
+  copied to `data/backups/YYYY-MM-DD/` (or `RA_BACKUP_DIR`, e.g. a USB drive). It waits for a
+  running tick, so nothing is copied mid-write, and opens each copy to check it. The newest
+  `RA_BACKUP_KEEP` (default 7) are kept. `ra maintain --backup-now` takes one at once. To restore,
+  stop the jobs (`ra service uninstall`), copy the two files back into `data/`, and install again.
+- **Logs** in `data/logs/` are rotated past 5 MB (three old copies kept); traces older than
+  `RA_TRACE_KEEP_DAYS` (default 180) are deleted.
+- **Health.** If the disk has under 2 GB free, or no tick has run for over an hour, the admin gets
+  one email a day about it. To stop the scheduler on purpose for a long job (a big backfill) without an
+  alert, put the reason in `data/scheduler.paused` and delete the file afterwards; after 24 hours
+  the alert comes back anyway.
+
 ### Moving to a Raspberry Pi
 
 Test on the Mac first, then move. Needs a 64-bit OS (Raspberry Pi OS 64-bit or Ubuntu arm64;
 DuckDB has no 32-bit ARM build), a Pi 4 or 5 with 4 GB+, and ideally an SSD rather than the SD
-card, since the databases are written daily.
+card, since the databases are written daily (if it boots from SD, point `RA_BACKUP_DIR` at a USB
+drive).
+
+From the Mac, in the project folder, one script does the move. It needs `ssh` to the Pi without
+a password (`ssh-copy-id pi@raspberrypi.local` once):
 
 ```bash
-# on the Pi
-curl -LsSf https://astral.sh/uv/install.sh | sh        # uv also installs Python 3.11+
-git clone https://github.com/vgopal97/research-agent.git ~/research-agent
-cd ~/research-agent && uv sync --extra openai          # plus --extra google if you use Gemini
-
-# on the Mac: stop its jobs FIRST (two schedulers would send every email twice), then copy
-ra service uninstall
-rsync -a data/ .env pi@raspberrypi.local:research-agent/      # databases, drops, settings
-
-# on the Pi
-chmod 600 .env
-uv run ra service install
-sudo loginctl enable-linger $USER      # keep the jobs running after reboot without a login
+scripts/move-to-pi.sh pi@raspberrypi.local
 ```
 
+It copies the code (so the Pi needs no GitHub access), installs uv, Python and the packages on
+the Pi, writes the Pi's `.env` from this folder's `.env` or, if there is none, from the keys in
+your `~/.zshrc`, stops the Mac's jobs (two schedulers would send every email twice), copies
+`data/`, and starts the jobs on the Pi. It refuses to overwrite data the Pi already has unless you
+pass `--force`.
+
+Later updates: `scripts/move-to-pi.sh pi@raspberrypi.local --code-only` copies the new code,
+syncs packages and restarts the jobs. On a Pi that can reach the private repo itself (GitHub
+deploy key or `gh auth login`), running `bash scripts/pi-setup.sh` there does the same with a
+`git pull`. `pi-setup.sh` also works on its own for a fresh Pi: it checks the OS is 64-bit, the
+memory, the disk and the clock, installs what is missing, and is safe to run again.
+
 The dashboard is then at `http://<pi's WiFi IP>:8765` or `http://raspberrypi.local:8765`.
+`journalctl` isn't used: the logs are `data/logs/tick.log`, `maintain.log` and `web.log`.
 
 Each tick, in order (a lock file stops two ticks overlapping; a failing step is logged and the
 rest still run):
@@ -349,6 +370,7 @@ export RA_MAIL_ADDRESS=name.research@gmail.com
 export RA_MAIL_PASSWORD='app password'          # Google Account > Security > App passwords
 export RA_ADMIN_EMAIL=you@example.com           # plan approvals and admin copies
 # optional: RA_MAIL_NAME, RA_SMTP_HOST/PORT, RA_IMAP_HOST/PORT (other providers)
+# RA_MAIL_SHARED=1   another program reads this inbox too (see below)
 ```
 
 ```bash
@@ -374,6 +396,15 @@ uv run ra drop run-pending   # runs approved drops; plans with no reply proceed 
   and unregistered senders are ignored; at most 5 answers per sender per hour and 20 per thread
   per day; duplicate Message-IDs are skipped; outgoing mail carries `Auto-Submitted`. Raw mail
   is kept in the state DB for audit and never goes into prompts.
+- **Subjects**: everything only the admin gets starts with `[ADMIN_ONLY]`, and what waits for the
+  admin's answer (plan and data-source approvals) also has `[REPLY NEEDED]`. Per drop the admin
+  gets at most: the plan (first `plan_approval_drops` drops), a receipt for the reply, and the
+  report with admin notes. Stakeholders get the report without tags or notes.
+- **Shared inbox** (`RA_MAIL_SHARED=1`): when another program reads the same mailbox, the agent
+  takes only unread mail sent to its plus addresses (`name+tag@...`, the Reply-To of everything
+  it sends) and leaves every other message unread for the other program. Mail sent to the bare
+  address is then not read; a reply that drops the plus tag is missed. The other program must
+  likewise leave `+tag` mail alone, or it will take the agent's replies.
 
 ## Layout
 
@@ -391,7 +422,10 @@ src/research_agent/
   web/                admin dashboard (FastAPI, server-rendered templates)
   mail/               email: transport (SMTP/IMAP), building and parsing mail, reply router, gateway
   engine/             research drops: budgets, LLM wrapper, toolbox, workers, ledger, verifier, render
+  scheduler.py        `ra tick`; service.py installs the jobs; maintain.py backups and health
   cli.py              `ra` command
+scripts/pi-setup.sh   set up or update a Raspberry Pi (run on the Pi)
+scripts/move-to-pi.sh move from the Mac to a Pi, or push new code to it (run on the Mac)
 tests/                synthetic market with known answers (split, ISIN change, planted events)
 ```
 

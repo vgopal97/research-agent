@@ -164,7 +164,7 @@ def test_budget_alerts_once_and_emailed(store, market_db):
     SC.send_alerts(store, utcnow(), CFG, tr, rep)
     keys = [m["Subject"] for m in tr.sent]
     texts = [m.get_body(("plain",)).get_content() for m in tr.sent]
-    assert keys == ["Research agent: budget alert"]
+    assert keys == ["[ADMIN_ONLY] Budget alert"]
     assert "80%+" in texts[0] and "$0.85 of $1.00" in texts[0]
     assert tr.sent[0]["To"] == "boss@example.com"
     SC.send_alerts(store, utcnow(), CFG, tr, rep)
@@ -267,7 +267,8 @@ def test_service_files_mac_and_linux(tmp_path):
     from research_agent import service as SV
 
     proj = tmp_path / "proj & co"
-    tick, web = SV.jobs(every_min=10)
+    tick, maint, web = SV.jobs(every_min=10)
+    assert maint.name == "maintain" and maint.every_min == 60
     p = plistlib.loads(SV.launchd_plist(tick, proj, python="/x/python").encode())
     assert p["Label"] == "com.research-agent.tick" and p["StartInterval"] == 600
     assert p["ProgramArguments"] == ["/x/python", "-m", "research_agent.cli", "tick"]
@@ -283,12 +284,13 @@ def test_service_files_mac_and_linux(tmp_path):
     assert "ExecStart=/x/python -m research_agent.cli tick" in svc and "Type=oneshot" in svc
     assert f"WorkingDirectory={proj}" in svc and f"PYTHONPATH={proj / 'src'}" in svc
     assert "OnUnitActiveSec=10min" in tmr and "Persistent=true" in tmr
+    assert "OnActiveSec=1min" in tmr   # a reinstalled timer must fire again, not wait for a reboot
     uw = SV.systemd_units(web, proj, python="/x/python")
     assert list(uw) == ["research-agent-web.service"]
     assert "Restart=always" in uw["research-agent-web.service"] and "WantedBy=default.target" in uw["research-agent-web.service"]
-    cron = SV.cron_lines([tick, web], proj, python="/x/python")
-    assert cron[0].startswith("*/10 * * * * ") and cron[1].startswith("@reboot ")
-    assert [j.name for j in SV.jobs(web=False)] == ["tick"]
+    cron = SV.cron_lines([tick, maint, web], proj, python="/x/python")
+    assert cron[0].startswith("*/10 * * * * ") and cron[1].startswith("7 * * * * ") and cron[2].startswith("@reboot ")
+    assert [j.name for j in SV.jobs(web=False)] == ["tick", "maintain"]
 
 
 def test_web_urls():
