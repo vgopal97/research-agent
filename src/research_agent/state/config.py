@@ -24,12 +24,21 @@ SOURCES = {
 class TopicConfig(BaseModel):
     """Rules the admin sets once at topic creation (design doc: governance)."""
 
+    # Fallback schedule: a research round on this cadence if nothing else woke the topic lately.
+    # Drops are sent when the research is ready (readiness rules below), not on this slot.
     cadence: Literal[CADENCES] = "weekly"  # type: ignore[valid-type]
     drop_weekday: Literal[WEEKDAYS] = "Mon"  # type: ignore[valid-type]
     drop_time_ist: str = Field("08:00", pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
     event_triggers: bool = True           # results, filings, unusual moves
     event_merge_hours: int = Field(2, ge=0, le=48)
-    max_drops_per_day: int = Field(2, ge=1, le=10)  # 1 scheduled + 1 event-triggered
+    max_drops_per_day: int = Field(2, ge=1, le=10)  # research rounds per IST day (admin runs exempt)
+    # Send when ready (readiness check after each round; code, not a model)
+    confidence_move_pts: int = Field(15, ge=1, le=50)    # a claim moved this many points since the last drop
+    min_days_between_drops: float = Field(2, ge=0, le=30)
+    max_silent_days: int = Field(14, ge=1, le=90)       # then a short "nothing changed yet" drop goes out
+    first_drop_max_days: int = Field(3, ge=0, le=30)    # first drop goes out by then even if research waits
+    weekly_round_budget_usd: float = Field(15.0, ge=0)  # spend cap on rounds per 7 days (0: no cap)
+    max_wakeups: int = Field(3, ge=0, le=10)            # timers the agent may have booked at once
     scope_width: Literal["narrow", "standard", "wide"] = "standard"
     monthly_budget_usd: float = Field(50.0, ge=0)
     drop_token_budget: int = Field(1_500_000, ge=10_000)

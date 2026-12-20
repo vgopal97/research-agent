@@ -1,10 +1,24 @@
 {# Admin rules for a topic. Expects `cfg` (dict), `cadences`, `weekdays`, `sources`. #}
-<h2>Drop schedule</h2>
+<h2>When drops are sent</h2>
+<p class="hint">Research runs in rounds, woken by new topics, arriving data, market events, stakeholder questions and the agent's own timers. After each round, code checks whether it is worth sending.</p>
+<div class="row">
+  <div><label>Send when a claim moves (points)</label><input type="number" min="1" max="50" name="confidence_move_pts" value="{{ cfg.confidence_move_pts }}"></div>
+  <div><label>Minimum days between drops</label><input type="number" step="0.5" min="0" max="30" name="min_days_between_drops" value="{{ cfg.min_days_between_drops }}"></div>
+  <div><label>Short update after quiet days</label><input type="number" min="1" max="90" name="max_silent_days" value="{{ cfg.max_silent_days }}"></div>
+  <div><label>First drop within (days)</label><input type="number" min="0" max="30" name="first_drop_max_days" value="{{ cfg.first_drop_max_days }}"></div>
+</div>
+<div class="row">
+  <div><label>Round budget per 7 days (USD, 0 = none)</label><input type="number" step="0.5" min="0" name="weekly_round_budget_usd" value="{{ cfg.weekly_round_budget_usd }}"></div>
+  <div><label>Agent's timers at once</label><input type="number" min="0" max="10" name="max_wakeups" value="{{ cfg.max_wakeups }}"></div>
+</div>
+
+<h2 style="margin-top:20px">Fallback round</h2>
+<p class="hint">A research round on this schedule if nothing else woke the topic lately. "manual" means rounds run only when you press Run drop now.</p>
 <div class="row">
   <div><label>Cadence</label><select name="cadence">{% for c in cadences %}<option value="{{ c }}" {{ "selected" if cfg.cadence == c }}>{{ c }}</option>{% endfor %}</select></div>
   <div><label>Day (weekly / fortnightly)</label><select name="drop_weekday">{% for d in weekdays %}<option {{ "selected" if cfg.drop_weekday == d }}>{{ d }}</option>{% endfor %}</select></div>
   <div><label>Time (IST)</label><input type="time" name="drop_time_ist" value="{{ cfg.drop_time_ist }}"></div>
-  <div><label>Max drops per day</label><input type="number" min="1" max="10" name="max_drops_per_day" value="{{ cfg.max_drops_per_day }}"></div>
+  <div><label>Max rounds per day</label><input type="number" min="1" max="10" name="max_drops_per_day" value="{{ cfg.max_drops_per_day }}"></div>
 </div>
 <div class="row">
   <div><label class="check"><input type="checkbox" name="event_triggers" {{ "checked" if cfg.event_triggers }}> Also run on market events (results, filings, unusual moves)</label></div>

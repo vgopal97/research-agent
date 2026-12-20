@@ -87,6 +87,7 @@ class FakeModel:
         self.worker_script = worker_script
         self.compose_calls = 0
         self.seen_models: set[str] = set()
+        self.wakeups: list[dict] = []
 
     def complete(self, *, model, system, messages, tools=None, schema=None, effort=None, max_tokens=16000):
         self.n += 1
@@ -104,6 +105,9 @@ class FakeModel:
             fid = int(re.search(r'"finding_id": (\d+)', prompt).group(1))
             return resp([text(json.dumps({"objections": [
                 {"finding_id": fid, "objection": "One window only.", "severity": "major"}]}))])
+        if sysmsg == P.LEAD_SYSTEM and schema is P.WAKEUP_SCHEMA:
+            self.log.append("wakeup")
+            return resp([text(json.dumps({"schedule_wakeup": self.wakeups}))])
         if sysmsg == P.LEAD_SYSTEM and schema is P.COMPOSE_SCHEMA:
             self.log.append("compose")
             self.compose_calls += 1

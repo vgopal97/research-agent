@@ -166,7 +166,7 @@ class Store:
         if confirm_title.strip() != t["title"]:
             raise StateError("the title you typed doesn't match")
         with self.eng.begin() as c:
-            for tbl in (S.audit_log, S.backlog, S.findings, S.evidence, S.drops, S.stakeholders, S.topic_stocks):
+            for tbl in (S.wakeups, S.audit_log, S.backlog, S.findings, S.evidence, S.drops, S.stakeholders, S.topic_stocks):
                 c.execute(delete(tbl).where(tbl.c.topic_id == topic_id))
             c.execute(delete(S.topics).where(S.topics.c.topic_id == topic_id))
             self._log(c, None, actor, "purge", f"deleted topic {topic_id} ({t['title']}) permanently")
@@ -315,7 +315,7 @@ class Store:
 
     def finish_drop(self, topic_id: int, drop_id: int, *, status: str = "done", summary: str | None = None,
                     email_html: str | None = None, error: str | None = None, actor: str = "engine") -> None:
-        if status not in ("done", "failed", "cancelled"):
+        if status not in ("done", "held", "failed", "cancelled"):
             raise StateError(f"bad final status {status!r}")
         with self.eng.begin() as c:
             c.execute(update(S.drops).where(S.drops.c.topic_id == topic_id, S.drops.c.drop_id == drop_id)
@@ -677,6 +677,48 @@ class Store:
         with self.eng.begin() as c:
             c.execute(update(S.data_feedback).where(S.data_feedback.c.feedback_id == feedback_id)
                       .values(updated_at=utcnow(), **fields))
+
+    # ---- wake-ups (send when ready) ------------------------------------------------------
+    def add_wakeup(self, topic_id: int, *, kind: str, reason: str, spec: dict, expires_at: datetime,
+                   hypothesis: dict | None = None, request_id: int | None = None, due_at: datetime | None = None,
+                   detail: str = "", drop_id: int | None = None, actor: str = "engine") -> int:
+        now = utcnow()
+        with self.eng.begin() as c:
+            wid = c.execute(insert(S.wakeups).values(
+                topic_id=topic_id, kind=kind, status="waiting", reason=reason.strip()[:1000], spec=spec,
+                hypothesis=hypothesis, request_id=request_id, due_at=due_at, detail=detail,
+                created_drop_id=drop_id, expires_at=expires_at, created_at=now,
+                updated_at=now)).inserted_primary_key[0]
+            self._log(c, topic_id, actor, "wakeup_add", f"W{wid} ({kind}): {reason.strip()[:200]}")
+        return wid
+
+    def wakeups(self, topic_id: int | None = None, status=None) -> list[dict]:
+        q = select(S.wakeups)
+        if topic_id is not None:
+            q = q.where(S.wakeups.c.topic_id == topic_id)
+        if status is not None:
+            q = q.where(S.wakeups.c.status.in_([status] if isinstance(status, str) else list(status)))
+        with self.eng.connect() as c:
+            return [dict(r) for r in c.execute(q.order_by(S.wakeups.c.wakeup_id)).mappings()]
+
+    def update_wakeup(self, wakeup_id: int, *, log: str | None = None, **fields) -> None:
+        with self.eng.begin() as c:
+            c.execute(update(S.wakeups).where(S.wakeups.c.wakeup_id == wakeup_id)
+                      .values(updated_at=utcnow(), **fields))
+            if log:
+                tid = c.execute(select(S.wakeups.c.topic_id).where(S.wakeups.c.wakeup_id == wakeup_id)).scalar()
+                self._log(c, tid, "scheduler", "wakeup_" + fields.get("status", "update"), f"W{wakeup_id}: {log}")
+
+    def claim_wakeups(self, topic_id: int, drop_id: int) -> list[dict]:
+        """Due wake-ups go to the round that starts now (like event triggers)."""
+        with self.eng.begin() as c:
+            rows = [dict(r) for r in c.execute(select(S.wakeups).where(
+                S.wakeups.c.topic_id == topic_id, S.wakeups.c.status == "due")
+                .order_by(S.wakeups.c.wakeup_id)).mappings()]
+            if rows:
+                c.execute(update(S.wakeups).where(S.wakeups.c.wakeup_id.in_([r["wakeup_id"] for r in rows]))
+                          .values(status="claimed", claimed_drop_id=drop_id, updated_at=utcnow()))
+        return rows
 
     # ---- internals --------------------------------------------------------------------
     def _set_stocks(self, c, tid: int, stocks) -> None:

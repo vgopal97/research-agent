@@ -1,9 +1,12 @@
-"""Runs one research drop end to end (design doc: research engine, six steps).
+"""Runs one research round, and sends it as a drop when the research is ready.
 
   1 gather context (code)      2 plan (lead) + review (small model) + code checks
   3 test (workers, parallel)   4 update confidence (code, ledger)
+  4b park hypotheses that wait on data; readiness check (code, engine/readiness.py);
+     the lead books its own wake-ups (schedule_wakeup; code validates and resolves them)
+  -- held rounds stop here: findings stay in the ledger, nothing is emailed --
   5 critic (small model) + verifier (code)
-  6 compose (lead, JSON) -> HTML template
+  6 compose (lead, JSON) -> HTML template, covering every change since the last sent drop
 
 Everything is written through state.store.Store. can_run(topic_id) and the budgets are
 checked before every step and every LLM call (inside LLM.create). A pause, close or budget
@@ -17,23 +20,27 @@ import logging
 import math
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from research_agent.engine import context as ctxmod
 from research_agent.engine import ledger as L
 from research_agent.engine import prompts as P
+from research_agent.engine import readiness as R
+from research_agent.engine import wakeups as WK
 from research_agent.engine.budget import BudgetStop, WorkerBudget
 from research_agent.engine.llm import LLM, LLMError
 from research_agent.engine.render import render_html
 from research_agent.engine.toolbox import Toolbox
 from research_agent.engine.verify import check_text
 from research_agent.engine.worker import WorkerResult, run_worker
-from research_agent.state.store import StateError, Store
+from research_agent.state.store import StateError, Store, utcnow
 
 log = logging.getLogger(__name__)
 
 EVIDENCE_CHARS_FOR_LEAD = 1500
 AGENT_ANGLE_SHARE = 0.2
+PARK_DAYS = 30                       # a hypothesis waits this long for its data
 
 
 @dataclass
@@ -54,6 +61,11 @@ class DropRun:
     gates: list[dict] = field(default_factory=list)
     step: str = "context"
     awaiting_approval: bool = False
+    parked: list[str] = field(default_factory=list)       # hypothesis ids waiting on data
+    decision: R.Decision | None = None
+    booked: list[str] = field(default_factory=list)       # wake-up booking results
+    view: list[dict] = field(default_factory=list)        # every claim change since the last sent drop
+    market_con: object = None
 
     @property
     def tid(self) -> int:
@@ -73,6 +85,12 @@ class DropRun:
                   f"{math.ceil(AGENT_ANGLE_SHARE * 100)}% must be your own angles or tests against the current "
                   f"view (origin agent_angle or contrary). Update existing ledger claims by finding_id where "
                   f"they apply; otherwise give new_claim as a crisp, falsifiable statement.")
+        if self.ctx.get("resumed_hypotheses"):
+            prompt += ("\n\nresumed_hypotheses waited for data that has now arrived (see data_notes): re-test "
+                       "each of them in this plan, keeping its finding_id if it has one.")
+        if self.ctx.get("woke_for"):
+            prompt += ("\n\nThis round woke up for the reasons in woke_for (wake-ups you booked earlier): plan "
+                       "the checks they name.")
         plan = self.llm.json(role="plan", system=P.LEAD_SYSTEM, prompt=prompt, schema=P.PLAN_SCHEMA, effort="high")
         issues = self.code_check_plan(plan)
         self.checkpoint("plan review")
@@ -121,7 +139,7 @@ class DropRun:
         return issues
 
     def needs_approval(self) -> bool:
-        return self.ctx["drop_number"] <= self.topic["config"]["plan_approval_drops"]
+        return self.ctx["round_number"] <= self.topic["config"]["plan_approval_drops"]
 
     def load_approved_plan(self) -> None:
         """Resume an approved drop: its stored plan, revised once if the admin left comments."""
@@ -232,12 +250,152 @@ class DropRun:
                                  "strength": up.counted[0]["bucket"] if up.counted else f["strength"],
                                  "kind": f["kind"]})
 
+    # ---- 4b. park, readiness, wake-ups (code; the lead only names the wake-up rules) ---------
+    def park_waiting(self) -> None:
+        """Blocked hypotheses with an open data request wait for it instead of being dropped."""
+        hyps = {h["id"]: h for h in self.plan["hypotheses"]}
+        reqs = [r for r in self.store.data_requests(topic_id=self.tid, status=("open", "working", "awaiting_admin"))
+                if r["drop_id"] == self.drop_id]
+        waiting = {w["request_id"] for w in self.store.wakeups(self.tid, status=("waiting", "due"))}
+        for r in self.results:
+            if r.finding is None or r.finding["result"] != "blocked" or r.hypothesis_id not in hyps:
+                continue
+            req = next((q for q in reqs if q["hypothesis_id"] == r.hypothesis_id), None)
+            if req is None:
+                continue
+            self.parked.append(r.hypothesis_id)
+            if req["request_id"] in waiting:
+                continue
+            h = hyps[r.hypothesis_id]
+            self.store.add_wakeup(self.tid, kind="data", reason=f"{h['id']} waits for data: {req['need'][:300]}",
+                                  spec={"anchor": "data"}, hypothesis=h, request_id=req["request_id"],
+                                  drop_id=self.drop_id, detail=f"waiting for data request R{req['request_id']}",
+                                  expires_at=utcnow() + timedelta(days=PARK_DAYS))
+            waiting.add(req["request_id"])
+
+    def check_readiness(self, now: datetime | None = None) -> R.Decision:
+        now = now or utcnow()
+        drops = self.store.drops(self.tid)
+        last_sent = R.last_sent_at(drops)
+        changes = R.changes_since(self.store, self.tid, last_sent)
+        by_h = {r.hypothesis_id: r for r in self.results}
+        tested = [h for h in self.plan["hypotheses"] if by_h.get(h["id"]) and by_h[h["id"]].finding
+                  and by_h[h["id"]].finding["result"] != "blocked"]
+        # Untested: no finding at all (stopped). Blocked with no data route won't improve by waiting.
+        untested = [h["id"] for h in self.plan["hypotheses"] if not (by_h.get(h["id"]) and by_h[h["id"]].finding)
+                    and h["id"] not in self.parked]
+        stakeholder = {b["item_id"] for b in self.store.backlog(self.tid) if b["source"] == "stakeholder"
+                       and b["status"] in ("open", "planned")}
+        covered = sorted({i for h in tested for i in h.get("backlog_item_ids", []) if i in stakeholder}
+                         | (stakeholder & self._covered_earlier(last_sent)))
+        self.decision = R.decide(
+            self.topic["config"], trigger=self.trigger, now=now, topic_started=self._started(),
+            last_sent=last_sent, changes=changes, questions_covered=covered, untested=untested,
+            waiting_on_data=self.parked, moved_this_round=sum(1 for u in self.updates if u["counted"]))
+        self._build_view(changes)
+        self.store.log(self.tid, "engine", "readiness", json.dumps({
+            "drop_id": self.drop_id, "send": self.decision.send, "rule": self.decision.rule,
+            "why": self.decision.why}))
+        return self.decision
+
+    @property
+    def trigger(self) -> str:
+        return self.store.get_drop(self.tid, self.drop_id)["trigger"]
+
+    def _started(self) -> datetime:
+        """When the topic went active (for the first drop's deadline)."""
+        starts = [e["at"] for e in self.store.activity(self.tid, limit=1000)
+                  if e["action"] == "start" or (e["action"] == "create" and "active" in (e["detail"] or ""))]
+        return min(starts) if starts else self.topic["created_at"]
+
+    def _covered_earlier(self, since: datetime | None) -> set[int]:
+        """Backlog items planned in held rounds since the last sent drop (still owed an answer)."""
+        out = set()
+        for d in self.store.drops(self.tid):
+            if d["status"] != "held" or not d["finished_at"] or (since and d["finished_at"] <= since):
+                continue
+            for e in self.store.evidence(self.tid, drop_id=d["drop_id"]):
+                if e["source_type"] == "plan":
+                    out |= {i for h in json.loads(e["content"]).get("hypotheses", []) for i in h.get("backlog_item_ids", [])}
+        return out
+
+    def _build_view(self, changes: list[dict]) -> None:
+        """This round's updates, with 'before' taken at the last sent drop, plus claims that moved in
+        held rounds since then. This is what the stakeholders see as 'How the view moved'."""
+        base = {c["finding_id"]: c for c in changes}
+        view = []
+        for u in self.updates:
+            c = base.get(u["finding_id"])
+            view.append({**u, "before": c["before"] if c and c["before"] is not None else u["before"]})
+        seen = {u["finding_id"] for u in self.updates}
+        for c in changes:
+            if c["finding_id"] in seen:
+                continue
+            view.append({"hypothesis_id": "", "finding_id": c["finding_id"], "claim": c["claim"],
+                         "before": c["before"] if c["before"] is not None else 0.5, "after": c["after"],
+                         "capped": False, "counted": [1], "ignored": [], "status": c["status"],
+                         "result": "earlier round", "summary": "tested in an earlier round (not sent then)",
+                         "evidence_ids": [], "strength": "earlier round", "kind": ""})
+        self.view = view
+
+    def book_wakeups(self) -> None:
+        """The lead's schedule_wakeup calls. A model or limit failure only skips booking."""
+        cfg = self.topic["config"]
+        open_timers = [w for w in self.store.wakeups(self.tid, status=("waiting", "due")) if w["kind"] == "timer"]
+        if cfg["max_wakeups"] <= len(open_timers):
+            self.booked = [f"no booking: {len(open_timers)} wake-up(s) already waiting (limit {cfg['max_wakeups']})"]
+            return
+        payload = {
+            "today_utc": str(utcnow().date()), "data_as_of": self.ctx["data_as_of"],
+            "stocks": [f"{s['exchange']}:{s['symbol']}" for s in self.ctx["stocks"]],
+            "question": self.ctx["question"],
+            "this_round": [{"hypothesis_id": u["hypothesis_id"], "claim": u["claim"], "result": u["result"],
+                            "confidence": round(u["after"], 2), "summary": u["summary"]} for u in self.updates],
+            "not_tested": [{"hypothesis_id": r.hypothesis_id,
+                            "why": r.stopped or (r.finding or {}).get("blocked_reason")}
+                           for r in self.results if r.finding is None or r.finding["result"] == "blocked"],
+            "waiting_on_data": self.parked,
+            "already_booked": [{"reason": w["reason"], "rule": WK.describe(w["spec"])} for w in open_timers],
+            "slots_left": cfg["max_wakeups"] - len(open_timers),
+            "fallback_schedule": cfg["cadence"],
+        }
+        try:
+            out = self.llm.json(
+                role="plan", system=P.LEAD_SYSTEM, schema=P.WAKEUP_SCHEMA, effort="low", max_tokens=3000,
+                prompt="Round finished (JSON):\n" + json.dumps(payload, indent=1, default=str) + "\n\n"
+                       "Book a wake-up only when a later check will settle something this round could not: "
+                       "for example a reaction after a stock's results, or a pattern that needs more sessions "
+                       "of data. Name the rule (anchor and offset); code works out the date. Hypotheses "
+                       "waiting on data already wake when it arrives, and stakeholder emails and unusual moves "
+                       "wake the topic by themselves. Empty list if nothing needs a timer.")
+        except LLMError as e:
+            self.booked = [f"no booking: {e}"]
+            return
+        self.booked = WK.book(self.store, self.topic, self.drop_id, out.get("schedule_wakeup", [])[:3],
+                              self.market_con, utcnow())
+        if self.booked:
+            self.store.log(self.tid, "engine", "wakeup_booking", f"drop {self.drop_id}: " + "; ".join(self.booked))
+
+    def hold_for_gap(self) -> None:
+        """Ready but too soon after the last drop: wake again once the gap has passed."""
+        last = R.last_sent_at(self.store.drops(self.tid))
+        if last is None:
+            return
+        at = last + timedelta(days=self.topic["config"]["min_days_between_drops"], minutes=5)
+        if any(w["spec"].get("anchor") == "gap" for w in self.store.wakeups(self.tid, status=("waiting", "due"))):
+            return
+        local = at.replace(tzinfo=WK.UTC).astimezone(WK.IST)
+        self.store.add_wakeup(self.tid, kind="timer", reason="send the drop held back by the minimum gap",
+                              spec={"anchor": "time", "at_ist": f"{local:%Y-%m-%d %H:%M}", "gap": True},
+                              drop_id=self.drop_id, due_at=at, detail=f"at {local:%Y-%m-%d %H:%M} IST",
+                              expires_at=at + timedelta(days=2))
+
     # ---- 5. critic --------------------------------------------------------------------
     def evidence_text(self, ids) -> dict[int, str]:
         return {e["evidence_id"]: e["content"] for e in self.store.evidence(self.tid, ids=list(ids))}
 
     def critique(self) -> None:
-        top = sorted(self.updates, key=lambda u: -abs(u["after"] - u["before"]))[:3]
+        top = sorted(self.view or self.updates, key=lambda u: -abs(u["after"] - u["before"]))[:3]
         top = [u for u in top if u["counted"]]
         if not top:
             return
@@ -245,17 +403,29 @@ class DropRun:
         payload = [{"finding_id": u["finding_id"], "claim": u["claim"], "result": u["result"],
                     "summary": u["summary"], "confidence": f"{u['before']:.0%} -> {u['after']:.0%}",
                     "evidence": {f"E{i}": ev.get(i, "")[:EVIDENCE_CHARS_FOR_LEAD] for i in u["evidence_ids"]}}
-                   for u in top]
+                   for u in top if u["evidence_ids"]]
+        if not payload:
+            return
         out = self.llm.json(role="critic", system=P.CRITIC_SYSTEM, schema=P.CRITIC_SCHEMA, effort="medium",
                             prompt=f"Research question: {self.ctx['question']}\n\nFindings:\n"
                                    f"{json.dumps(payload, indent=1)}", max_tokens=6000)
         self.objections = out.get("objections", [])
 
     # ---- 6. compose + verify ------------------------------------------------------------
+    def round_ids_since_sent(self) -> list[int]:
+        last = R.last_sent_at(self.store.drops(self.tid))
+        return [self.drop_id] + [d["drop_id"] for d in self.store.drops(self.tid) if d["status"] == "held"
+                                 and d["finished_at"] and (last is None or d["finished_at"] > last)]
+
     def compose(self) -> None:
-        drop_ev = self.store.evidence(self.tid, drop_id=self.drop_id)
+        drop_ev = [e for did in self.round_ids_since_sent() for e in self.store.evidence(self.tid, drop_id=did)]
         tool_ev = {e["evidence_id"]: e["content"] for e in drop_ev if e["source_type"] == "tool"}
-        cited = {i for u in self.updates for i in u["evidence_ids"]} | {
+        view = self.view or self.updates
+        for u in view:
+            if not u["evidence_ids"] and u["result"] == "earlier round":
+                f = next((x for x in self.store.findings(self.tid) if x["finding_id"] == u["finding_id"]), None)
+                u["evidence_ids"] = [i for i in (f or {}).get("evidence_ids") or [] if i in tool_ev][-5:]
+        cited = {i for u in view for i in u["evidence_ids"]} | {
             m["evidence_id"] for m in self.ctx["recent_moves"] if m.get("evidence_id")}
         payload = {
             "brief": {k: self.ctx[k] for k in ("title", "question", "horizon", "markets", "stocks", "data_as_of",
@@ -263,7 +433,8 @@ class DropRun:
             "recent_moves": self.ctx["recent_moves"],
             "ledger_changes": [{k: (round(v, 3) if isinstance(v, float) else v) for k, v in u.items()
                                 if k in ("finding_id", "claim", "before", "after", "status", "result", "summary",
-                                         "strength", "evidence_ids", "capped")} for u in self.updates],
+                                         "strength", "evidence_ids", "capped")} for u in view],
+            "why_now": self.decision.why if self.decision else "",
             "not_tested": [{"hypothesis_id": r.hypothesis_id, "why": r.stopped or (r.finding or {}).get("blocked_reason")}
                            for r in self.results if r.finding is None or r.finding["result"] == "blocked"],
             "critic_objections": self.objections,
@@ -276,6 +447,8 @@ class DropRun:
                   "evidence_ids. Percentages may be written from fractions (0.042 -> 4.2%). Don't restate "
                   "the ledger table (code renders it); explain what moved the view and why. Answer each "
                   "critic objection. Answer backlog questions the material covers; never name who asked. "
+                  "ledger_changes cover everything since the last drop sent to them, including rounds that "
+                  "were not sent; 'before' is the confidence they last saw. "
                   "If little changed, set no_material_change and keep it short. Use INR for NSE and USD "
                   "for US figures. weak_spots lists what is thin or untested.")
         out = self.llm.json(role="compose", system=P.LEAD_SYSTEM, prompt=prompt, schema=P.COMPOSE_SCHEMA,
@@ -320,13 +493,17 @@ class DropRun:
         hyps = self.plan.get("hypotheses", [])
         by_h = {r.hypothesis_id: r for r in self.results}
         untested = [h["id"] for h in hyps if by_h.get(h["id"]) is None or by_h[h["id"]].finding is None]
+        if self.parked:
+            g.append({"gate": "hypotheses waiting on data", "ok": True,
+                      "detail": ", ".join(self.parked) + " (re-tested when the data agent delivers)"})
         blocked_no_reason = [r.hypothesis_id for r in self.results if r.finding and r.finding["result"] == "blocked"
                              and not r.finding["blocked_reason"].strip()]
         g.append({"gate": "every hypothesis tested or blocked with a reason",
                   "ok": not untested and not blocked_no_reason,
                   "detail": ", ".join(untested + blocked_no_reason) or ""})
-        ev_ids = {i for u in self.updates for i in u["evidence_ids"]}
-        kinds = {u["kind"] for u in self.updates if u["evidence_ids"]}
+        view = self.view or self.updates
+        ev_ids = {i for u in view for i in u["evidence_ids"]}
+        kinds = {u["kind"] for u in view if u["evidence_ids"] and u["kind"]}
         g.append({"gate": "at least 3 pieces of evidence from 2 kinds of source",
                   "ok": len(ev_ids) >= 3 and len(kinds) >= 2, "detail": f"{len(ev_ids)} pieces, kinds: {sorted(kinds)}"})
         weak_patterns = [r.hypothesis_id for r in self.results if r.finding and r.finding["kind"] == "quant"
@@ -362,7 +539,7 @@ def run_drop(store: Store, llm: LLM, market_con, topic_id: int, drop_id: int, ou
     resuming = store.get_drop(topic_id, drop_id)["status"] == "approved"
     store.start_drop(topic_id, drop_id)
     tb = Toolbox(market_con, store, topic_id, drop_id, as_of=as_of)
-    run = DropRun(store, llm, tb, topic, drop_id)
+    run = DropRun(store, llm, tb, topic, drop_id, market_con=market_con)
     try:
         run.checkpoint("context")
         run.ctx = ctxmod.gather(store, tb, topic, drop_id)
@@ -379,21 +556,37 @@ def run_drop(store: Store, llm: LLM, market_con, topic_id: int, drop_id: int, ou
         run.run_workers()
         run.checkpoint("update confidence")
         run.update_ledger()
+        run.checkpoint("readiness")
+        run.park_waiting()
+        decision = run.check_readiness()
+        run.checkpoint("book wake-ups")
+        run.book_wakeups()
+        if not decision.send:
+            if decision.rule == "min_gap":
+                run.hold_for_gap()
+            store.finish_drop(topic_id, drop_id, status="held", summary=f"held: {decision.why}")
+            _log_quality(store, run)
+            return run
         run.checkpoint("critic")
         run.critique()
         run.checkpoint("compose")
         run.compose()
         run.quality_gates()
+        if decision.rule not in R.FORCED and (run.unverified or not _gate(run, "critic objections answered")):
+            why = "quality gates failed: " + "; ".join(
+                f"{g['gate']} ({g['detail']})" for g in run.gates
+                if not g["ok"] and g["gate"] in ("every number traced to a tool output", "critic objections answered"))
+            store.log(topic_id, "engine", "readiness", json.dumps({"drop_id": drop_id, "send": False,
+                                                                   "rule": "quality", "why": why}))
+            store.finish_drop(topic_id, drop_id, status="held", summary=f"held: {why}")
+            _log_quality(store, run)
+            return run
         html = render_html(run)
         if out_dir:
             out_dir.mkdir(parents=True, exist_ok=True)
             (out_dir / f"topic{topic_id}-drop{drop_id}.html").write_text(html)
         store.finish_drop(topic_id, drop_id, status="done", summary=run.composed.get("headline"), email_html=html)
-        store.log(topic_id, "engine", "drop_quality", json.dumps({
-            "drop_id": drop_id, "gates": {g["gate"]: g["ok"] for g in run.gates}, "untraced": len(run.unverified),
-            "findings_moved": sum(1 for u in run.updates if u["counted"]), "hypotheses": len(run.plan["hypotheses"]),
-            "workers": [{"id": r.hypothesis_id, "tokens": r.tokens, "tool_calls": r.tool_calls, "stopped": r.stopped}
-                        for r in run.results]}))
+        _log_quality(store, run)
     except BudgetStop as e:
         status = "cancelled" if "no longer active" in str(e) else "failed"
         store.finish_drop(topic_id, drop_id, status=status, error=f"stopped at {run.step}: {e}")
@@ -405,3 +598,16 @@ def run_drop(store: Store, llm: LLM, market_con, topic_id: int, drop_id: int, ou
         store.finish_drop(topic_id, drop_id, status="failed", error=f"{run.step}: {e.__class__.__name__}: {e}")
         raise
     return run
+
+
+def _gate(run: DropRun, name: str) -> bool:
+    return next((g["ok"] for g in run.gates if g["gate"] == name), True)
+
+
+def _log_quality(store: Store, run: DropRun) -> None:
+    store.log(run.tid, "engine", "drop_quality", json.dumps({
+        "drop_id": run.drop_id, "gates": {g["gate"]: g["ok"] for g in run.gates}, "untraced": len(run.unverified),
+        "findings_moved": sum(1 for u in run.updates if u["counted"]), "hypotheses": len(run.plan["hypotheses"]),
+        "sent": bool(run.decision and run.decision.send and run.composed), "parked": run.parked,
+        "workers": [{"id": r.hypothesis_id, "tokens": r.tokens, "tool_calls": r.tool_calls, "stopped": r.stopped}
+                    for r in run.results]}))

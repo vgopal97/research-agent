@@ -1,9 +1,14 @@
 """One scheduler tick (`ra tick`), run every ~15 minutes by launchd or cron.
 
 Nothing runs continuously (design doc): each tick does whatever is due and exits.
+Every drop row is a research round; the engine's readiness check decides whether it is sent
+(engine/readiness.py). Rounds are woken by events, not a timetable:
   1. load the day's market data once the exchange has published it
-  2. find event triggers (unusual moves, new US filings) and merge them into one drop
-  3. request scheduled drops that are due, within each topic's daily cap
+  2. find event triggers (unusual moves, new US filings) and merge them into one round
+  2b. wake-ups: a new topic's first round, hypotheses whose data has landed, the lead's own
+      timers (resolved by code every tick), new stakeholder questions
+  3. the fallback schedule (cadence), only if no round ran lately
+  Rounds stay within each topic's daily cap and weekly round budget.
   4. retry failed drops (twice at most, never after a budget stop)
   5. read and answer stakeholder email
   6. approve plans that waited past the topic's timeout
@@ -256,14 +261,73 @@ def request_event_drops(store: Store, now_utc: datetime, rep: TickReport) -> Non
             continue
         if now_utc - trig[0]["created_at"] < timedelta(hours=cfg["event_merge_hours"]):
             continue  # still collecting
-        if store.drops_requested_since(tid, ist_day_start(now_utc)) >= cfg["max_drops_per_day"]:
+        if round_blocked(store, t, now_utc):
             continue
         did = store.request_drop(tid, trigger="event", actor="scheduler")
         rep.add(f"topic {tid}: event drop {did} for {len(trig)} trigger(s)")
 
 
-# ---- 3. scheduled drops ---------------------------------------------------------------
+# ---- 2b. wake-ups ----------------------------------------------------------------------
+def round_blocked(store: Store, t: dict, now_utc: datetime) -> str | None:
+    """Why the topic can't start another automatic round now (daily cap, weekly round budget)."""
+    tid, cfg = t["topic_id"], t["config"]
+    if store.drops_requested_since(tid, ist_day_start(now_utc)) >= cfg["max_drops_per_day"]:
+        return f"daily cap of {cfg['max_drops_per_day']} round(s) reached"
+    cap = cfg["weekly_round_budget_usd"]
+    if cap > 0:
+        spent = store.spend_since(now_utc - timedelta(days=7), topic_id=tid)
+        if spent >= cap:
+            key = f"topic {tid} weekly cap {now_utc:%Y-%m-%d}"
+            if store.last_log("round_cap", key) is None:
+                store.log(tid, "scheduler", "round_cap", f"{key}: ${spent:.2f} of ${cap:.2f} in 7 days; "
+                                                          "automatic rounds wait")
+            return f"weekly round budget used (${spent:.2f} of ${cap:.2f})"
+    return None
+
+
+def wake_reason(store: Store, t: dict) -> str | None:
+    tid = t["topic_id"]
+    ds = store.drops(tid)
+    if not ds:
+        return "start"
+    if store.wakeups(tid, status="due"):
+        return "wakeup"
+    last_req = max(d["requested_at"] for d in ds)
+    if any(b["source"] == "stakeholder" and b["status"] == "open" and b["created_at"] > last_req
+           for b in store.backlog(tid)):
+        return "question"
+    return None
+
+
+def request_wake_rounds(store: Store, now_utc: datetime, rep: TickReport) -> None:
+    for t in store.list_topics():
+        tid = t["topic_id"]
+        if t["status"] != S.ACTIVE or t["pending_drops"] or t["config"]["cadence"] == "manual":
+            continue   # manual topics run only when the admin asks
+        why = wake_reason(store, t)
+        if why is None:
+            continue
+        blocked = round_blocked(store, t, now_utc)
+        if blocked:
+            continue
+        did = store.request_drop(tid, trigger=why, actor="scheduler")
+        rep.add(f"topic {tid}: round {did} ({why})")
+
+
+def refresh_wakeups(store: Store, con, now_utc: datetime, rep: TickReport) -> None:
+    from research_agent.engine.wakeups import refresh_all
+
+    for line in refresh_all(store, con, now_utc):
+        rep.add(line)
+
+
+# ---- 3. fallback schedule ---------------------------------------------------------------
+FALLBACK_QUIET = {"daily": timedelta(hours=12), "weekly": timedelta(days=6), "fortnightly": timedelta(days=12),
+                  "monthly": timedelta(days=24)}
+
+
 def request_scheduled_drops(store: Store, now_utc: datetime, rep: TickReport) -> None:
+    """The safety net: a round on the cadence's slot, unless another round ran recently."""
     for t in store.list_topics():
         tid, cfg = t["topic_id"], t["config"]
         if t["status"] != S.ACTIVE or cfg["cadence"] == "manual" or t["pending_drops"]:
@@ -271,7 +335,13 @@ def request_scheduled_drops(store: Store, now_utc: datetime, rep: TickReport) ->
         slot = next_scheduled_drop(t, _last_slot(store, t))
         if slot is None or slot > now_utc:
             continue
-        if store.drops_requested_since(tid, ist_day_start(now_utc)) >= cfg["max_drops_per_day"]:
+        ds = [d for d in store.drops(tid) if not d["trigger"].startswith("retry")]
+        recent = max((d["requested_at"] for d in ds), default=None)
+        if recent is not None and now_utc - recent < FALLBACK_QUIET[cfg["cadence"]]:
+            store.log(tid, "scheduler", "schedule_slot", f"{slot:%Y-%m-%d %H:%M} skipped: a round ran "
+                                                         f"{recent:%Y-%m-%d %H:%M}")
+            continue
+        if round_blocked(store, t, now_utc):
             continue
         did = store.request_drop(tid, trigger="schedule", actor="scheduler")
         store.log(tid, "scheduler", "schedule_slot", f"{slot:%Y-%m-%d %H:%M} drop {did}")
@@ -378,10 +448,12 @@ def run_and_mail(store: Store, market_con, todo: list[tuple[int, int]], models: 
             elif d["status"] == "done" and mcfg:
                 r = send_drop(store, tr, mcfg, tid, did)
                 say(f"  emailed to {len(r['sent'])} stakeholder(s) and the admin")
+            elif d["status"] == "held":
+                say(f"  not sent: {(d['summary'] or '')[6:]}")
         except TransportError as e:
             say(f"  email failed: {e}")
             rc = 1
-        rc = rc or (0 if d["status"] in ("done", "awaiting_approval") else 1)
+        rc = rc or (0 if d["status"] in ("done", "held", "awaiting_approval") else 1)
     return rc
 
 
@@ -479,6 +551,8 @@ def tick(store: Store, market_db: Path, *, now_utc: datetime | None = None, mode
         if con is not None:
             _guard(store, rep, "event triggers", lambda: find_triggers(store, con, now, rep))
         _guard(store, rep, "event drops", lambda: request_event_drops(store, now, rep))
+        _guard(store, rep, "wake-ups", lambda: refresh_wakeups(store, con, now, rep))
+        _guard(store, rep, "wake rounds", lambda: request_wake_rounds(store, now, rep))
         _guard(store, rep, "scheduled drops", lambda: request_scheduled_drops(store, now, rep))
         _guard(store, rep, "retries", lambda: request_retries(store, now, rep))
         if mcfg is not None and models is not None:

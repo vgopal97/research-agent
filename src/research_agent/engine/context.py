@@ -21,12 +21,16 @@ def latest_trade_date(con, exchange: str) -> date | None:
 
 def gather(store: Store, tb: Toolbox, topic: dict, drop_id: int) -> dict:
     tid = topic["topic_id"]
-    done = [d for d in store.drops(tid) if d["status"] == "done" and d["finished_at"]]
+    drops = store.drops(tid)
+    done = [d for d in drops if d["status"] == "done" and d["finished_at"]]      # sent drops
+    rounds = [d for d in drops if d["status"] in ("done", "held") and d["finished_at"]]
     last_drop = max((d["finished_at"] for d in done), default=None)
+    last_round = max((d["finished_at"] for d in rounds), default=None)
     ledger = [f for f in store.findings(tid) if f["status"] != "dropped"]
-    backlog = [b for b in store.backlog(tid) if b["status"] == "open"]
+    backlog = [b for b in store.backlog(tid) if b["status"] in ("open", "planned")]  # planned: owed an answer
     data_dates = {m: latest_trade_date(tb.con, m) for m in topic["markets"]}
     triggers = store.claim_triggers(tid, drop_id)
+    woke = store.claim_wakeups(tid, drop_id)
 
     moves = []
     for s in topic["stocks"][:MAX_STOCKS]:
@@ -53,7 +57,9 @@ def gather(store: Store, tb: Toolbox, topic: dict, drop_id: int) -> dict:
     return {
         "topic_id": tid,
         "drop_id": drop_id,
-        "drop_number": len(done) + 1,
+        "drop_number": len(done) + 1,                 # as the stakeholders count them (sent drops)
+        "round_number": len(rounds) + 1,              # research rounds, sent or held
+        "last_round": str(last_round.date()) if last_round else None,
         "title": topic["title"],
         "question": topic["question"],
         "markets": topic["markets"],
@@ -70,6 +76,11 @@ def gather(store: Store, tb: Toolbox, topic: dict, drop_id: int) -> dict:
         "recent_moves": moves,
         # Why this drop ran early (unusual moves, filings), if it did. Evidence ids are citable.
         "event_triggers": [{"evidence_id": e["evidence_id"], **json.loads(e["content"])} for e in triggers],
+        # Hypotheses that waited for data that has now landed, and the lead's own wake-ups that fired.
+        "resumed_hypotheses": [{k: w["hypothesis"].get(k) for k in ("statement", "finding_id", "test", "disproof",
+                                                                    "kind", "backlog_item_ids")}
+                               for w in woke if w["kind"] == "data" and w["hypothesis"]],
+        "woke_for": [w["reason"] for w in woke if w["kind"] == "timer"],
         # Data the data agent added since the last drop; one-off fetches are unvalidated.
         "data_notes": data_notes(store, tid, last_drop),
     }
