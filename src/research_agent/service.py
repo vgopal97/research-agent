@@ -106,6 +106,10 @@ StandardError=append:{log}
 Description=Run research agent {job.name} every {job.every_min} minutes
 
 [Timer]
+# OnActiveSec: also fire a minute after the timer (re)starts. Without it, a timer restarted by
+# `ra service install` after boot has no next run: OnBootSec has passed and OnUnitActiveSec
+# counts from a service run that never comes.
+OnActiveSec=1min
 OnBootSec=2min
 OnUnitActiveSec={job.every_min}min
 Persistent=true

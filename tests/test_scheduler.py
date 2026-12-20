@@ -284,6 +284,7 @@ def test_service_files_mac_and_linux(tmp_path):
     assert "ExecStart=/x/python -m research_agent.cli tick" in svc and "Type=oneshot" in svc
     assert f"WorkingDirectory={proj}" in svc and f"PYTHONPATH={proj / 'src'}" in svc
     assert "OnUnitActiveSec=10min" in tmr and "Persistent=true" in tmr
+    assert "OnActiveSec=1min" in tmr   # a reinstalled timer must fire again, not wait for a reboot
     uw = SV.systemd_units(web, proj, python="/x/python")
     assert list(uw) == ["research-agent-web.service"]
     assert "Restart=always" in uw["research-agent-web.service"] and "WantedBy=default.target" in uw["research-agent-web.service"]
