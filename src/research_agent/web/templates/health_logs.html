@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block title %}Logs · Health{% endblock %}
+{% block body %}
+{% set here = "logs" %}
+{% if follow %}<meta http-equiv="refresh" content="10">{% endif %}
+<h1>Logs</h1>
+{% include "_health_nav.html" %}
+<form method="get" action="/health/logs" class="card">
+  <div class="row">
+    <div><label>Source</label><select name="source">
+      {% for s in sources %}<option value="{{ s.name }}" {{ "selected" if s.name == source }}>{{ "Traces (model and tool calls)" if s.name == "traces" else s.name }}{% if s.mtime %} · {{ ist(s.mtime, "%d %b %H:%M") }}{% endif %}</option>{% endfor %}
+    </select></div>
+    <div><label>Contains</label><input type="text" name="q" value="{{ f.q }}"></div>
+    <div><label>Level</label><select name="level">{% for lv in ("all", "warning", "error") %}<option {{ "selected" if lv == f.level }}>{{ lv }}</option>{% endfor %}</select></div>
+    <div><label>Topic</label><input type="text" name="topic" value="{{ f.topic }}" placeholder="id"></div>
+    <div><label>Drop</label><input type="text" name="drop" value="{{ f.drop }}" placeholder="id"></div>
+    <div><label>Service</label><input type="text" name="service" value="{{ f.service }}" placeholder="e.g. massive"></div>
+    <div><label>Lines</label><input type="number" name="n" value="{{ f.n }}" min="20" max="3000"></div>
+  </div>
+  <div class="actions" style="margin-top:12px">
+    <button class="btn primary">Show</button>
+    <label class="check"><input type="checkbox" name="follow" value="1" {{ "checked" if follow }}> Refresh every 10 seconds</label>
+    <a class="small" href="/health/logs?source={{ source|urlencode }}">clear filters</a>
+  </div>
+</form>
+<div class="card">
+{% if traces is not none %}
+  {% if traces %}
+  <table class="small"><tr><th>When (UTC)</th><th>Kind</th><th>Detail</th></tr>
+  {% for r in traces|reverse %}<tr><td style="white-space:nowrap">{{ r.ts[:19]|replace("T", " ") }}</td><td>{{ r.kind }}</td>
+  <td class="{{ '' if r.ok else 'lv-text-bad' }}" style="word-break:break-word">{{ r.text }}</td></tr>{% endfor %}</table>
+  {% else %}<p class="empty">No traces match (last 7 days).</p>{% endif %}
+{% elif lines is none %}
+  <p class="empty">No such log in {{ log_dir }}. Logs appear there once the scheduler and dashboard run as services.</p>
+{% elif lines %}
+  <p class="small muted" style="margin-top:0">{{ lines|length }} lines, newest last. Keys and passwords are masked.</p>
+  <pre class="log">{% for ln in lines %}{{ ln }}
+{% endfor %}</pre>
+{% else %}<p class="empty">No lines match.</p>{% endif %}
+</div>
+{% endblock %}

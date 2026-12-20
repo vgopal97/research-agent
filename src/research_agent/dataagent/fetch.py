@@ -12,6 +12,8 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 
+from research_agent.health import apis
+
 MAX_BYTES = 30_000_000
 TIMEOUT = 30.0
 USER_AGENT = "research-agent/0.5 (data loader)"
@@ -59,10 +61,21 @@ def headers_for(url: str, extra: dict | None = None) -> dict:
     return h
 
 
+def service_for(url: str) -> str:
+    """Count calls to hosts we know under their service (sec.gov -> edgar); the rest is "web"."""
+    host = urlparse(url).hostname or ""
+    for suffix, svc in (("sec.gov", "edgar"), ("nseindia.com", "nse"), ("massive.com", "massive"),
+                        ("polygon.io", "massive"), ("stlouisfed.org", "fred"), ("nasdaq.com", "nasdaq")):
+        if host == suffix or host.endswith("." + suffix):
+            return svc
+    return "web"
+
+
 def get(url: str, *, headers: dict | None = None, params: dict | None = None, max_bytes: int = MAX_BYTES,
-        allowed_hosts: set[str] | None = None) -> tuple[bytes, str, str]:
-    """GET with manual redirects (each hop checked). Returns (body, content_type, final_url)."""
-    with httpx.Client(transport=TRANSPORT, timeout=TIMEOUT, follow_redirects=False) as client:
+        allowed_hosts: set[str] | None = None, service: str | None = None) -> tuple[bytes, str, str]:
+    """GET with manual redirects (each hop checked). Returns (body, content_type, final_url).
+    Counted on the health page under `service` (a feed passes "feed:<name>")."""
+    with apis.client(service or service_for(url), TRANSPORT, timeout=TIMEOUT, follow_redirects=False) as client:
         for _ in range(6):
             host = check_url(url)
             if allowed_hosts is not None and not any(host == h or host.endswith("." + h) for h in allowed_hosts):

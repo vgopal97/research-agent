@@ -9,8 +9,9 @@ from __future__ import annotations
 import io
 from datetime import timedelta
 
-import httpx
 import pandas as pd
+
+from research_agent.health import apis
 
 SERIES = {"USDINR": "DEXINUS"}
 URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id={series}"
@@ -29,6 +30,7 @@ def parse_fred_csv(data: bytes) -> pd.DataFrame:
 
 
 def fetch(pair: str = "USDINR") -> bytes:
-    r = httpx.get(URL.format(series=SERIES[pair]), timeout=30, follow_redirects=True)
-    r.raise_for_status()
-    return r.content
+    with apis.client("fred", timeout=30, follow_redirects=True) as c:
+        r = c.get(URL.format(series=SERIES[pair]))
+        r.raise_for_status()
+        return r.content

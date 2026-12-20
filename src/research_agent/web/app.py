@@ -21,6 +21,9 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.templating import Jinja2Templates
 from pydantic import ValidationError
 
+from research_agent.health import apis
+from research_agent.health import logs as HL
+from research_agent.health import status as H
 from research_agent.markets import MARKETS
 from research_agent.scheduler import next_scheduled_drop  # noqa: F401 - also used by tests
 from research_agent.state import schema as S
@@ -144,7 +147,8 @@ def create_app(store: Store, password: str, market_db: str | Path | None = None)
 
     def render(request: Request, name: str, **ctx):
         base = dict(request=request, ist=ist, msg=request.query_params.get("msg"),
-                    err=request.query_params.get("err"), spend=store.spend(), settings=store.get_settings())
+                    err=request.query_params.get("err"), spend=store.spend(), settings=store.get_settings(),
+                    health_level=ctx.pop("health_level", None) or H.badge(store))
         return TEMPLATES.TemplateResponse(request, name, {**base, **ctx}, status_code=400 if ctx.get("err") else 200)
 
     def back(url: str, msg: str = "", err: str = "") -> RedirectResponse:
@@ -208,7 +212,9 @@ def create_app(store: Store, password: str, market_db: str | Path | None = None)
         t["next_drop"] = next_scheduled_drop(t, utcnow())
         month_start = utcnow().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
         t["month_spend"] = sum(d["cost_usd"] or 0 for d in drops if d["requested_at"] >= month_start)
-        return render(request, "topic.html", t=t, drops=drops, findings=store.findings(tid),
+        th = H.topic_health(store, t, utcnow(), H.scheduler_state(store),
+                            {r["service"]: r for r in H.service_rows(store)})
+        return render(request, "topic.html", t=t, drops=drops, findings=store.findings(tid), health=th,
                       backlog=store.backlog(tid), activity=store.activity(tid, 50),
                       actions=ACTIONS_BY_STATUS[t["status"]], labels=ACTION_LABELS, sources=SOURCES)
 
@@ -287,7 +293,8 @@ def create_app(store: Store, password: str, market_db: str | Path | None = None)
 
             plans = [e for e in store.evidence(tid, drop_id=did) if e["source_type"] == "plan"]
             plan = _json.loads(plans[-1]["content"]) if plans else None
-        return render(request, "drop.html", t=t, d=d, plan=plan)
+        steps = H.timeline(d, H.drop_steps(store, tid).get(did, []))
+        return render(request, "drop.html", t=t, d=d, plan=plan, steps=steps)
 
     @app.post("/topics/{tid}/drops/{did}/plan")
     async def decide_plan(request: Request, tid: int, did: int, _=Depends(admin)):
@@ -407,6 +414,76 @@ def create_app(store: Store, password: str, market_db: str | Path | None = None)
     def activity(request: Request, _=Depends(admin)):
         titles = {t["topic_id"]: t["title"] for t in store.list_topics(include_archived=True)}
         return render(request, "activity.html", entries=store.activity(None, 300), titles=titles)
+
+    # ---- health: outside services, what blocks the pipeline, logs ----------------------------
+    @app.get("/health", response_class=HTMLResponse)
+    def health(request: Request, _=Depends(admin)):
+        ov = H.overview(store)
+        return render(request, "health_pipeline.html", ov=ov, health_level=ov["level"])
+
+    @app.get("/health/pipeline")
+    def health_pipeline(_=Depends(admin)):
+        return RedirectResponse("/health", status_code=307)
+
+    @app.get("/health/apis", response_class=HTMLResponse)
+    def health_apis(request: Request, _=Depends(admin)):
+        rows = H.service_rows(store)
+        groups = [(k, lbl, [r for r in rows if r["kind"] == k]) for k, lbl in (
+            ("llm", "Model providers"), ("market", "Market data"), ("feed", "Data-agent feeds"),
+            ("web", "Web"), ("mail", "Email"), ("other", "Other"))]
+        return render(request, "health_apis.html", groups=[g for g in groups if g[2]],
+                      day=apis.day_key())
+
+    @app.post("/health/apis")
+    async def health_api_save(request: Request, _=Depends(admin)):
+        form = await request.form()
+        svc = form.get("service", "")
+        feeds = {apis.FEED_PREFIX + f["name"]: f for f in store.feeds()}
+        if svc not in apis.SERVICES and svc not in feeds and svc not in apis.services(store.eng):
+            raise HTTPException(404, "no such service")
+        action = form.get("action")
+        name = apis.label(svc)
+        if action in ("on", "off"):
+            f = feeds.get(svc)
+            if f is not None:
+                if f["status"] == "awaiting_approval":
+                    return back("/health/apis", err=f"{name} waits for approval; decide on the Data page.")
+                store.set_feed_status(f["feed_id"], "active" if action == "on" else "disabled")
+            else:
+                apis.configure(store.eng, svc, enabled=action == "on")
+            store.log(None, "admin", "service_" + action, f"{svc}: switched {action}")
+            return back("/health/apis", msg=f"{name} switched {action}. Running jobs see it within 15 seconds.")
+        if action == "quota":
+            def num(k):
+                v = (form.get(k) or "").strip()
+                if not v:
+                    return None
+                if not v.isdigit():
+                    raise ValueError(f"{k.replace('_', ' ')} must be a whole number")
+                return int(v)
+            try:
+                qd, qm = num("quota_day"), num("quota_month")
+            except ValueError as e:
+                return back("/health/apis", err=str(e))
+            apis.configure(store.eng, svc, quota_day=qd, quota_month=qm, pause_on_quota=_bool(form, "pause_on_quota"))
+            store.log(None, "admin", "service_quota", f"{svc}: day {qd}, month {qm}, pause {_bool(form, 'pause_on_quota')}")
+            return back("/health/apis", msg=f"Quota for {name} saved.")
+        raise HTTPException(400, "unknown action")
+
+    @app.get("/health/logs", response_class=HTMLResponse)
+    def health_logs(request: Request, source: str = "tick.log", q: str = "", level: str = "all", topic: str = "",
+                    drop: str = "", service: str = "", n: int = 300, follow: int = 0, _=Depends(admin)):
+        n = max(20, min(n, 3000))
+        level = level if level in HL.LEVELS else "all"
+        f = dict(q=q, level=level, topic=topic, drop=drop, service=service, n=n)
+        srcs = HL.sources()
+        if source == "traces":
+            lines, traces = None, HL.read_traces(**f)
+        else:
+            lines, traces = HL.read_file(source, **f), None
+        return render(request, "health_logs.html", sources=srcs, source=source, lines=lines, traces=traces,
+                      f=f, follow=follow, log_dir=str(HL.log_dir()),
+                      self_url="/health/logs?" + urlencode({"source": source, **f}))
 
     return app
 

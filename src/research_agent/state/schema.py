@@ -248,3 +248,33 @@ data_feedback = Table(
     Column("created_at", DateTime, nullable=False),
     Column("updated_at", DateTime, nullable=False),
 )
+
+# ---- Health dashboard: outside services (APIs) ---------------------------------------------
+
+# One row per outside service ("openai", "massive", "feed:<name>", ...): the admin's switch and
+# quota, and the latest outcome. Rows appear on first use or when the admin changes a setting.
+api_services = Table(
+    "api_services", metadata,
+    Column("service", String(80), primary_key=True),
+    Column("enabled", Boolean, nullable=False, default=True),
+    Column("quota_day", Integer),                        # requests per UTC day (None: no limit)
+    Column("quota_month", Integer),                      # requests per calendar month (UTC)
+    Column("pause_on_quota", Boolean, nullable=False, default=False),   # block calls once a quota is hit
+    Column("last_ok_at", DateTime),
+    Column("last_error_at", DateTime),
+    Column("last_error", Text),
+    Column("consecutive_errors", Integer, nullable=False, default=0),
+    Column("alerted_at", DateTime),                      # last "service keeps failing" admin email
+    Column("updated_at", DateTime, nullable=False),
+)
+
+# Requests per service and UTC day. tokens: LLM tokens; ms_total: summed latency.
+api_usage = Table(
+    "api_usage", metadata,
+    Column("service", String(80), primary_key=True),
+    Column("day", String(10), primary_key=True),         # YYYY-MM-DD (UTC)
+    Column("requests", Integer, nullable=False, default=0),
+    Column("errors", Integer, nullable=False, default=0),
+    Column("ms_total", Integer, nullable=False, default=0),
+    Column("tokens", Integer, nullable=False, default=0),
+)

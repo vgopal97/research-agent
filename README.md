@@ -223,6 +223,25 @@ access to ~/Documents: allow the Python binary in System Settings > Privacy & Se
 Disk Access, or keep the project outside Documents. The first time the dashboard starts, macOS
 may ask whether Python may accept incoming connections: allow it.
 
+### Health page (dashboard > Health)
+
+- **Pipeline** (`/health`): when the scheduler last ran and each step's result, and for every
+  topic what is holding it up (plan waiting for approval, a failed drop and whether it will be
+  retried, budget used up, a switched-off or failing service, data requests waiting for you),
+  with the newest drop's steps. Each topic page shows the same "what's holding this topic up"
+  box, and each drop page its steps.
+- **APIs** (`/health/apis`): every outside service (model providers, NSE, Massive, EDGAR, FRED,
+  Nasdaq, data-agent feeds, web pages, email) with requests today and this month, errors, the
+  last success and latency. Every HTTP request is counted, retries and pages included. Switch a
+  service off to stop new calls within 15 seconds: drops that need a switched-off model provider
+  wait in the queue (and aren't retried as failures), loads and feeds skip it, and research
+  records missing data as a gap. Set a daily or monthly quota, optionally pausing the service
+  when it's reached. "Today" is the UTC day. A service that fails 3 times in a row emails the
+  admin once a day.
+- **Logs** (`/health/logs`): `data/logs/*.log` (RA_LOG_DIR) and the model/tool traces, filtered
+  by text, level, topic, drop or service, with keys and passwords masked; tick lines now carry a
+  time and a source.
+
 ### Housekeeping (`ra maintain`)
 
 The hourly `maintain` job keeps an unattended machine healthy:
@@ -420,6 +439,7 @@ src/research_agent/
   tools/              research tools; each returns a JSON-ready dict
   state/              topic state: schema, admin rules (config.py), store (the only writer)
   web/                admin dashboard (FastAPI, server-rendered templates)
+  health/             outside-service counters and switches (apis.py), pipeline blockers, log viewer
   mail/               email: transport (SMTP/IMAP), building and parsing mail, reply router, gateway
   engine/             research drops: budgets, LLM wrapper, toolbox, workers, ledger, verifier, render
   scheduler.py        `ra tick`; service.py installs the jobs; maintain.py backups and health

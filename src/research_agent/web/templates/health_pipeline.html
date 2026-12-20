@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% block title %}Health{% endblock %}
+{% block body %}
+{% set here = "pipeline" %}
+<h1><span class="dot lv-{{ ov.level }}"></span>Health</h1>
+{% include "_health_nav.html" %}
+{% set sc = ov.scheduler %}
+<div class="card">
+  <h2>Scheduler</h2>
+  <p class="small muted" style="margin-top:0">Last tick: {{ ist(sc.last) }}{% if sc.took %} (took {{ sc.took }}){% endif %}{% if sc.pause %} · paused on purpose: {{ sc.pause }}{% endif %}. It runs every 15 minutes.</p>
+  {% set blockers = sc.blockers %}{% include "_blockers.html" with context %}
+  {% if sc.steps %}
+  <details style="margin-top:10px"><summary>Steps in the last tick</summary>
+  <table class="small"><tr><th>Step</th><th>Result</th><th class="num">Time</th><th>What it did</th></tr>
+  {% for name, st in sc.steps.items() %}
+  <tr><td>{{ name }}</td><td>{% if st.ok %}<span class="lv-text-ok">ok</span>{% else %}<span class="lv-text-bad">{{ st.error }}</span>{% endif %}</td>
+  <td class="num">{{ "%.1f"|format(st.ms / 1000) }} s</td><td>{{ (st.lines or [])|join("; ") }}</td></tr>
+  {% endfor %}</table></details>
+  {% endif %}
+</div>
+<h2>Topics</h2>
+{% for x in ov.topics %}
+<div class="card">
+  <div class="actions" style="justify-content:space-between">
+    <h2 style="margin:0"><span class="dot lv-{{ x.level }}"></span><a href="/topics/{{ x.topic.topic_id }}">{{ x.topic.title }}</a>
+      <span class="badge s-{{ x.topic.status }}">{{ x.topic.status }}</span></h2>
+    <a class="small" href="/health/logs?source=traces&topic={{ x.topic.topic_id }}">traces for this topic</a>
+  </div>
+  <div class="grid" style="margin-top:10px">
+    <div>{% set blockers = x.blockers %}{% include "_blockers.html" with context %}</div>
+    <div>{% if x.drop %}<div class="small muted">Newest drop: <a href="/topics/{{ x.topic.topic_id }}/drops/{{ x.drop.drop_id }}">drop {{ x.drop.drop_id }}</a> ({{ x.drop.status }})</div>
+      {% set steps = x.timeline %}{% include "_timeline.html" with context %}{% else %}<p class="empty">No drops yet.</p>{% endif %}</div>
+  </div>
+</div>
+{% else %}<p class="empty">No topics.</p>{% endfor %}
+
+<h2>Services</h2>
+<div class="card" style="padding:0 0 4px">
+<table class="small"><tr><th>Service</th><th>State</th><th class="num">Today</th><th>Last success</th><th>Latest error</th></tr>
+{% for r in ov.services if r.used_by or r.today or r.level in ("warn", "bad") %}
+<tr><td><span class="dot lv-{{ r.level }}"></span>{{ r.label }}</td>
+<td>{% if not r.enabled %}off{% elif r.blocked %}{{ r.blocked }}{% else %}on{% endif %}</td>
+<td class="num">{{ r.today }}{% if r.errors_today %} <span class="lv-text-bad">({{ r.errors_today }} failed)</span>{% endif %}</td>
+<td>{{ ist(r.last_ok_at) }}</td><td>{% if r.last_error %}{{ ist(r.last_error_at) }}: {{ r.last_error|truncate(120) }}{% else %}—{% endif %}</td></tr>
+{% endfor %}</table>
+<p class="small" style="padding:0 10px"><a href="/health/apis">All services, switches and quotas</a></p>
+</div>
+{% endblock %}

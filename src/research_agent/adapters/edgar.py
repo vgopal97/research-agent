@@ -18,8 +18,9 @@ import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-import httpx
 import pandas as pd
+
+from research_agent.health import apis
 
 TICKERS_URL = "https://www.sec.gov/files/company_tickers_exchange.json"
 SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK{cik}.json"
@@ -35,7 +36,7 @@ class EdgarClient:
         ua = user_agent or os.environ.get("SEC_USER_AGENT")
         if not ua or "@" not in ua:
             raise MissingUserAgent('set SEC_USER_AGENT to "<app name> <contact email>" before loading EDGAR data')
-        self.client = httpx.Client(headers={"User-Agent": ua, "Accept-Encoding": "gzip, deflate"},
+        self.client = apis.client("edgar", headers={"User-Agent": ua, "Accept-Encoding": "gzip, deflate"},
                                    timeout=30, follow_redirects=True)
         self.min_interval = 1.0 / max_per_sec
         self._last = 0.0

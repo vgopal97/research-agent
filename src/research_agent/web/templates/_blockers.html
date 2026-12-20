@@ -1,0 +1,10 @@
+{# blockers: list of {level, text, link, logs} #}
+{% if blockers %}
+<ul class="blockers">
+{% for b in blockers %}
+<li><span class="dot lv-{{ b.level }}"></span>{{ b.text }}
+  {% if b.link %} <a class="small" href="{{ b.link }}">open</a>{% endif %}
+  {% if b.logs %} · <a class="small" href="/health/logs?{{ 'source=tick.log' if b.logs == 'tick' else ('source=traces&' ~ b.logs if b.logs.startswith('drop=') else 'source=tick.log&' ~ b.logs) }}">logs</a>{% endif %}</li>
+{% endfor %}
+</ul>
+{% else %}<p class="empty"><span class="dot lv-ok"></span>Nothing is blocking this.</p>{% endif %}

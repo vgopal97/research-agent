@@ -6,12 +6,15 @@ from __future__ import annotations
 import imaplib
 import smtplib
 import ssl
+import time
+from contextlib import contextmanager
 from email import policy
 from email.message import EmailMessage
 from email.parser import BytesHeaderParser
 from email.utils import getaddresses
 from typing import Protocol
 
+from research_agent.health import apis
 from research_agent.mail.config import MailConfig
 
 
@@ -27,11 +30,35 @@ class Transport(Protocol):
         ...
 
 
+@contextmanager
+def _tracked(service: str):
+    """Refuse when the admin switched this off; count the call and its outcome."""
+    try:
+        apis.check(service)
+    except apis.ServiceDisabled as e:
+        raise TransportError(str(e)) from None
+    t0 = time.monotonic()
+    try:
+        yield
+    except Exception as e:
+        apis.record(service, ok=False, ms=int((time.monotonic() - t0) * 1000), error=str(e))
+        raise
+    apis.record(service, ok=True, ms=int((time.monotonic() - t0) * 1000))
+
+
 class SmtpImapTransport:
     def __init__(self, cfg: MailConfig, mailbox: str = "INBOX"):
         self.cfg, self.mailbox = cfg, mailbox
 
     def send(self, msg: EmailMessage) -> None:
+        with _tracked("mail_send"):
+            self._send(msg)
+
+    def fetch_new(self) -> list[bytes]:
+        with _tracked("mail_read"):
+            return self._fetch_new()
+
+    def _send(self, msg: EmailMessage) -> None:
         ctx = ssl.create_default_context()
         try:
             if self.cfg.smtp_port == 465:
@@ -48,7 +75,7 @@ class SmtpImapTransport:
         except (smtplib.SMTPException, OSError) as e:
             raise TransportError(f"SMTP send failed: {e}") from None
 
-    def fetch_new(self) -> list[bytes]:
+    def _fetch_new(self) -> list[bytes]:
         out = []
         try:
             with imaplib.IMAP4_SSL(self.cfg.imap_host, self.cfg.imap_port,

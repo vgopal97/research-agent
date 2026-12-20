@@ -28,6 +28,12 @@
   <div class="tile"><div class="n">{{ backlog|selectattr("status","equalto","open")|list|length }}</div><div class="l">Open questions</div></div>
 </div>
 
+<div class="card">
+  <h2><span class="dot lv-{{ health.level }}"></span>What's holding this topic up</h2>
+  {% set blockers = health.blockers %}{% include "_blockers.html" with context %}
+  <p class="small" style="margin-bottom:0"><a href="/health">Health</a> · <a href="/health/logs?source=traces&topic={{ t.topic_id }}">traces</a></p>
+</div>
+
 <div class="grid">
 <div class="card">
   <h2>Brief</h2>

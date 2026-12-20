@@ -26,6 +26,7 @@ import httpx
 import pandas as pd
 
 from research_agent import markets
+from research_agent.health import apis
 
 log = logging.getLogger(__name__)
 
@@ -55,7 +56,7 @@ class MassiveClient:
         cpm = calls_per_min or float(os.environ.get("MASSIVE_CALLS_PER_MIN", "5"))
         self.min_interval = 60.0 / cpm + 0.2
         self._last = 0.0
-        self.client = httpx.Client(timeout=timeout, follow_redirects=True)
+        self.client = apis.client("massive", timeout=timeout, follow_redirects=True)
 
     def _get(self, url: str, params: dict | None = None) -> dict:
         # httpx replaces a URL's query with `params`, which would drop next_url's paging cursor:

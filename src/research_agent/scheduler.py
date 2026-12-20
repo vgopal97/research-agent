@@ -8,7 +8,7 @@ Nothing runs continuously (design doc): each tick does whatever is due and exits
   5. read and answer stakeholder email
   6. approve plans that waited past the topic's timeout
   7. run pending and approved drops, email them
-  8. budget alerts to the admin
+  8. budget alerts to the admin, and alerts for outside services that keep failing
 A lock file keeps two ticks from overlapping. Each step is guarded: one failing step is
 logged and the rest still run.
 """
@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Callable
 from zoneinfo import ZoneInfo
 
+from research_agent.health import apis
 from research_agent.state import schema as S
 from research_agent.state.config import WEEKDAYS, TopicConfig
 from research_agent.state.store import Store, utcnow
@@ -44,6 +45,10 @@ MOVE_MIN_ABS = 0.03                # ... and at least 3% (quiet stocks have tiny
 MOVE_WINDOW = 60                   # trading days of history for the std
 FRESH_DAYS = 5                     # only react to data this recent
 MAX_RETRIES = 2
+LOAD_SERVICE = {"NSE": "nse", "US": "massive"}
+DROP_ROLES = ("lead", "worker", "reviewer", "critic")
+SERVICE_ALERT_AFTER = 3            # failures in a row before the admin gets an email
+SERVICE_ALERT_EVERY = timedelta(hours=24)
 RETRY_BACKOFF = timedelta(minutes=30)
 SPIKE_FACTOR = 3.0
 SPIKE_MIN_USD = 1.0
@@ -89,6 +94,7 @@ def ist_day_start(now_utc: datetime) -> datetime:
 class TickReport:
     lines: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    steps: dict[str, dict] = field(default_factory=dict)   # step -> {ok, ms, error}; shown on the health page
 
     def add(self, msg: str) -> None:
         log.info("%s", msg)
@@ -96,12 +102,18 @@ class TickReport:
 
 
 def _guard(store: Store, rep: TickReport, step: str, fn: Callable[[], None]) -> None:
+    import time as _time
+
+    t0, n0 = _time.monotonic(), len(rep.lines)
     try:
         fn()
+        rep.steps[step] = {"ok": True, "ms": int((_time.monotonic() - t0) * 1000), "lines": rep.lines[n0:][-5:]}
     except Exception as e:  # noqa: BLE001 - a tick must keep going; the error is logged
         msg = f"{step}: {e.__class__.__name__}: {e}"
         log.exception("tick step failed: %s", step)
         rep.errors.append(msg)
+        rep.steps[step] = {"ok": False, "ms": int((_time.monotonic() - t0) * 1000), "error": msg[:1000],
+                           "lines": rep.lines[n0:][-5:]}
         store.log(None, "scheduler", "tick_error", msg[:2000])
 
 
@@ -126,6 +138,8 @@ def due_loads(store: Store, con, now_utc: datetime) -> list[tuple[str, date, dat
             continue
         if mkt == "US" and not os.environ.get("MASSIVE_API_KEY"):
             continue
+        if apis.blocked(LOAD_SERVICE[mkt]):
+            continue   # switched off (or over quota) on the health page
         last = store.last_log("data_load", f"{mkt} ")
         if last and now_utc - last < LOAD_RETRY_EVERY:
             continue
@@ -276,7 +290,8 @@ def _last_slot(store: Store, t: dict) -> datetime:
 def retriable(d: dict) -> bool:
     """Failures worth retrying: model or network errors. Budget stops and pauses are not."""
     err = d.get("error") or ""
-    return d["status"] == "failed" and not err.startswith("stopped at") and "budget" not in err.lower()
+    return (d["status"] == "failed" and not err.startswith("stopped at") and "budget" not in err.lower()
+            and "on the health page" not in err)   # a switched-off service: wait for the admin
 
 
 def request_retries(store: Store, now_utc: datetime, rep: TickReport) -> None:
@@ -472,15 +487,80 @@ def tick(store: Store, market_db: Path, *, now_utc: datetime | None = None, mode
                                                     for t, d in approve_timed_out(store, now)])
         if run and con is not None and models is not None:
             todo = runnable_drops(store)
+            held = llm_holds(models)
+            if todo and held:
+                rep.add(f"{len(todo)} drop(s) held: " + "; ".join(held))
+                todo = []
             if todo:
                 _guard(store, rep, "drops", lambda: run_and_mail(store, con, todo, models, mcfg, tr, out_dir,
                                                                   say=rep.add, providers=providers))
         _guard(store, rep, "alerts", lambda: send_alerts(store, utcnow() if now_utc is None else now,
                                                          mcfg, tr, rep))
+        _guard(store, rep, "service alerts", lambda: service_alerts(store, utcnow() if now_utc is None else now,
+                                                                    mcfg, tr, rep))
     finally:
         if con is not None:
             con.close()
+        apis.flush()
+        save_tick(store, now, rep)
     return rep
+
+
+def llm_holds(models: dict) -> list[str]:
+    """Why drops can't run now: a model provider they need is switched off or over quota."""
+    provs = sorted({models[r].provider for r in DROP_ROLES if r in models})
+    return [f"{apis.label(p)} is {why}" for p in provs if (why := apis.blocked(p))]
+
+
+def save_tick(store: Store, at: datetime, rep: TickReport) -> None:
+    """The last tick's step results, for the health page."""
+    from sqlalchemy import delete, insert
+
+    val = {"at": at.isoformat(), "finished": utcnow().isoformat(), "steps": rep.steps,
+           "errors": rep.errors[-20:], "lines": rep.lines[-40:]}
+    try:
+        with store.eng.begin() as c:
+            c.execute(delete(S.settings).where(S.settings.c.key == "health:last_tick"))
+            c.execute(insert(S.settings).values(key="health:last_tick", value=val, updated_at=utcnow()))
+    except Exception:  # noqa: BLE001 - never fail a tick over its own report
+        log.exception("could not save the tick report")
+
+
+def last_tick(store: Store) -> dict | None:
+    from sqlalchemy import select
+
+    with store.eng.connect() as c:
+        return c.execute(select(S.settings.c.value).where(S.settings.c.key == "health:last_tick")).scalar()
+
+
+def failing_services(store: Store, now_utc: datetime) -> list[dict]:
+    """Services that failed SERVICE_ALERT_AFTER+ times in a row recently and weren't alerted on lately."""
+    out = []
+    for svc, r in apis.services(store.eng).items():
+        if (r["consecutive_errors"] or 0) < SERVICE_ALERT_AFTER or not r["enabled"]:
+            continue
+        if not r["last_error_at"] or now_utc - r["last_error_at"] > timedelta(hours=2):
+            continue
+        a = r["alerted_at"]
+        if a and now_utc - a < SERVICE_ALERT_EVERY and not (r["last_ok_at"] and r["last_ok_at"] > a):
+            continue
+        out.append({"service": svc, **r})
+    return out
+
+
+def service_alerts(store: Store, now_utc: datetime, mcfg, tr, rep: TickReport) -> None:
+    from research_agent.mail import messages as M
+
+    for r in failing_services(store, now_utc):
+        msg = (f"{apis.label(r['service'])} has failed {r['consecutive_errors']} times in a row. "
+               f"Latest error: {r['last_error']}")
+        store.log(None, "scheduler", "service_alert", msg[:2000])
+        rep.add(f"alert: {msg}")
+        apis.configure(store.eng, r["service"], alerted_at=now_utc)
+        if mcfg and r["service"] != "mail_send":
+            tr.send(M.build(mcfg, to=mcfg.admin, subject=M.admin_subject(f"{apis.label(r['service'])} keeps failing"),
+                            text=msg + "\n\nDetails and logs are on the dashboard's Health page "
+                                       "(Health > APIs). You can switch the service off there."))
 
 
 def _poll_mail(store: Store, mcfg, tr, models: dict, providers, rep: TickReport) -> None:
@@ -488,6 +568,8 @@ def _poll_mail(store: Store, mcfg, tr, models: dict, providers, rep: TickReport)
     from research_agent.engine.llm import LLM
     from research_agent.mail.service import poll
 
+    if apis.blocked("mail_read"):
+        return
     gs = store.get_settings()
     res = poll(store, tr, mcfg, lambda tid: LLM(UsageBudget(store, tid, gs), models=models,
                                                   **({"providers": providers} if providers else {})))

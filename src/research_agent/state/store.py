@@ -66,6 +66,9 @@ class StockRef:
 class Store:
     def __init__(self, engine: Engine):
         self.eng = engine
+        from research_agent.health import apis   # outside-service counters go to this database
+
+        apis.bind(engine)
 
     # ---- settings ---------------------------------------------------------------------
     def get_settings(self) -> GlobalSettings:

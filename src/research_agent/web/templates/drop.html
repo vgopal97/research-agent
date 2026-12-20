@@ -5,6 +5,11 @@
 <h1>Drop {{ d.drop_id }} <span class="badge s-{{ d.status }}">{{ d.status }}</span></h1>
 <p class="muted small">Trigger: {{ d.trigger }} · requested {{ ist(d.requested_at) }} · started {{ ist(d.started_at) }} · finished {{ ist(d.finished_at) }} · ${{ "%.2f"|format(d.cost_usd or 0) }} · {{ "{:,}".format(d.tokens or 0) }} tokens</p>
 {% if d.error %}<div class="flash err">{{ d.error }}</div>{% endif %}
+<div class="card">
+  <h2>Steps</h2>
+  {% include "_timeline.html" with context %}
+  <p class="small" style="margin-bottom:0"><a href="/health/logs?source=traces&topic={{ t.topic_id }}&drop={{ d.drop_id }}">Model and tool calls for this drop</a> · <a href="/health/logs?source=tick.log&drop={{ d.drop_id }}">scheduler log lines</a></p>
+</div>
 {% if plan %}
 <div class="card">
   <h2>Plan</h2>

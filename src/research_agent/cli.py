@@ -130,7 +130,11 @@ def main(argv: list[str] | None = None) -> int:
     w.add_argument("--port", type=int, default=int(os.environ.get("RA_WEB_PORT", "8765")))
 
     a = p.parse_args(argv)
-    logging.basicConfig(level=logging.INFO if a.verbose else logging.WARNING, format="%(levelname)s %(message)s")
+    # Jobs write to data/logs/: give those lines a time and a source for the dashboard's log viewer.
+    fmt = ("%(levelname)s %(message)s" if sys.stderr.isatty()
+           else "%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.basicConfig(level=logging.INFO if a.verbose else logging.WARNING, format=fmt,
+                        datefmt="%Y-%m-%d %H:%M:%S")
     for noisy in ("httpx", "httpcore"):   # their request lines carry full URLs, API keys included
         logging.getLogger(noisy).setLevel(logging.WARNING)
 

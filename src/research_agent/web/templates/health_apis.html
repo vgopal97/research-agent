@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% block title %}APIs · Health{% endblock %}
+{% block body %}
+{% set here = "apis" %}
+<h1>Outside services</h1>
+{% include "_health_nav.html" %}
+<p class="muted small">Every call to an outside service is counted here, including retries and pages. "Today" is the UTC day ({{ day }}), which starts at 05:30 IST. Switching a service off stops new calls within 15 seconds: drops that need a switched-off model provider wait in the queue, and data the research can't fetch is recorded as a gap.</p>
+{% for kind, title, rows in groups %}
+<div class="card" style="padding:12px 0 4px">
+<h2 style="padding:0 20px">{{ title }}</h2>
+<table class="small svc">
+<tr><th>Service</th><th>On</th><th style="text-align:right">Today</th><th style="text-align:right">This month</th><th>Quota</th><th>Last success</th><th>Errors</th></tr>
+{% for r in rows %}
+<tr>
+<td><span class="dot lv-{{ r.level }}"></span><b>{{ r.label }}</b>
+  {% if r.used_by %}<div class="muted">used by {{ r.used_by|join(", ") }}</div>{% else %}<div class="muted">not used right now</div>{% endif %}
+  {% if r.key is false %}<div class="lv-text-warn">key not set in .env</div>{% endif %}
+  {% if r.note %}<div class="muted">{{ r.note }}</div>{% endif %}
+  {% if r.feed %}<div class="muted">feed status: {{ r.feed.status }} · <a href="/data">Data page</a></div>{% endif %}</td>
+<td>
+  <form method="post" action="/health/apis" class="inline"
+        {% if r.enabled and r.critical %}onsubmit="return confirm('Switching off {{ r.label }} stops {{ r.critical }}. Switch it off?')"{% endif %}>
+    <input type="hidden" name="service" value="{{ r.service }}">
+    {% if r.enabled %}<button class="btn" name="action" value="off">Switch off</button>
+    {% else %}<button class="btn primary" name="action" value="on">Switch on</button>{% endif %}
+  </form>
+  {% if r.blocked %}<div class="lv-text-warn">{{ r.blocked }}</div>{% endif %}
+</td>
+<td class="num">{{ "{:,}".format(r.today) }}{% if r.avg_ms is not none %}<div class="muted">avg {{ r.avg_ms }} ms</div>{% endif %}
+  {% if r.tokens_today %}<div class="muted">{{ "{:,}".format(r.tokens_today) }} tokens</div>{% endif %}</td>
+<td class="num">{{ "{:,}".format(r.month) }}{% if r.tokens_month %}<div class="muted">{{ "{:,}".format(r.tokens_month) }} tokens</div>{% endif %}</td>
+<td>
+  {% if r.quota_day %}<div>{{ r.today }} / {{ r.quota_day }} a day</div><div class="meter {{ 'over' if r.today >= r.quota_day }}"><span style="width:{{ [100, 100 * r.today / r.quota_day]|min }}%"></span></div>{% endif %}
+  {% if r.quota_month %}<div>{{ r.month }} / {{ r.quota_month }} a month</div><div class="meter {{ 'over' if r.month >= r.quota_month }}"><span style="width:{{ [100, 100 * r.month / r.quota_month]|min }}%"></span></div>{% endif %}
+  <details><summary>{{ "Change" if r.quota_day or r.quota_month else "Set a quota" }}</summary>
+  <form method="post" action="/health/apis">
+    <input type="hidden" name="service" value="{{ r.service }}"><input type="hidden" name="action" value="quota">
+    <label>Requests a day</label><input type="number" min="0" name="quota_day" value="{{ r.quota_day or '' }}">
+    <label>Requests a month</label><input type="number" min="0" name="quota_month" value="{{ r.quota_month or '' }}">
+    <label class="check"><input type="checkbox" name="pause_on_quota" {{ "checked" if r.pause_on_quota }}> Pause when a quota is hit</label>
+    <button class="btn">Save</button>
+  </form></details>
+</td>
+<td>{{ ist(r.last_ok_at) }}</td>
+<td>{% if r.errors_today %}<span class="lv-text-bad">{{ r.errors_today }} today</span>{% endif %}
+  {% if r.consecutive_errors %}<div class="lv-text-bad">{{ r.consecutive_errors }} in a row</div>{% endif %}
+  {% if r.last_error %}<div class="muted">{{ ist(r.last_error_at) }}: {{ r.last_error|truncate(200) }}</div>
+  <a href="/health/logs?source=tick.log&service={{ r.service|urlencode }}&level=warning">logs</a>{% else %}—{% endif %}</td>
+</tr>
+{% endfor %}
+</table>
+</div>
+{% endfor %}
+{% endblock %}

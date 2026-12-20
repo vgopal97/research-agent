@@ -21,6 +21,7 @@ from research_agent.dataagent import spec as S
 from research_agent.dataagent.agent import DataAgent, _hosts, repair_prompt, request_prompt
 from research_agent.engine.budget import BudgetStop
 from research_agent.engine.llm import LLMError
+from research_agent.health import apis
 from research_agent.state import schema as SS
 from research_agent.state.store import StateError, Store, utcnow
 
@@ -272,7 +273,15 @@ def run_due_feeds(store: Store, market_db: Path, now: datetime, make_llm: Callab
                 notes.add(f"feed {f['name']} is approved but waits for its key: add {missing}=... to .env",
                           tell_admin=True)
             continue
-        ok, msg = run_feed(store, market_db, f)
+        why = apis.blocked(apis.FEED_PREFIX + f["name"])
+        if why:
+            notes.add(f"feed {f['name']} skipped: {why} on the health page")
+            continue
+        try:
+            ok, msg = run_feed(store, market_db, f)
+        except apis.ServiceDisabled as e:
+            notes.add(f"feed {f['name']} stopped: {e}")
+            continue
         if ok:
             notes.add(f"feed {f['name']}: {msg}")
             continue
