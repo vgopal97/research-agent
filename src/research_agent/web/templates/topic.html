@@ -9,7 +9,8 @@
   </div>
   <div class="actions">
     {% if t.status == "active" %}
-    <form class="inline" method="post" action="/topics/{{ t.topic_id }}/drops"><button class="btn primary" title="Runs a research round now and sends it, whatever the readiness rules say">Run drop now</button></form>
+    <form class="inline" method="post" action="/topics/{{ t.topic_id }}/research"><button class="btn primary" title="Runs a research round now; it is sent only if the readiness rules say the research is ready">Research now</button></form>
+    <form class="inline" method="post" action="/topics/{{ t.topic_id }}/drops"><button class="btn" title="Runs a research round now and sends it, whatever the readiness rules say">Run drop now</button></form>
     {% endif %}
     {% for a in actions if a not in ("archive", "close") %}
     <form class="inline" method="post" action="/topics/{{ t.topic_id }}/action/{{ a }}"><button class="btn">{{ labels[a] }}</button></form>

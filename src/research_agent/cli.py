@@ -74,8 +74,9 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("query")
     sub.add_parser("check", help="run data quality checks")
     dr = sub.add_parser("drop", help="run research drops (models per role: RA_LEAD_MODEL, RA_WORKER_MODEL, ...)")
-    dr.add_argument("action", choices=["run", "run-pending"],
-                    help="run: one topic's pending drop (requests one if none); run-pending: all active topics")
+    dr.add_argument("action", choices=["run", "research", "run-pending"],
+                    help="run: one topic's drop now, always sent (requests one if none); research: one research "
+                         "round now, sent only if the readiness rules say so; run-pending: all active topics")
     dr.add_argument("--topic", type=int, help="topic id (for run)")
     dr.add_argument("--state-db", help="topic state database (default: $RA_STATE_DB or data/state.sqlite)")
     dr.add_argument("--out", type=Path, default=Path("data/drops"), help="folder for the rendered HTML")
@@ -445,13 +446,14 @@ def _drop(a) -> int:
         print(f"no market database at {a.db}", file=sys.stderr)
         return 2
     todo: list[tuple[int, int]] = []
-    if a.action == "run":
+    if a.action in ("run", "research"):
         if a.topic is None:
-            print("--topic is required for `ra drop run`", file=sys.stderr)
+            print(f"--topic is required for `ra drop {a.action}`", file=sys.stderr)
             return 2
         open_ = [d for d in store.drops(a.topic) if d["status"] in ("pending", "approved")]
+        trigger = "admin" if a.action == "run" else "research"
         try:
-            did = open_[-1]["drop_id"] if open_ else store.request_drop(a.topic, trigger="admin", actor="cli")
+            did = open_[-1]["drop_id"] if open_ else store.request_drop(a.topic, trigger=trigger, actor="cli")
         except StateError as e:
             print(f"error: {e}", file=sys.stderr)
             return 1

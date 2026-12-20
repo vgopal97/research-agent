@@ -290,6 +290,16 @@ def create_app(store: Store, password: str, market_db: str | Path | None = None)
         return back(f"/topics/{tid}", msg=f"Drop {did} queued. It runs when the scheduler next picks it up, "
                                           "and is sent whatever the readiness rules say.")
 
+    @app.post("/topics/{tid}/research")
+    def research_now(tid: int, _=Depends(admin)):
+        topic_or_404(tid)
+        try:
+            did = store.request_drop(tid, trigger="research")
+        except StateError as e:
+            return back(f"/topics/{tid}", err=str(e))
+        return back(f"/topics/{tid}", msg=f"Research round {did} queued for the next scheduler tick. It is sent "
+                                          "as a drop only if the readiness rules say the research is ready.")
+
     @app.post("/topics/{tid}/drops/{did}/cancel")
     def cancel_drop(tid: int, did: int, _=Depends(admin)):
         try:

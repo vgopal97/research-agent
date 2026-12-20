@@ -322,3 +322,18 @@ def test_dashboard_shows_wakeups_and_new_rules(store, market_db, tmp_path):
     assert "when ready" in page and "Rounds held back" in page
     form = c.get(f"/topics/{tid}/edit", auth=("admin", "pw")).text
     assert 'name="confidence_move_pts"' in form and 'name="max_wakeups"' in form
+
+
+def test_research_now_button_runs_a_round_readiness_decides(store, market_db):
+    from fastapi.testclient import TestClient
+
+    from research_agent.web.app import create_app
+
+    tid = make_topic(store, market_db)
+    c = TestClient(create_app(store, "pw", market_db=market_db), follow_redirects=False)
+    assert "Research now" in c.get(f"/topics/{tid}", auth=("admin", "pw")).text
+    r = c.post(f"/topics/{tid}/research", auth=("admin", "pw"))
+    assert r.status_code in (302, 303)
+    [d] = store.drops(tid)
+    assert d["trigger"] == "research" and d["status"] == "pending"
+    assert not decide(trigger="research").send          # not forced, unlike "admin" (Run drop now)

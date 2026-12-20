@@ -164,7 +164,9 @@ or 30%-, or a stakeholder question was covered; never within `min_days_between_d
 last drop (a wake-up is booked for when the gap ends); a short "nothing changed yet" drop after
 `max_silent_days`; the first drop once every hypothesis is tested, or after
 `first_drop_max_days`. Untraced numbers or an unanswered major critic objection hold a drop
-back too, unless the admin asked or a limit forces it. Run drop now always sends.
+back too, unless the admin asked or a limit forces it. Run drop now always sends; **Research
+now** (dashboard) or `ra drop research --topic N` runs a round right away and lets these rules
+decide whether it is sent.
 
 ## Research drops
 
