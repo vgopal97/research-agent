@@ -35,6 +35,50 @@ def admin_subject(text: str, reply_needed: bool = False) -> str:
     return f"{ADMIN} {REPLY_NEEDED + ' ' if reply_needed else ''}{text}"
 
 
+# ---- "how to reply" footers: every email that can be answered says what an answer can be ----------
+
+_BOX = ('<div style="max-width:680px;margin:16px auto 0;padding:14px 24px;border-top:1px solid #e7e5e4;'
+        'font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;font-size:13px;line-height:1.5;color:#57534e;">')
+
+
+def reply_help_html(title: str, items: list[str], notes: list[str] = ()) -> str:
+    """A small boxed section for the end of an HTML email. Items and notes are trusted HTML."""
+    lis = "".join(f'<li style="margin:0 0 4px;">{i}</li>' for i in items)
+    ps = "".join(f'<p style="margin:6px 0 0;font-size:12px;color:#78716c;">{n}</p>' for n in notes)
+    return (f'{_BOX}<p style="margin:0 0 6px;font-weight:600;color:#44403c;">{title}</p>'
+            f'<ul style="margin:0;padding-left:18px;">{lis}</ul>{ps}</div>')
+
+
+def reply_help_text(title: str, items: list[str], notes: list[str] = ()) -> list[str]:
+    """The same section as plain-text lines."""
+    out = ["", "----", title] + [f"  - {i}" for i in items]
+    return out + ([""] + list(notes) if notes else [])
+
+
+def add_footer(html: str, footer: str) -> str:
+    """Put a footer just before </body>, or at the end when there is no body tag."""
+    i = html.lower().rfind("</body>")
+    return html + footer if i < 0 else html[:i] + footer + html[i:]
+
+
+STAKEHOLDER_HELP = reply_help_html(
+    "How to reply to this email",
+    ["<b>Ask a question</b> about this research, for example <i>\"Why did the stock fall after results?\"</i> "
+     "You get an answer by email, built only from the research done so far.",
+     "<b>Suggest what to look at next</b>, for example <i>\"Compare margins with the nearest competitor.\"</i> "
+     "If the research doesn't cover it yet, it goes on the list for the next drop.",
+     "<b>Reply \"unsubscribe\"</b> to stop these emails, or \"subscribe\" later to rejoin."],
+    ["Use Reply on this email rather than writing a new one, so your message reaches this topic. Plain words "
+     "are fine; one or two questions per email works best. Replies are read about every 15 minutes.",
+     "This is educational research: questions asking whether to buy or sell, or for price targets, or about "
+     "other topics, get a short note instead of an answer."])
+
+ANSWER_HELP = reply_help_text(
+    "How to reply",
+    ["Reply with a follow-up question, or something you'd like the next drop to look at.",
+     "Reply \"unsubscribe\" to stop emails on this topic."])
+
+
 def build(cfg: MailConfig, *, to: str, subject: str, text: str, html: str | None = None, reply_tag: str | None = None,
           in_reply_to: str | None = None, references: str | None = None, auto: str = "auto-generated") -> EmailMessage:
     """One recipient per message, always: no stakeholder ever sees another's address."""

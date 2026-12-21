@@ -82,15 +82,21 @@ def send_drop(store: Store, tr: Transport, cfg: MailConfig, topic_id: int, drop_
         if n_done > 1 and not got_before:
             html = html.replace(
                 '<div style="max-width:680px', catch_up_html(store, topic_id) + '<div style="max-width:680px', 1)
-        html = html.replace("</body>", f'<p style="font-size:11px;color:#a8a29e;text-align:center;">Reply to this '
-                                       f'email with questions. Reply "unsubscribe" to stop these emails.</p></body>')
+        html = M.add_footer(html, M.STAKEHOLDER_HELP)
         msg = M.build(cfg, to=to, subject=subject, text=M.html_to_text(html), html=html,
                       reply_tag=f"s{sess['token']}")
         _send(store, tr, msg, kind="drop", topic_id=topic_id, session_id=sess["session_id"], drop_id=drop_id)
         sent.append(to)
+    admin_html = M.add_footer(d["email_html"], M.reply_help_html(
+        "About this copy",
+        [f"This is your admin copy, with admin notes. {len(sent)} stakeholder(s) got the report without the notes, "
+         "plus instructions for replying with questions.",
+         "Replies to this copy are not read. To ask questions yourself, add your own email as a stakeholder on the "
+         f'topic. To manage the topic, open the dashboard: <a href="{htmlmod.escape(dashboard_url())}">'
+         f"{htmlmod.escape(dashboard_url())}</a>"]))
     admin_msg = M.build(cfg, to=cfg.admin, subject=M.admin_subject(
                             f"Report with admin notes: {t['title']} · drop {drop_id}: {d['summary'] or 'update'}"),
-                        text=M.html_to_text(d["email_html"]), html=d["email_html"])
+                        text=M.html_to_text(admin_html), html=admin_html)
     _send(store, tr, admin_msg, kind="drop_admin", topic_id=topic_id, drop_id=drop_id)
     store.log(topic_id, "mailer", "drop_sent", f"drop {drop_id} sent to {len(sent)} stakeholder(s)")
     return {"sent": sent, "skipped": skipped}
@@ -111,6 +117,15 @@ def send_plan(store: Store, tr: Transport, cfg: MailConfig, topic_id: int, drop_
                   f"   Disproved if: {h['disproof']}", ""]
     lines += ["Reply OK to approve, NO to cancel this drop, or reply with comments: the lead applies them "
               "and the drop goes ahead.", f"With no reply within {hours} hours, the drop goes ahead as planned."]
+    lines += M.reply_help_text("How to reply (the first word of your reply decides)", [
+        "OK (or yes, approve, go ahead): the drop runs as planned.",
+        "OK followed by comments, for example \"OK, skip H3 and look at margins instead\": approved, and the "
+        "lead applies your comments before the workers start.",
+        "NO (or cancel, stop): this drop is cancelled.",
+        "Comments without OK or NO count as approval with comments.",
+        f"No reply within {hours} hours: the drop goes ahead as planned."],
+        ["Use Reply on this email so it reaches the agent; replies are read about every 15 minutes. "
+         f"You can also approve on the dashboard: {dashboard_url()}"])
     msg = M.build(cfg, to=cfg.admin, subject=M.admin_subject(f"Approve plan: {t['title']} (drop {drop_id})", reply_needed=True), text="\n".join(lines),
                   reply_tag=f"p{drop_id}")
     _send(store, tr, msg, kind="plan", topic_id=topic_id, drop_id=drop_id)
@@ -167,6 +182,11 @@ def send_feed_approval(store: Store, tr: Transport, cfg: MailConfig, feed_id: in
               "Nothing is bought or signed up for automatically."]
     if not missing and sp.get("api_key_env"):
         lines[-1] += f" ({sp['api_key_env']} is already set.)"
+    lines += M.reply_help_text("How to reply (the first word of your reply decides)", [
+        "OK (or yes, approve): the source is added.",
+        "NO (or reject): the source is not added.",
+        "Anything else changes nothing, and you get a reminder of these options."],
+        ["Use Reply on this email so it reaches the agent; replies are read about every 15 minutes."])
     msg = M.build(cfg, to=cfg.admin, subject=M.admin_subject(f"Approve data source: {src['name']} for {sp['title']}",
                                                  reply_needed=True)[:180],
                   text="\n".join(lines), reply_tag=f"f{feed_id}")
@@ -347,6 +367,7 @@ def handle(store: Store, tr: Transport, cfg: MailConfig, raw: bytes, make_llm: C
     text = out["reply"]
     if out["evidence_ids"]:
         text += "\n\nSources: " + ", ".join(f"E{i}" for i in out["evidence_ids"]) + " (stored research outputs)"
+    text += "\n" + "\n".join(M.ANSWER_HELP)
     _reply(store, tr, cfg, m, text, kind="reply", topic_id=tid, session=sess, tag=f"s{sess['token']}")
     status = {"answer": "answered", "gap": "backlogged", "out_of_scope": "out_of_scope"}[out["category"]]
     return done(status, ", ".join(out.get("untraced", [])) and f"untraced numbers: {out['untraced']}")
