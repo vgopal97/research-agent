@@ -258,6 +258,11 @@ def _web(a) -> int:
 
 
 def _tick(a) -> int:
+    from research_agent.service import clock_synced
+
+    if not clock_synced():
+        print("clock not synced yet (just booted?); skipping this tick, the next one runs in a few minutes")
+        return 0
     from research_agent.engine.llm import models_from_env
     from research_agent.mail.config import MailConfigError
     from research_agent.scheduler import TickLock, TickLocked, tick
@@ -292,6 +297,11 @@ def _tick(a) -> int:
 
 
 def _maintain(a) -> int:
+    from research_agent.service import clock_synced
+
+    if not clock_synced():
+        print("clock not synced yet (just booted?); skipping, the next run is in an hour")
+        return 0
     from research_agent.mail.config import MailConfigError
     from research_agent.maintain import maintain
     from research_agent.state.store import DEFAULT_STATE_DB, Store, make_engine

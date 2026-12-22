@@ -234,6 +234,22 @@ def status(js: list[Job]) -> list[str]:
     return out
 
 
+# ---- clock ------------------------------------------------------------------------------
+def clock_synced() -> bool:
+    """False only when systemd says the clock is not NTP-synced yet. A Raspberry Pi has no
+    battery-backed clock: right after boot it guesses the time until it reaches the internet,
+    and a tick then would judge load windows and drop slots by the wrong time. Machines without
+    timedatectl (a Mac, containers) count as synced."""
+    if not sys.platform.startswith("linux") or not shutil.which("timedatectl"):
+        return True
+    try:
+        r = subprocess.run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
+                           capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    return r.returncode != 0 or r.stdout.strip() != "no"
+
+
 # ---- dashboard address -----------------------------------------------------------------
 def lan_ip() -> str | None:
     """This machine's address on the local network (the WiFi/Ethernet IP). Sends no packets."""
