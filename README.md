@@ -220,7 +220,7 @@ Code, not the prompt, enforces the rules:
 - **Limits.** Searches per round (topic setting, default 8 shared by all workers, 4 per worker; 0
   turns web access off), pages per round (20) and search fees per day ($1) on Settings. Fees, about
   $10 per 1,000 searches, also count in the drop's cost and so in every other budget. "Web search"
-  and "Web pages" have their own switch and quota on Health > APIs, and each search shows in Telemetry.
+  and "Web pages" have their own switch and quota on Health > APIs.
 - **Cache.** The same search or page within 24 hours is free (PDFs from official sites: 30 days).
 - **Block list.** Economic Times and Mint always (their terms), plus your own on Settings. Redirects
   are checked hop by hop, and only public addresses are opened.
