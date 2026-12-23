@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% block title %}Telemetry · Health{% endblock %}
+{% block body %}
+{% set here = "telemetry" %}
+<h1>Telemetry</h1>
+{% include "_health_nav.html" %}
+<form method="get" action="/health/telemetry" class="card">
+  <div class="row">
+    <div><label>Service</label><select name="service"><option value="">All</option>
+      {% for s in services %}<option value="{{ s }}" {{ "selected" if s == f.service }}>{{ label(s) }}</option>{% endfor %}</select></div>
+    <div><label>Period</label><select name="hours">{% for h, t in ((1, "Last hour"), (6, "Last 6 hours"), (24, "Last 24 hours"), (168, "Last 7 days"), (720, "Last 30 days")) %}<option value="{{ h }}" {{ "selected" if h == f.hours }}>{{ t }}</option>{% endfor %}</select></div>
+    <div><label>Endpoint or error contains</label><input type="text" name="q" value="{{ f.q }}"></div>
+    <div><label>&nbsp;</label><label class="check"><input type="checkbox" name="errors" value="1" {{ "checked" if f.errors }}> Failed only</label></div>
+  </div>
+  <p style="margin-bottom:0"><button class="btn primary">Show</button></p>
+</form>
+
+<div class="card">
+  <h2>Requests {{ "per day" if f.hours > 48 else "per hour" }}{% if f.service %} · {{ label(f.service) }}{% endif %}</h2>
+  <div class="legend"><span><i style="background:var(--accent)"></i>succeeded</span><span><i style="background:var(--bad)"></i>failed</span></div>
+  <div class="chart" role="img" aria-label="Requests over time, succeeded and failed">
+    {% for b in buckets %}<div class="col" title="{{ ist(b.t, '%d %b %H:%M' if f.hours <= 48 else '%d %b') }}: {{ b.requests }} requests, {{ b.errors }} failed">
+      {% if b.requests - b.errors %}<div class="ok" style="height:{{ '%.1f'|format(b.h_ok) }}%"></div>{% endif %}
+      {% if b.errors %}<div class="err" style="height:{{ '%.1f'|format([b.h_err, 2]|max) }}%"></div>{% endif %}</div>{% endfor %}
+  </div>
+  {% if buckets %}<div class="axis"><span>{{ ist(buckets[0].t, "%d %b %H:%M") }}</span><span>{{ ist(buckets[-1].t, "%d %b %H:%M") }}</span></div>{% endif %}
+  <details style="margin-top:8px"><summary>As a table</summary>
+  <table class="small"><tr><th>From</th><th class="num">Requests</th><th class="num">Failed</th></tr>
+  {% for b in buckets if b.requests %}<tr><td>{{ ist(b.t) }}</td><td class="num">{{ b.requests }}</td><td class="num">{{ b.errors }}</td></tr>{% endfor %}</table></details>
+</div>
+
+<div class="card" style="padding:12px 0 4px">
+  <h2 style="padding:0 20px">By service</h2>
+  {% if stats %}
+  <table class="small"><tr><th>Service</th><th class="num">Requests</th><th class="num">Failed</th><th class="num">Error rate</th><th class="num">Limited (402/429)</th><th class="num">p50</th><th class="num">p95</th><th class="num">Received</th><th class="num">Tokens</th><th class="num">Model cost</th></tr>
+  {% for st in stats %}<tr>
+    <td><a href="/health/telemetry?service={{ st.service|urlencode }}&hours={{ f.hours }}">{{ label(st.service) }}</a></td>
+    <td class="num">{{ "{:,}".format(st.requests) }}</td><td class="num">{{ st.errors }}</td>
+    <td class="num {{ 'lv-text-bad' if st.errors and st.errors / st.requests > 0.1 }}">{{ "%.1f"|format(100 * st.errors / st.requests) }}%</td>
+    <td class="num">{{ st.limited }}</td>
+    <td class="num">{{ st.p50 }} ms</td><td class="num">{{ st.p95 }} ms</td>
+    <td class="num">{{ "%.1f MB"|format(st.bytes_in / 1e6) if st.bytes_in >= 1e5 else ("%.0f KB"|format(st.bytes_in / 1e3) if st.bytes_in else "—") }}</td>
+    <td class="num">{{ "{:,}".format(st.tokens) if st.tokens else "—" }}</td><td class="num">{{ "$%.2f"|format(st.cost) if st.cost else "—" }}</td></tr>{% endfor %}
+  </table>
+  {% else %}<p class="empty" style="padding:0 20px">No calls in this period.</p>{% endif %}
+</div>
+
+<div class="card" style="padding:12px 0 4px">
+  <h2 style="padding:0 20px">Requests and responses <span class="muted small">(newest first, up to 300; URLs without their query, keys masked)</span></h2>
+  {% if calls %}
+  <table class="small"><tr><th>When</th><th>Service</th><th>Request</th><th>Response</th><th class="num">Time</th><th>Detail</th></tr>
+  {% for c in calls %}{% set i = c.info or {} %}<tr>
+    <td style="white-space:nowrap">{{ ist(c.at, "%d %b %H:%M:%S") }}</td>
+    <td>{{ label(c.service) }}</td>
+    <td style="word-break:break-all">{{ c.method or "" }} {{ c.endpoint or "" }}{% if c.bytes_out %} <span class="muted">({{ c.bytes_out }} B)</span>{% endif %}</td>
+    <td>{% if c.ok %}<span class="lv-text-ok">{{ c.status or "ok" }}</span>{% else %}<span class="lv-text-bad">{{ c.status or "failed" }}</span>{% endif %}
+      {% if c.bytes_in %}<span class="muted">{{ "%.0f KB"|format(c.bytes_in / 1e3) if c.bytes_in >= 1000 else c.bytes_in ~ " B" }}</span>{% endif %}</td>
+    <td class="num">{{ c.ms }} ms</td>
+    <td style="word-break:break-word">
+      {% if i.model %}{{ i.role or "" }} · {{ i.answered_by or i.model }}{% if i.tokens %} · {{ "{:,}".format(i.tokens) }} tokens ({{ i.input }} in, {{ i.output }} out) · ${{ "%.4f"|format(i.cost or 0) }} · {{ i.stop }}{% endif %}
+        {% if i.topic_id %} · <a href="/topics/{{ i.topic_id }}">topic {{ i.topic_id }}</a>{% endif %}{% if i.drop_id %} drop {{ i.drop_id }}{% endif %}
+        {% if i.fallback_from %}<div class="lv-text-warn">fell back from {{ i.fallback_from }}</div>{% endif %}{% endif %}
+      {% if c.error %}<div class="lv-text-bad">{{ c.error }}</div>{% endif %}
+      {% if i.response %}<pre class="snip">{{ i.response }}</pre>{% endif %}</td>
+  </tr>{% endfor %}</table>
+  {% else %}<p class="empty" style="padding:0 20px">No requests match.</p>{% endif %}
+</div>
+{% endblock %}

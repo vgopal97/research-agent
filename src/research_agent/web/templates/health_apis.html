@@ -4,48 +4,72 @@
 {% set here = "apis" %}
 <h1>Outside services</h1>
 {% include "_health_nav.html" %}
-<p class="muted small">Every call to an outside service is counted here, including retries and pages. "Today" is the UTC day ({{ day }}), which starts at 05:30 IST. Switching a service off stops new calls within 15 seconds: drops that need a switched-off model provider wait in the queue, and data the research can't fetch is recorded as a gap.</p>
+<p class="muted small">Every call to an outside service is counted here, including retries and pages. "Today" is the UTC day ({{ day }}), which starts at 05:30 IST. A switch takes effect within 15 seconds. "When the limit is reached" covers your own quota and the provider's own limits (a model provider's rate-limit or quota error, or HTTP 402 from a paid API). Every request and response is on the <a href="/health/telemetry">Telemetry</a> page.</p>
 {% for kind, title, rows in groups %}
 <div class="card" style="padding:12px 0 4px">
 <h2 style="padding:0 20px">{{ title }}</h2>
 <table class="small svc">
-<tr><th>Service</th><th>On</th><th style="text-align:right">Today</th><th style="text-align:right">This month</th><th>Quota</th><th>Last success</th><th>Errors</th></tr>
-{% for r in rows %}
+<tr><th>Service</th><th>On</th><th style="text-align:right">Today</th><th style="text-align:right">This month</th><th>Plan</th><th>When the limit is reached</th><th>Health</th></tr>
+{% for r in rows %}{% set p = r.plan %}
 <tr>
 <td><span class="dot lv-{{ r.level }}"></span><b>{{ r.label }}</b>
   {% if r.used_by %}<div class="muted">used by {{ r.used_by|join(", ") }}</div>{% else %}<div class="muted">not used right now</div>{% endif %}
   {% if r.key is false %}<div class="lv-text-warn">key not set in .env</div>{% endif %}
   {% if r.note %}<div class="muted">{{ r.note }}</div>{% endif %}
-  {% if r.feed %}<div class="muted">feed status: {{ r.feed.status }} · <a href="/data">Data page</a></div>{% endif %}</td>
+  {% if r.feed %}<div class="muted">feed status: {{ r.feed.status }} · <a href="/data">Data page</a></div>{% endif %}
+  <a href="/health/telemetry?service={{ r.service|urlencode }}">requests and responses</a></td>
 <td>
-  <form method="post" action="/health/apis" class="inline"
+  <form method="post" action="/health/apis"
         {% if r.enabled and r.critical %}onsubmit="return confirm('Switching off {{ r.label }} stops {{ r.critical }}. Switch it off?')"{% endif %}>
-    <input type="hidden" name="service" value="{{ r.service }}">
-    {% if r.enabled %}<button class="btn" name="action" value="off">Switch off</button>
-    {% else %}<button class="btn primary" name="action" value="on">Switch on</button>{% endif %}
+    <input type="hidden" name="service" value="{{ r.service }}"><input type="hidden" name="action" value="{{ 'off' if r.enabled else 'on' }}">
+    <button class="switch" role="switch" aria-checked="{{ 'true' if r.enabled else 'false' }}" aria-label="{{ r.label }}" title="{{ 'Switch off' if r.enabled else 'Switch on' }}"><span class="track"></span>{{ "On" if r.enabled else "Off" }}</button>
   </form>
   {% if r.blocked %}<div class="lv-text-warn">{{ r.blocked }}</div>{% endif %}
 </td>
 <td class="num">{{ "{:,}".format(r.today) }}{% if r.avg_ms is not none %}<div class="muted">avg {{ r.avg_ms }} ms</div>{% endif %}
-  {% if r.tokens_today %}<div class="muted">{{ "{:,}".format(r.tokens_today) }} tokens</div>{% endif %}</td>
-<td class="num">{{ "{:,}".format(r.month) }}{% if r.tokens_month %}<div class="muted">{{ "{:,}".format(r.tokens_month) }} tokens</div>{% endif %}</td>
-<td>
-  {% if r.quota_day %}<div>{{ r.today }} / {{ r.quota_day }} a day</div><div class="meter {{ 'over' if r.today >= r.quota_day }}"><span style="width:{{ [100, 100 * r.today / r.quota_day]|min }}%"></span></div>{% endif %}
-  {% if r.quota_month %}<div>{{ r.month }} / {{ r.quota_month }} a month</div><div class="meter {{ 'over' if r.month >= r.quota_month }}"><span style="width:{{ [100, 100 * r.month / r.quota_month]|min }}%"></span></div>{% endif %}
-  <details><summary>{{ "Change" if r.quota_day or r.quota_month else "Set a quota" }}</summary>
+  {% if r.tokens_today %}<div class="muted">{{ "{:,}".format(r.tokens_today) }} tokens</div>{% endif %}
+  {% if r.quota_day %}<div>of {{ "{:,}".format(r.quota_day) }}</div><div class="meter {{ 'over' if r.today >= r.quota_day }}"><span style="width:{{ [100, 100 * r.today / r.quota_day]|min }}%"></span></div>{% endif %}</td>
+<td class="num">{{ "{:,}".format(r.month) }}{% if r.tokens_month %}<div class="muted">{{ "{:,}".format(r.tokens_month) }} tokens</div>{% endif %}
+  {% if r.quota_month %}<div>of {{ "{:,}".format(r.quota_month) }}</div><div class="meter {{ 'over' if r.month >= r.quota_month }}"><span style="width:{{ [100, 100 * r.month / r.quota_month]|min }}%"></span></div>{% endif %}</td>
+<td>{% if p.plan %}<b>{{ p.plan }}</b>{% else %}<span class="muted">not set</span>{% endif %}
+  {% if p.cost_usd_month is not none %}<div>{{ "free" if p.cost_usd_month == 0 else "$%.2f a month"|format(p.cost_usd_month) }}</div>{% endif %}
+  {% if p.limits %}<div class="muted">{{ p.limits }}</div>{% endif %}
+  {% if p.resets %}<div class="muted">resets: {{ p.resets }}</div>{% endif %}
+  {% if p.notes %}<div class="muted">{{ p.notes }}</div>{% endif %}
+  {% if p.billing_url %}<a href="{{ p.billing_url }}" rel="noreferrer" target="_blank">billing page</a>{% endif %}
+  {% if p.defaulted and p.plan %}<div class="muted"><i>our best guess; edit if wrong</i></div>{% endif %}</td>
+<td>{{ r.on_limit_text }}
+  {% if r.quota_day or r.quota_month %}<div class="muted">your quota: {{ r.quota_day or "—" }} a day, {{ r.quota_month or "—" }} a month</div>{% endif %}
+  {% if p.limited_until %}<div class="lv-text-warn">provider limit hit: {{ p.limited_reason }} (until {{ ist(p.limited_until, "%H:%M") }})</div>
+    <form method="post" action="/health/apis" class="inline"><input type="hidden" name="service" value="{{ r.service }}"><button class="btn" name="action" value="clear_limit">Clear</button></form>{% endif %}
+  <details><summary>Edit plan and limits</summary>
   <form method="post" action="/health/apis">
-    <input type="hidden" name="service" value="{{ r.service }}"><input type="hidden" name="action" value="quota">
-    <label>Requests a day</label><input type="number" min="0" name="quota_day" value="{{ r.quota_day or '' }}">
-    <label>Requests a month</label><input type="number" min="0" name="quota_month" value="{{ r.quota_month or '' }}">
-    <label class="check"><input type="checkbox" name="pause_on_quota" {{ "checked" if r.pause_on_quota }}> Pause when a quota is hit</label>
-    <button class="btn">Save</button>
+    <input type="hidden" name="service" value="{{ r.service }}"><input type="hidden" name="action" value="plan">
+    <label>Plan or subscription</label><input type="text" name="plan" value="{{ p.plan or '' }}" placeholder="e.g. Reporter">
+    <label>Cost a month (USD)</label><input type="number" step="0.01" min="0" name="cost_usd_month" value="{{ p.cost_usd_month if p.cost_usd_month is not none else '' }}">
+    <label>Limits</label><input type="text" name="limits" value="{{ p.limits or '' }}" placeholder="e.g. 500 points a day">
+    <label>Resets</label><input type="text" name="resets" value="{{ p.resets or '' }}" placeholder="e.g. 05:30 IST daily">
+    <label>Billing page (https)</label><input type="text" name="billing_url" value="{{ p.billing_url or '' }}">
+    <label>Notes</label><input type="text" name="notes" value="{{ p.notes or '' }}">
+    <label>Your quota: requests a day</label><input type="number" min="0" name="quota_day" value="{{ r.quota_day or '' }}">
+    <label>Your quota: requests a month</label><input type="number" min="0" name="quota_month" value="{{ r.quota_month or '' }}">
+    <label>When the limit is reached</label>
+    <select name="on_limit">
+      <option value="continue" {{ "selected" if p.on_limit == "continue" }}>Keep calling (count only)</option>
+      <option value="stop" {{ "selected" if p.on_limit == "stop" }}>Stop calling until it resets</option>
+      {% if r.can_fallback %}<option value="fallback" {{ "selected" if p.on_limit == "fallback" }}>Switch to another model provider</option>{% endif %}
+    </select>
+    {% if r.can_fallback %}<label>Fallback (provider:model)</label><input type="text" name="fallback" value="{{ p.fallback or '' }}" placeholder="anthropic:claude-sonnet-5-5">
+    <div class="hint">Used while this provider is switched off or at a limit.</div>
+    {% else %}<div class="hint">No alternative source for this one: it can stop or keep going.</div>{% endif %}
+    <p><button class="btn primary">Save</button></p>
   </form></details>
 </td>
-<td>{{ ist(r.last_ok_at) }}</td>
-<td>{% if r.errors_today %}<span class="lv-text-bad">{{ r.errors_today }} today</span>{% endif %}
+<td>{% if r.errors_today %}<span class="lv-text-bad">{{ r.errors_today }} failed today</span>{% endif %}
   {% if r.consecutive_errors %}<div class="lv-text-bad">{{ r.consecutive_errors }} in a row</div>{% endif %}
-  {% if r.last_error %}<div class="muted">{{ ist(r.last_error_at) }}: {{ r.last_error|truncate(200) }}</div>
-  <a href="/health/logs?source=tick.log&service={{ r.service|urlencode }}&level=warning">logs</a>{% else %}—{% endif %}</td>
+  <div class="muted">last ok {{ ist(r.last_ok_at, "%d %b %H:%M") if r.last_ok_at else "—" }}</div>
+  {% if r.last_error %}<div class="muted">{{ ist(r.last_error_at, "%d %b %H:%M") }}: {{ r.last_error|truncate(160) }}</div>
+  <a href="/health/telemetry?service={{ r.service|urlencode }}&errors=1">failed requests</a>{% endif %}</td>
 </tr>
 {% endfor %}
 </table>

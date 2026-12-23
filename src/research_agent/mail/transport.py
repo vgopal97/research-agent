@@ -31,19 +31,20 @@ class Transport(Protocol):
 
 
 @contextmanager
-def _tracked(service: str):
+def _tracked(service: str, endpoint: str | None = None):
     """Refuse when the admin switched this off; count the call and its outcome."""
     try:
         apis.check(service)
     except apis.ServiceDisabled as e:
         raise TransportError(str(e)) from None
     t0 = time.monotonic()
+    where = dict(method="SEND" if service == "mail_send" else "READ", endpoint=endpoint)
     try:
         yield
     except Exception as e:
-        apis.record(service, ok=False, ms=int((time.monotonic() - t0) * 1000), error=str(e))
+        apis.record(service, ok=False, ms=int((time.monotonic() - t0) * 1000), error=str(e), **where)
         raise
-    apis.record(service, ok=True, ms=int((time.monotonic() - t0) * 1000))
+    apis.record(service, ok=True, ms=int((time.monotonic() - t0) * 1000), **where)
 
 
 class SmtpImapTransport:
@@ -51,11 +52,11 @@ class SmtpImapTransport:
         self.cfg, self.mailbox = cfg, mailbox
 
     def send(self, msg: EmailMessage) -> None:
-        with _tracked("mail_send"):
+        with _tracked("mail_send", f"{self.cfg.smtp_host}:{self.cfg.smtp_port}"):
             self._send(msg)
 
     def fetch_new(self) -> list[bytes]:
-        with _tracked("mail_read"):
+        with _tracked("mail_read", f"{self.cfg.imap_host}:{self.cfg.imap_port}"):
             return self._fetch_new()
 
     def _send(self, msg: EmailMessage) -> None:
