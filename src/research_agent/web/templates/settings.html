@@ -21,6 +21,12 @@
     <div><label>Graph: archive untested after (days)</label><input type="number" min="60" max="90" name="graph_proposal_days" value="{{ gs.graph_proposal_days }}"></div>
     <div><label>Drop time limit (min)</label><input type="number" min="1" name="drop_time_limit_min" value="{{ gs.drop_time_limit_min }}"></div>
   </div>
+  <h2 style="margin-top:20px">News</h2>
+  <div class="row">
+    <div><label>World News API points per day, this app</label><input type="number" step="1" min="0" name="news_daily_points" value="{{ gs.news_daily_points }}"></div>
+    <div><label>Of which the daily news sweep</label><input type="number" step="1" min="0" name="news_sweep_points" value="{{ gs.news_sweep_points }}"></div>
+  </div>
+  <div class="hint">The Reporter plan has 500 points a day (1 a search + 0.01 an article), reset at 05:30 IST. Benzinga calls cost no points.</div>
   <h2 style="margin-top:20px">Web access</h2>
   <div class="row">
     <div><label>Search fees per day, all topics (USD)</label><input type="number" step="0.1" min="0" name="web_daily_usd" value="{{ gs.web_daily_usd }}"></div>

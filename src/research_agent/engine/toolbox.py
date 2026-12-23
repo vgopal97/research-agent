@@ -83,6 +83,9 @@ TOOLS += _graph.RESEARCH_TOOLS
 from research_agent.webaccess import access as webaccess  # noqa: E402
 
 TOOLS += webaccess.TOOLS
+from research_agent.news import access as newsaccess  # noqa: E402
+
+TOOLS += newsaccess.TOOLS
 
 
 @dataclass
@@ -98,12 +101,21 @@ class Toolbox:
     topic: dict | None = None               # set by the drop, for request_data scope checks
     hypothesis_ids: set = field(default_factory=set)
     web: object = None                      # webaccess.access.WebAccess, set by the drop; None: no web
+    news: object = None                     # news.access.NewsAccess, set by the drop; None: no news
+
+    def company_name(self, exchange: str, symbol: str) -> str:
+        from research_agent.news.sweep import name_lookup
+
+        return name_lookup(self.con)(exchange, symbol)
 
     def tools(self) -> list[dict]:
         """The tools a worker gets: no web tools when web access is off for the topic."""
-        if self.web is not None and self.web.enabled:
-            return TOOLS
-        return [t for t in TOOLS if t["name"] not in webaccess.NAMES]
+        off = set()
+        if self.web is None or not self.web.enabled:
+            off |= set(webaccess.NAMES)
+        if self.news is None or not self.news.enabled:
+            off |= set(newsaccess.NAMES)
+        return [t for t in TOOLS if t["name"] not in off]
 
     def _run(self, name: str, a: dict) -> dict:
         cur = self.con.cursor()
@@ -165,6 +177,10 @@ class Toolbox:
         try:
             if name in webaccess.NAMES:
                 out, source_type = self._web(name, args, caller)
+            elif name in newsaccess.NAMES:
+                if self.news is None:
+                    raise ToolError("news search is not available in this run")
+                out, source_type = self.news.search(args, caller), "web"     # news is unverified reporting
             else:
                 out = self._run(name, args)
         except (ToolError, KeyError, TypeError, ValueError) as e:

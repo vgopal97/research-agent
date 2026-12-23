@@ -40,6 +40,7 @@ class TopicConfig(BaseModel):
     weekly_round_budget_usd: float = Field(15.0, ge=0)  # spend cap on rounds per 7 days (0: no cap)
     max_wakeups: int = Field(3, ge=0, le=10)            # timers the agent may have booked at once
     web_searches_per_round: int = Field(8, ge=0, le=30)  # shared by the round's workers (0: no web access)
+    news_searches_per_round: int = Field(10, ge=0, le=40)  # news_search calls per round (0: no news tool)
     scope_width: Literal["narrow", "standard", "wide"] = "standard"
     monthly_budget_usd: float = Field(50.0, ge=0)
     drop_token_budget: int = Field(1_500_000, ge=10_000)
@@ -71,6 +72,10 @@ class GlobalSettings(BaseModel):
     web_daily_usd: float = Field(1.0, ge=0)              # search fees per UTC day, all topics
     web_allow_domains: str = ""                          # extra sites fetch_page may open without a search
     web_block_domains: str = ""                          # extra sites never to read or cite
+    # News APIs: World News API points a UTC day for this app (the Reporter plan has 500), and the
+    # part of them the daily sweep of the topics' stocks may use
+    news_daily_points: float = Field(400.0, ge=0)
+    news_sweep_points: float = Field(120.0, ge=0)
     default_topic: TopicConfig = Field(default_factory=TopicConfig)
     # Knowledge graph: how much research may add, and how long an untested link stays
     graph_links_per_round: int = Field(8, ge=0, le=50)

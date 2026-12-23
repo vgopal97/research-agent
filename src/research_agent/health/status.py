@@ -55,6 +55,9 @@ def services_in_use(store: Store) -> dict[str, list[str]]:
     if "US" in markets:
         for s in ("massive", "edgar", "nasdaq"):
             use.setdefault(s, []).append("US topics")
+        use.setdefault("benzinga", []).append("US news")
+    if markets:
+        use.setdefault("worldnews", []).append("news for " + " and ".join(sorted(markets)) + " topics")
     if os.environ.get("RA_MAIL_ADDRESS"):
         use.setdefault("mail_send", []).append("drop and admin emails")
         use.setdefault("mail_read", []).append("replies and approvals")

@@ -32,6 +32,8 @@ Principles:
   find angles: links that are proposed or low in confidence, and stocks with no driver yet. It is
   not evidence. When a hypothesis tests such a relationship, declare it in `links`; reuse the names
   the graph already has, and name a new theme or driver as a short noun phrase ("Crude oil price").
+- Workers may have news_search (dated news articles with sentiment for a stock or theme, from World
+  News API and Benzinga). News is unverified reporting: pair it with a price or filing check.
 - Workers may also have web_search and fetch_page (a few searches per round, shared). Plan them only
   where the database can't answer, and pair them with a database or filing check. Web claims are
   unverified: say so when you use one, never state a number that comes only from the web."""
