@@ -18,6 +18,9 @@ DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b")
 ID_RE = re.compile(r"\b[EFH]\d+\b|#\d+")
 SCALE = {"k": 1e3, "m": 1e6, "mn": 1e6, "million": 1e6, "b": 1e9, "bn": 1e9, "billion": 1e9,
          "cr": 1e7, "crore": 1e7, "lakh": 1e5, "tn": 1e12, "trillion": 1e12}
+_WORDS = r"(thousands?|millions?|mn|billions?|bn|crores?|cr|lakhs?|trillions?|tn)"
+EV_NUM_RE = re.compile(rf"(-?\d+(?:\.\d+)?)(?:\s*{_WORDS}\b)?", re.I)
+IN_UNITS_RE = re.compile(rf"\bin\s+(?:[A-Z]{{2,4}}\s+|₹\s*|rs\.?\s+|us\s+dollars\s+)?{_WORDS}\b", re.I)
 MONTHS = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*"
 DAYMONTH_RE = re.compile(rf"\b\d{{1,2}}\s+{MONTHS}\b|\b{MONTHS}\s+\d{{1,2}}\b", re.I)
 
@@ -40,6 +43,11 @@ def numbers_in_text(text: str) -> list[dict]:
     return out
 
 
+def _unit(word: str) -> str:
+    w = word.lower()
+    return "k" if w.startswith("thousand") else w if w in SCALE else w.rstrip("s")
+
+
 def numbers_in_evidence(content: str) -> list[float]:
     vals: list[float] = []
 
@@ -55,8 +63,16 @@ def numbers_in_evidence(content: str) -> list[float]:
             for v in o:
                 walk(v)
         elif isinstance(o, str):
-            for m in re.finditer(r"-?\d+(?:\.\d+)?", o.replace(",", "")):
-                vals.append(float(m.group(0)))
+            text = o.replace(",", "")
+            header = IN_UNITS_RE.search(text)      # a filing's table "in millions"
+            table = SCALE[_unit(header.group(1))] if header else None
+            for m in EV_NUM_RE.finditer(text):
+                v = float(m.group(1))
+                vals.append(v)
+                if m.group(2):                     # "731 crore" in a filing's text
+                    vals.append(v * SCALE[_unit(m.group(2))])
+                elif table:
+                    vals.append(v * table)
     try:
         walk(json.loads(content))
     except (TypeError, ValueError):

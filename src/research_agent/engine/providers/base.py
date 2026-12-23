@@ -12,13 +12,15 @@ Messages (what the engine builds and keeps):
 Tools: {"name", "description", "input_schema" (JSON Schema), "strict": bool}
        or a vendor-run tool: {"name": "web_search", "server": True, "max_uses": int}
        (the vendor searches and reads results itself; nothing comes back as a tool call).
+       Optional: "allowed_domains" or "blocked_domains" (not both), "required": True (search, don't
+       answer from memory) and "max_calls": cap on searches plus page opens, where the vendor has one.
 Schema: a JSON Schema for a structured (JSON) reply, or None.
 Effort: "low" | "medium" | "high" | None; each adapter maps it to its own knob.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
 STOPS = ("end", "tool_use", "max_tokens", "refusal", "pause")  # pause: a server tool ran long; call again
@@ -65,6 +67,7 @@ class Usage:
     output_tokens: int = 0        # including any reasoning tokens
     cache_read_tokens: int = 0
     cache_write_tokens: int = 0
+    searches: int = 0             # vendor-run web searches, billed per search on top of tokens
 
     @property
     def total(self) -> int:
@@ -81,6 +84,8 @@ class Reply:
     provider: str
     native: object = None         # vendor assistant turn, for replay
     detail: str = ""              # e.g. refusal category
+    # web pages the vendor's search used: {"url", "title", "cited": bool, "domain"?}
+    citations: list[dict] = field(default_factory=list)
 
     def as_message(self) -> dict:
         content: list[dict] = []

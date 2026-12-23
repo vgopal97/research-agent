@@ -238,6 +238,13 @@ def maintain(project: Path, market_db: Path, state_db: str, store, *, now_utc: d
     rotate_logs(project / "data" / "logs", rep)
     prune_traces(Path(os.environ.get("RA_TRACE_DIR", project / "data" / "traces")), today,
                  _env_int("RA_TRACE_KEEP_DAYS", 180), rep)
+    if store is not None:
+        from research_agent.webaccess import store as web_store
+
+        try:
+            web_store.prune(store.eng)
+        except Exception as e:  # noqa: BLE001
+            rep.add(f"web cache: prune failed: {e}")
     check_disk(backup_dir(project) if backup_dir(project).exists() else project, rep)
     if store is not None:
         check_tick(store, now, rep, project)

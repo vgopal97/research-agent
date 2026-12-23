@@ -200,6 +200,36 @@ calls, tokens and time (wrap-up prompt at 80%). Loop detection stops a worker af
 call 3 times, 4 calls with no new evidence, or 3 errors in a row; its partial finding is kept.
 A pause or close mid-drop cancels the drop; a budget stop fails it. Findings already written
 stay in the ledger either way. 
+### Web access
+
+Workers also get two web tools, for what the database can't hold (events, policy, products,
+management statements):
+
+- **`web_search`** runs the model provider's own search (OpenAI, Anthropic or Gemini;
+  `RA_SEARCH_MODEL`, default the worker model) and returns a short answer with its source links.
+- **`fetch_page`** reads a page or PDF: exchange and regulator sites, a few known wires, sites you
+  add on Settings, and any URL a search or an earlier page returned this round. Nothing else.
+
+Code, not the prompt, enforces the rules:
+
+- **Unverified until confirmed.** Search answers and ordinary pages are stored as `web` evidence. A
+  finding that rests on them counts as weak at most and never helps settle a claim, and a number
+  found only there fails the verifier. A document opened on an official site (SEC, NSE, BSE, SEBI,
+  RBI and similar) is stored as `filing` evidence and can confirm a claim. Cited pages are listed
+  with links at the end of the drop, marked "(unverified)" where they are.
+- **Limits.** Searches per round (topic setting, default 8 shared by all workers, 4 per worker; 0
+  turns web access off), pages per round (20) and search fees per day ($1) on Settings. Fees, about
+  $10 per 1,000 searches, also count in the drop's cost and so in every other budget. "Web search"
+  and "Web pages" have their own switch and quota on Health > APIs, and each search shows in Telemetry.
+- **Cache.** The same search or page within 24 hours is free (PDFs from official sites: 30 days).
+- **Block list.** Economic Times and Mint always (their terms), plus your own on Settings. Redirects
+  are checked hop by hop, and only public addresses are opened.
+- **Repeat finds.** When three rounds of a topic within 30 days used the same site, the scheduler
+  opens a data request so the data agent can turn it into a feed (at most one per topic a week;
+  paid or scraped sources still need your approval).
+
+Try it by hand: `uv run ra lookup "question"` or `uv run ra lookup https://... --find "words"`.
+
 ### Models and providers
 
 The engine talks to one provider-neutral interface (`engine/providers/`), with adapters for
@@ -502,6 +532,7 @@ src/research_agent/
   graph/              knowledge graph: vocabulary, store, seeding, agent tools, pruning
   health/             outside-service counters and switches (apis.py), pipeline blockers, log viewer
   mail/               email: transport (SMTP/IMAP), building and parsing mail, reply router, gateway
+  webaccess/          web_search and fetch_page for the workers: site lists, budgets, cache, repeat finds
   engine/             research drops: budgets, LLM wrapper, toolbox, workers, ledger, verifier, render
   scheduler.py        `ra tick`; service.py installs the jobs; maintain.py backups and health
   cli.py              `ra` command

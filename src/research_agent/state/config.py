@@ -39,6 +39,7 @@ class TopicConfig(BaseModel):
     first_drop_max_days: int = Field(3, ge=0, le=30)    # first drop goes out by then even if research waits
     weekly_round_budget_usd: float = Field(15.0, ge=0)  # spend cap on rounds per 7 days (0: no cap)
     max_wakeups: int = Field(3, ge=0, le=10)            # timers the agent may have booked at once
+    web_searches_per_round: int = Field(8, ge=0, le=30)  # shared by the round's workers (0: no web access)
     scope_width: Literal["narrow", "standard", "wide"] = "standard"
     monthly_budget_usd: float = Field(50.0, ge=0)
     drop_token_budget: int = Field(1_500_000, ge=10_000)
@@ -65,6 +66,11 @@ class GlobalSettings(BaseModel):
     alert_thresholds_pct: list[int] = Field(default_factory=lambda: [50, 80, 100])
     # Data feedback: rounds of "research disputes the data, data agent retries" before a judge decides
     data_feedback_rounds: int = Field(2, ge=1, le=5)
+    # Research workers' web access (the per-round search budget is a topic setting)
+    web_pages_per_round: int = Field(20, ge=0, le=200)
+    web_daily_usd: float = Field(1.0, ge=0)              # search fees per UTC day, all topics
+    web_allow_domains: str = ""                          # extra sites fetch_page may open without a search
+    web_block_domains: str = ""                          # extra sites never to read or cite
     default_topic: TopicConfig = Field(default_factory=TopicConfig)
     # Knowledge graph: how much research may add, and how long an untested link stays
     graph_links_per_round: int = Field(8, ge=0, le=50)

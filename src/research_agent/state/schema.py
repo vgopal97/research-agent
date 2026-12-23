@@ -384,3 +384,35 @@ kg_log = Table(
     Column("drop_id", Integer),
     Column("detail", Text),
 )
+
+# ---- Web access of the research workers ------------------------------------------------------
+
+# Search answers and page texts, reused until expires_at. kind: search | page.
+web_cache = Table(
+    "web_cache", metadata,
+    Column("kind", String(10), primary_key=True),
+    Column("key", String(2000), primary_key=True),
+    Column("content", Text, nullable=False),             # JSON
+    Column("fetched_at", DateTime, nullable=False),
+    Column("expires_at", DateTime, nullable=False),
+)
+
+# One row per web_search or fetch_page call. units: searches the provider billed, or 1 for a page
+# download; 0 for a cache hit. The round and daily budgets, and the repeat finds, count from here.
+web_log = Table(
+    "web_log", metadata,
+    Column("log_id", Integer, primary_key=True),
+    Column("at", DateTime, nullable=False, index=True),
+    Column("topic_id", Integer, ForeignKey("topics.topic_id", ondelete="CASCADE")),
+    Column("drop_id", Integer, ForeignKey("drops.drop_id", ondelete="SET NULL"), index=True),
+    Column("worker", String(40)),
+    Column("kind", String(10), nullable=False),          # search | page
+    Column("query", Text, nullable=False),               # the search, or the URL
+    Column("provider", String(100)),
+    Column("units", Integer, nullable=False, default=0),
+    Column("cost_usd", Float, nullable=False, default=0.0),   # search fee only; tokens are in the drop's cost
+    Column("cached", Boolean, nullable=False, default=False),
+    Column("ok", Boolean, nullable=False),
+    Column("error", Text),
+    Column("sources", JSON),                             # [{url, domain, title}]
+)

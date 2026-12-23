@@ -63,9 +63,12 @@ class GoogleProvider:
         kw: dict = dict(system_instruction=system, max_output_tokens=max_tokens,
                         automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True))
         if tools and any(t.get("server") for t in tools):
-            raise ProviderError("web search isn't wired for Gemini yet; use an openai: or anthropic: model "
-                                "for the scout (RA_SCOUT_MODEL)")
-        if tools:
+            if len(tools) > 1 or tools[0]["name"] != "web_search":
+                raise ProviderError("Google Search with other tools isn't wired for Gemini; use an openai: or "
+                                    "anthropic: model for the scout (RA_SCOUT_MODEL)")
+            # The Gemini API has no domain filter: the caller asks in the prompt and drops blocked sources.
+            kw["tools"] = [types.Tool(google_search=types.GoogleSearch())]
+        elif tools:
             kw["tools"] = [types.Tool(function_declarations=[
                 types.FunctionDeclaration(name=t["name"], description=t["description"],
                                           parameters_json_schema=t["input_schema"]) for t in tools])]
@@ -109,6 +112,12 @@ class GoogleProvider:
         for p, c in zip([p for p in parts if p.function_call], calls):
             if not p.function_call.id:
                 p.function_call.id = c.id
+        gm = getattr(cand, "grounding_metadata", None)
+        usage.searches = len([q for q in getattr(gm, "web_search_queries", None) or [] if q])
+        # chunk links are Google redirects; the title is the source's domain
+        cites = [{"url": c.web.uri, "title": c.web.title or "", "cited": True,
+                  "domain": getattr(c.web, "domain", None) or c.web.title or ""}
+                 for c in getattr(gm, "grounding_chunks", None) or [] if getattr(c, "web", None) and c.web.uri]
         fr = getattr(cand.finish_reason, "value", cand.finish_reason) or ""
         if calls:
             stop = "tool_use"
@@ -119,4 +128,4 @@ class GoogleProvider:
         else:
             stop = "end"
         return Reply(text, calls, stop, usage, getattr(resp, "model_version", None) or model, self.name,
-                     native=cand.content, detail=fr if stop == "refusal" else "")
+                     native=cand.content, detail=fr if stop == "refusal" else "", citations=cites)

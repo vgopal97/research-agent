@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -36,6 +37,7 @@ from research_agent.engine.verify import check_text
 from research_agent.engine.worker import WorkerResult, run_worker
 from research_agent.graph import agents as KG
 from research_agent.state.store import StateError, Store, utcnow
+from research_agent.webaccess.access import WebAccess
 
 log = logging.getLogger(__name__)
 
@@ -68,6 +70,7 @@ class DropRun:
     view: list[dict] = field(default_factory=list)        # every claim change since the last sent drop
     market_con: object = None
     graph_links: dict = field(default_factory=dict)       # hypothesis id -> [(graph link, stance)]
+    links: list[dict] = field(default_factory=list)       # web pages and filings the drop cites
 
     @property
     def tid(self) -> int:
@@ -171,7 +174,9 @@ class DropRun:
         return "\n".join([
             f"Topic: {self.ctx['title']}. Research question: {self.ctx['question']}",
             "Stocks: " + ", ".join(f"{s['symbol']} ({s['exchange']})" for s in self.ctx["stocks"]),
-            f"Latest data in the database: {json.dumps(self.ctx['data_as_of'])}. Use no data after these dates.",
+            f"Latest data in the database: {json.dumps(self.ctx['data_as_of'])}. Use no data after these dates."
+            + (f" Web pages may be newer: give their dates. The round has {self.tb.web.searches} web searches for "
+               f"{len(self.plan['hypotheses'])} workers." if self.tb.web is not None and self.tb.web.enabled else ""),
             f"Your hypothesis {h['id']}: {h['statement']}",
             f"Suggested test: {h['test']}",
             f"It is disproved if: {h['disproof']}",
@@ -188,6 +193,8 @@ class DropRun:
         self.tb.hypothesis_ids = {h["id"] for h in hyps}
         self.graph_links = self._graph(lambda: KG.record_plan(self.store, self.plan, topic_id=self.tid,
                                                               drop_id=self.drop_id)) or {}
+        if self.tb.as_of is None:
+            self.tb.web = WebAccess.for_round(self.store, self.llm, self.topic, self.drop_id)
         gs = self.llm.budget.gs
         n = max(1, min(len(hyps), self.topic["config"]["max_workers"]))
 
@@ -228,12 +235,13 @@ class DropRun:
             past = [x for x in history if x.get("finding_id") == fid]
             seen = {o for x in past for o in x.get("origins", [])}
             kinds = {k for x in past for k in x.get("kinds", [])}
+            unverified = self.rests_on_web(f["evidence_ids"], f["kind"])
             ev = L.Evidence(direction=f["result"], bucket=f["strength"], origin=f["origin"] or f"worker:{r.hypothesis_id}",
                             kind=f["kind"], n_cases=f["n_cases"], out_of_sample=f["out_of_sample"],
-                            evidence_ids=tuple(f["evidence_ids"]))
+                            evidence_ids=tuple(f["evidence_ids"]), unverified=unverified)
             up = L.update(current[fid]["log_odds"], [ev], seen)
             if up.counted:
-                kinds.add(f["kind"])
+                kinds.add(L.UNVERIFIED_KIND if unverified else f["kind"])
             traj = [x["log_odds"] for x in past if x.get("drop_id") != self.drop_id] + [up.after]
             status = "settled" if L.is_settled(up.after, traj, kinds) else (
                 "reopened" if current[fid]["status"] == "settled" and abs(L.prob(up.after) - L.prob(up.before)) >= 0.2
@@ -252,10 +260,18 @@ class DropRun:
                                  "counted": up.counted, "ignored": up.ignored, "status": status,
                                  "result": f["result"], "summary": f["summary"], "evidence_ids": f["evidence_ids"],
                                  "strength": up.counted[0]["bucket"] if up.counted else f["strength"],
-                                 "kind": f["kind"]})
+                                 "kind": f["kind"], "unverified": unverified})
 
         self._graph(lambda: KG.record_results(self.store, self.plan, self.graph_links, topic_id=self.tid,
                                               drop_id=self.drop_id))
+
+    def rests_on_web(self, evidence_ids: list[int], kind: str) -> bool:
+        """True when a finding cites web pages and nothing that confirms them. A catalog or
+        graph lookup confirms nothing. News and sentiment stay unverified next to a price result (the price moved,
+        but that isn't what the page claims); only a filing confirms those."""
+        ev = self.store.evidence(self.tid, ids=evidence_ids) if evidence_ids else []
+        types = {e["source_type"] for e in ev if not e["source_ref"].startswith(("catalog_search ", "graph_lookup "))}
+        return "web" in types and "filing" not in types and ("tool" not in types or kind in ("news", "sentiment"))
 
     def _graph(self, fn):
         """Graph bookkeeping. A failure is logged; the round's findings don't depend on it."""
@@ -435,12 +451,15 @@ class DropRun:
 
     def compose(self) -> None:
         drop_ev = [e for did in self.round_ids_since_sent() for e in self.store.evidence(self.tid, drop_id=did)]
-        tool_ev = {e["evidence_id"]: e["content"] for e in drop_ev if e["source_type"] == "tool"}
+        # Numbers may come from tool results and official documents; web pages are shown to the lead
+        # for context only, so a number found nowhere else fails the verifier.
+        tool_ev = {e["evidence_id"]: e["content"] for e in drop_ev if e["source_type"] in ("tool", "filing")}
+        web_ev = {e["evidence_id"]: e["content"] for e in drop_ev if e["source_type"] == "web"}
         view = self.view or self.updates
         for u in view:
             if not u["evidence_ids"] and u["result"] == "earlier round":
                 f = next((x for x in self.store.findings(self.tid) if x["finding_id"] == u["finding_id"]), None)
-                u["evidence_ids"] = [i for i in (f or {}).get("evidence_ids") or [] if i in tool_ev][-5:]
+                u["evidence_ids"] = [i for i in (f or {}).get("evidence_ids") or [] if i in tool_ev or i in web_ev][-5:]
         cited = {i for u in view for i in u["evidence_ids"]} | {
             m["evidence_id"] for m in self.ctx["recent_moves"] if m.get("evidence_id")}
         payload = {
@@ -449,13 +468,14 @@ class DropRun:
             "recent_moves": self.ctx["recent_moves"],
             "ledger_changes": [{k: (round(v, 3) if isinstance(v, float) else v) for k, v in u.items()
                                 if k in ("finding_id", "claim", "before", "after", "status", "result", "summary",
-                                         "strength", "evidence_ids", "capped")} for u in view],
+                                         "strength", "evidence_ids", "capped", "unverified")} for u in view],
             "why_now": self.decision.why if self.decision else "",
             "not_tested": [{"hypothesis_id": r.hypothesis_id, "why": r.stopped or (r.finding or {}).get("blocked_reason")}
                            for r in self.results if r.finding is None or r.finding["result"] == "blocked"],
             "critic_objections": self.objections,
             "backlog": self.ctx["backlog"],
             "evidence": {f"E{i}": tool_ev[i][:EVIDENCE_CHARS_FOR_LEAD] for i in sorted(cited) if i in tool_ev},
+            "unverified_web": {f"E{i}": web_ev[i][:EVIDENCE_CHARS_FOR_LEAD] for i in sorted(cited) if i in web_ev},
         }
         prompt = (f"Write drop {self.ctx['drop_number']} for the stakeholders from this material (JSON):\n"
                   f"{json.dumps(payload, indent=1, default=str)}\n\n"
@@ -466,7 +486,8 @@ class DropRun:
                   "ledger_changes cover everything since the last drop sent to them, including rounds that "
                   "were not sent; 'before' is the confidence they last saw. "
                   "If little changed, set no_material_change and keep it short. Use INR for NSE and USD "
-                  "for US figures. weak_spots lists what is thin or untested.")
+                  "for US figures. unverified_web is what web pages say: you may report such a claim in "
+                  "words, marked as unverified and citing its ID, but never its numbers. weak_spots lists what is thin or untested.")
         out = self.llm.json(role="compose", system=P.LEAD_SYSTEM, prompt=prompt, schema=P.COMPOSE_SCHEMA,
                             effort="high", max_tokens=16000)
         bad = self.verify(out, tool_ev)
@@ -475,13 +496,33 @@ class DropRun:
             fix = "\n".join(f"- {b['where']}: {b['text']!r}" for b in bad[:40])
             out = self.llm.json(role="compose", system=P.LEAD_SYSTEM, schema=P.COMPOSE_SCHEMA, effort="high",
                                 prompt=prompt + "\n\nYour draft:\n" + json.dumps(out) + "\n\nThe verifier could not "
-                                "trace these numbers to any tool output. Correct them from the evidence or remove "
+                                "trace these numbers to any tool output (numbers from unverified_web don't count). "
+                                "Correct them from the evidence or remove "
                                 "them, and return the full JSON again:\n" + fix)
             bad = self.verify(out, tool_ev)
         self.composed, self.unverified = out, bad
+        self.links = self.web_links({i for _, _, ids in self._texts(out) for i in ids} | cited, drop_ev)
         answered = [a["item_id"] for a in out.get("backlog_answers", [])
                     if a["item_id"] in {b["item_id"] for b in self.ctx["backlog"]}]
         self.store.set_backlog_status(self.tid, answered, "answered")
+
+    @staticmethod
+    def web_links(ids: set[int], evidence: list[dict]) -> list[dict]:
+        """Pages behind the cited web and filing evidence, for the list at the end of the drop."""
+        out = []
+        for e in evidence:
+            if e["evidence_id"] not in ids or e["source_type"] not in ("web", "filing"):
+                continue
+            try:
+                o = json.loads(e["content"])
+            except ValueError:                 # cut at the size cap
+                m = re.search(r'"url": "(https?://[^"\\]+)"', e["content"])
+                o = {"url": m.group(1)} if m else {}
+            pages = (o.get("sources") or [])[:4] if "sources" in o else [o]
+            out += [{"evidence_id": e["evidence_id"], "url": p["url"], "official": e["source_type"] == "filing",
+                     "title": p.get("title") or p["url"].split("/")[2]}
+                    for p in pages if str(p.get("url", "")).startswith(("https://", "http://"))]
+        return out
 
     @staticmethod
     def _texts(out: dict):

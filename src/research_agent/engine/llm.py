@@ -43,6 +43,7 @@ def models_from_env() -> dict[str, ModelSpec]:
             # milestone 5: the data agent writes feed specs (rare, needs care); the scout browses
             "data": parse_spec(os.environ.get("RA_DATA_MODEL", lead)),
             "scout": parse_spec(os.environ.get("RA_SCOUT_MODEL", worker)),
+            "search": parse_spec(os.environ.get("RA_SEARCH_MODEL", worker)),    # runs web_search for the workers
             "scope": parse_spec(os.environ.get("RA_SCOPE_MODEL", worker)),
             "judge": parse_spec(os.environ.get("RA_JUDGE_MODEL", worker))}
 

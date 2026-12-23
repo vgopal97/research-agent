@@ -47,9 +47,27 @@ def price_for(model: str) -> tuple[float, float, float]:
     return table[best] if best else FALLBACK_PRICE
 
 
+# USD per web search the provider runs for us (tokens are extra). OpenAI and Anthropic $10, Gemini
+# $14 per 1,000 (their price pages, 2026-12). RA_SEARCH_PRICE_USD overrides.
+SEARCH_PRICES = {"gemini": 0.014}
+SEARCH_PRICE = 0.010
+
+
+def search_fee(model: str, usage) -> float:
+    import os
+
+    n = getattr(usage, "searches", 0) or 0
+    if not n:
+        return 0.0
+    try:
+        return n * float(os.environ["RA_SEARCH_PRICE_USD"])
+    except (KeyError, ValueError):
+        return n * next((p for k, p in SEARCH_PRICES.items() if model.startswith(k)), SEARCH_PRICE)
+
+
 def call_cost(model: str, usage) -> float:
     pin, pout, pcache = price_for(model)
-    return (usage.input_tokens * pin + usage.cache_write_tokens * pin * 1.25
+    return search_fee(model, usage) + (usage.input_tokens * pin + usage.cache_write_tokens * pin * 1.25
             + usage.cache_read_tokens * pcache + usage.output_tokens * pout) / 1e6
 
 

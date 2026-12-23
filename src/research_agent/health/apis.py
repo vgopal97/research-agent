@@ -58,7 +58,9 @@ SERVICES: dict[str, Service] = {
                          "drop, plan and admin emails"),
     "mail_read": Service("Email reading (IMAP)", "mail", ("RA_MAIL_PASSWORD",),
                          "Stakeholder replies and plan approvals by email.", "reading replies and approvals"),
-    "web": Service("Web pages (data agent)", "web", (), "Pages the scout reads while looking for data sources."),
+    "web_search": Service("Web search (research)", "web", (), "Searches the workers ask for. The model provider runs and "
+                          "bills them; limits per round and per day are on Settings.", "the workers' web searches"),
+    "web": Service("Web pages", "web", (), "Pages the workers and the data scout read."),
 }
 FEED_PREFIX = "feed:"
 NO_ERROR_STATUS = {404}           # "not there" is an answer, not a failure

@@ -679,6 +679,10 @@ def data_step(store: Store, market_db: Path, now: datetime, models, providers, m
     if load_data:
         DS.run_due_feeds(store, market_db, now, make_llm, notes, scout_fn=scout_fn)
     if make_llm is not None:
+        from research_agent.webaccess.repeats import request_feeds
+
+        for line in request_feeds(store, now, DS._known_hosts(store)):
+            notes.add(line)
         DS.classify_open(store, make_llm, notes)
         DS.process_requests(store, market_db, make_llm, notes, scout_fn=scout_fn)
         DS.arbitrate(store, market_db, make_llm, notes)

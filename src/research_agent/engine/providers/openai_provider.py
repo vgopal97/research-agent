@@ -129,16 +129,28 @@ class OpenAIProvider:
         kw: dict = dict(model=model, instructions=system, input=self.to_input(messages),
                         max_output_tokens=max_tokens, store=False)
         if tools:
-            kw["tools"] = [{"type": "web_search"} if t.get("server") and t["name"] == "web_search" else
+            kw["tools"] = [self.search_tool(t) if t.get("server") and t["name"] == "web_search" else
                            {"type": "function", "name": t["name"], "description": t["description"],
                             "parameters": t["input_schema"], "strict": bool(t.get("strict"))} for t in tools]
+            search = next((t for t in tools if t.get("server") and t["name"] == "web_search"), None)
+            if search:
+                kw["include"] = ["web_search_call.action.sources"]
+                if search.get("required"):
+                    kw["tool_choice"] = "required"
+                if search.get("max_calls"):
+                    kw["max_tool_calls"] = search["max_calls"]     # built-in tools only
         if schema:
             kw["text"] = {"format": {"type": "json_schema", "name": "output", "schema": schema, "strict": True}}
         if reasoning:
-            kw["include"] = ["reasoning.encrypted_content"]
+            kw["include"] = ["reasoning.encrypted_content", *kw.get("include", [])]
             if effort:
                 kw["reasoning"] = {"effort": effort}
         return kw
+
+    @staticmethod
+    def search_tool(t: dict) -> dict:
+        filters = {k: list(t[k]) for k in ("allowed_domains", "blocked_domains") if t.get(k)}
+        return {"type": "web_search", **({"filters": filters} if filters else {})}
 
     @staticmethod
     def _replayable(item: dict) -> dict:
@@ -149,13 +161,16 @@ class OpenAIProvider:
 
     def parse_responses(self, resp, model: str) -> Reply:
         texts, calls, refusal = [], [], ""
-        native = []
+        native, cites, searches = [], [], 0
         for item in resp.output or []:
             t = getattr(item, "type", None)
             if t == "message":
                 for c in item.content or []:
                     if getattr(c, "type", None) == "output_text":
                         texts.append(c.text)
+                        cites += [{"url": a.url, "title": getattr(a, "title", "") or "", "cited": True}
+                                  for a in getattr(c, "annotations", None) or []
+                                  if getattr(a, "type", None) == "url_citation"]
                     elif getattr(c, "type", None) == "refusal":
                         refusal = c.refusal
             elif t == "function_call":
@@ -164,6 +179,12 @@ class OpenAIProvider:
                 except ValueError:
                     args = {"_invalid_json": item.arguments}
                 calls.append(ToolCall(item.call_id, item.name, args))
+            elif t == "web_search_call":
+                act = getattr(item, "action", None)
+                if getattr(act, "type", None) == "search":     # opening a found page isn't billed as a search
+                    searches += 1
+                    cites += [{"url": s.url, "title": "", "cited": False} for s in getattr(act, "sources", None) or []
+                              if getattr(s, "url", None)]
             native.append(self._replayable(item.model_dump(exclude_none=True, by_alias=True)))
         reason = getattr(getattr(resp, "incomplete_details", None), "reason", None)
         if refusal or reason == "content_filter":
@@ -180,9 +201,9 @@ class OpenAIProvider:
         written = (getattr(det, "cache_write_tokens", 0) or 0) if det else 0
         usage = Usage(input_tokens=max(0, ((u.input_tokens or 0) if u else 0) - cached - written),
                       output_tokens=(u.output_tokens or 0) if u else 0, cache_read_tokens=cached,
-                      cache_write_tokens=written)
+                      cache_write_tokens=written, searches=searches)
         return Reply("".join(texts), calls, stop, usage, getattr(resp, "model", None) or model, self.name,
-                     native=native, detail=refusal or (reason or ""))
+                     native=native, detail=refusal or (reason or ""), citations=cites)
 
     def parse(self, resp, model: str) -> Reply:
         ch = resp.choices[0]

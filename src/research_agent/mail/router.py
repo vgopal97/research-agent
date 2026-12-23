@@ -51,9 +51,9 @@ def _words(t: str) -> set[str]:
 
 
 def pick_evidence(evidence: list[dict], question: str, limit: int = MAX_EVIDENCE) -> list[dict]:
-    """Keyword overlap, newest first on ties. Tool outputs only."""
+    """Keyword overlap, newest first on ties. Tool outputs and filings, never unverified web pages."""
     q = _words(question)
-    rows = [e for e in evidence if e["source_type"] == "tool"]
+    rows = [e for e in evidence if e["source_type"] in ("tool", "filing")]
     scored = sorted(rows, key=lambda e: (len(q & _words(e["source_ref"] + " " + (e["content"] or "")[:3000])),
                                          e["evidence_id"]), reverse=True)
     return scored[:limit]

@@ -31,7 +31,10 @@ Principles:
 - knowledge_graph in the context is the team's map of what drives what around this topic. Use it to
   find angles: links that are proposed or low in confidence, and stocks with no driver yet. It is
   not evidence. When a hypothesis tests such a relationship, declare it in `links`; reuse the names
-  the graph already has, and name a new theme or driver as a short noun phrase ("Crude oil price")."""
+  the graph already has, and name a new theme or driver as a short noun phrase ("Crude oil price").
+- Workers may also have web_search and fetch_page (a few searches per round, shared). Plan them only
+  where the database can't answer, and pair them with a database or filing check. Web claims are
+  unverified: say so when you use one, never state a number that comes only from the web."""
 
 PLAN_SCHEMA = obj({
     "hypotheses": {"type": "array", "items": obj({
@@ -52,7 +55,8 @@ PLAN_SCHEMA = obj({
 
 REVIEW_SYSTEM = """You review a research plan before workers start. Check that each hypothesis is
 testable with the listed database tools (price_stats, event_study, filings, sql, catalog_search
-over daily prices, corporate actions, index levels and members, FX and US filings), has a clear
+over daily prices, corporate actions, index levels and members, FX and US filings; plus a few
+unverified web searches and page reads per round, for events the database can't hold), has a clear
 disproof, fits the brief, and that the plan isn't padded or duplicated. Be brief."""
 
 REVIEW_SCHEMA = obj({"ok": {"type": "boolean"}, "issues": {"type": "array", "items": S}})

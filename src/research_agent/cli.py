@@ -122,6 +122,11 @@ def main(argv: list[str] | None = None) -> int:
     kg.add_argument("--limit", type=int, default=300, help="classify: how many companies to read from SEC EDGAR")
     kg.add_argument("--offline", action="store_true", help="seed: use only what the market database holds")
     kg.add_argument("--state-db", help="topic state database (default: $RA_STATE_DB or data/state.sqlite)")
+    lk = sub.add_parser("lookup", help="try the workers' web access: a search, or a page or PDF by URL")
+    lk.add_argument("what", help="a question, or a URL")
+    lk.add_argument("--sites", default="", help="search only these domains (comma-separated)")
+    lk.add_argument("--find", default="", help="URL: show the passages around these words")
+    lk.add_argument("--state-db", help="topic state database (default: $RA_STATE_DB or data/state.sqlite)")
 
     mt = sub.add_parser("metrics", help="cost, quality and cache report from traces and the state DB")
     mt.add_argument("--days", type=int, default=30)
@@ -163,6 +168,8 @@ def main(argv: list[str] | None = None) -> int:
         return _data(a)
     if a.cmd == "graph":
         return _graph(a)
+    if a.cmd == "lookup":
+        return _lookup(a)
 
     try:
         if a.cmd in ("init", "load", "check"):
@@ -303,6 +310,30 @@ def _tick(a) -> int:
     for err in rep.errors:
         print(f"{stamp} error: {err}", file=sys.stderr)
     return 1 if rep.errors else 0
+
+
+def _lookup(a) -> int:
+    """One web_search or fetch_page by hand, with the same lists, cache, daily cap and log."""
+    from research_agent.engine.budget import BudgetStop, UsageBudget
+    from research_agent.engine.llm import LLM
+    from research_agent.state.store import DEFAULT_STATE_DB, Store, make_engine
+    from research_agent.webaccess.access import WebAccess
+
+    store = Store(make_engine(a.state_db or DEFAULT_STATE_DB))
+    gs = store.get_settings()
+    topic = {"topic_id": None, "config": gs.default_topic.model_dump()}
+    web = WebAccess.for_round(store, LLM(UsageBudget(store, None, gs)), topic, None)
+    web.searches = web.fetches = 10**9          # no round here; the daily cap still applies
+    try:
+        if a.what.startswith(("http://", "https://")):
+            out, _ = web.fetch(a.what, a.find, caller="cli")
+        else:
+            out = web.search(a.what, [s for s in a.sites.split(",") if s.strip()], caller="cli")
+    except (ToolError, BudgetStop, RuntimeError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    print(json.dumps(out, indent=2, default=str))
+    return 0
 
 
 def _maintain(a) -> int:
