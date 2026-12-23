@@ -34,6 +34,7 @@ from research_agent.engine.render import render_html
 from research_agent.engine.toolbox import Toolbox
 from research_agent.engine.verify import check_text
 from research_agent.engine.worker import WorkerResult, run_worker
+from research_agent.graph import agents as KG
 from research_agent.state.store import StateError, Store, utcnow
 
 log = logging.getLogger(__name__)
@@ -66,6 +67,7 @@ class DropRun:
     booked: list[str] = field(default_factory=list)       # wake-up booking results
     view: list[dict] = field(default_factory=list)        # every claim change since the last sent drop
     market_con: object = None
+    graph_links: dict = field(default_factory=dict)       # hypothesis id -> [(graph link, stance)]
 
     @property
     def tid(self) -> int:
@@ -184,6 +186,8 @@ class DropRun:
         hyps = self.plan["hypotheses"]
         self.tb.topic = self.topic
         self.tb.hypothesis_ids = {h["id"] for h in hyps}
+        self.graph_links = self._graph(lambda: KG.record_plan(self.store, self.plan, topic_id=self.tid,
+                                                              drop_id=self.drop_id)) or {}
         gs = self.llm.budget.gs
         n = max(1, min(len(hyps), self.topic["config"]["max_workers"]))
 
@@ -249,6 +253,18 @@ class DropRun:
                                  "result": f["result"], "summary": f["summary"], "evidence_ids": f["evidence_ids"],
                                  "strength": up.counted[0]["bucket"] if up.counted else f["strength"],
                                  "kind": f["kind"]})
+
+        self._graph(lambda: KG.record_results(self.store, self.plan, self.graph_links, topic_id=self.tid,
+                                              drop_id=self.drop_id))
+
+    def _graph(self, fn):
+        """Graph bookkeeping. A failure is logged; the round's findings don't depend on it."""
+        try:
+            return fn()
+        except Exception as e:  # noqa: BLE001
+            log.exception("knowledge graph update failed")
+            self.store.log(self.tid, "engine", "graph_error", f"drop {self.drop_id}: {e.__class__.__name__}: {e}"[:1000])
+            return None
 
     # ---- 4b. park, readiness, wake-ups (code; the lead only names the wake-up rules) ---------
     def park_waiting(self) -> None:

@@ -16,6 +16,9 @@
     <div><label>Data feedback rounds before a judge decides</label><input type="number" min="1" max="5" name="data_feedback_rounds" value="{{ gs.data_feedback_rounds }}"></div>
     <div><label>Worker token budget</label><input type="number" min="1000" step="1000" name="worker_token_budget" value="{{ gs.worker_token_budget }}"></div>
     <div><label>Worker time limit (min)</label><input type="number" min="1" name="worker_time_limit_min" value="{{ gs.worker_time_limit_min }}"></div>
+    <div><label>Graph: new links per round</label><input type="number" min="0" max="50" name="graph_links_per_round" value="{{ gs.graph_links_per_round }}"></div>
+    <div><label>Graph: untested links per topic</label><input type="number" min="1" max="500" name="graph_open_links_per_topic" value="{{ gs.graph_open_links_per_topic }}"></div>
+    <div><label>Graph: archive untested after (days)</label><input type="number" min="60" max="90" name="graph_proposal_days" value="{{ gs.graph_proposal_days }}"></div>
     <div><label>Drop time limit (min)</label><input type="number" min="1" name="drop_time_limit_min" value="{{ gs.drop_time_limit_min }}"></div>
   </div>
 </div>

@@ -375,6 +375,9 @@ def create_app(store: Store, password: str, market_db: str | Path | None = None)
                 "worker_max_tool_calls": form.get("worker_max_tool_calls") or 15,
                 "worker_time_limit_min": form.get("worker_time_limit_min") or 10,
                 "drop_time_limit_min": form.get("drop_time_limit_min") or 60,
+                "graph_links_per_round": _num(form, "graph_links_per_round", 8),
+                "graph_open_links_per_topic": form.get("graph_open_links_per_topic") or 60,
+                "graph_proposal_days": form.get("graph_proposal_days") or 75,
                 "default_topic": parse_config(form),
             })
             store.save_settings(gs)
@@ -487,6 +490,38 @@ def create_app(store: Store, password: str, market_db: str | Path | None = None)
             store.log(None, "admin", "service_quota", f"{svc}: day {qd}, month {qm}, pause {_bool(form, 'pause_on_quota')}")
             return back("/health/apis", msg=f"Quota for {name} saved.")
         raise HTTPException(400, "unknown action")
+
+    @app.get("/health/graph", response_class=HTMLResponse)
+    def health_graph(request: Request, q: str = "", _=Depends(admin)):
+        from research_agent.graph import seed, upkeep
+        from research_agent.graph.core import Graph
+
+        g = Graph(store)
+        rep = upkeep.last_report(store)
+        ov = {**g.overview(), "unclassified": len(seed.unclassified_us(g)), "seeded": upkeep.last_run(g, "seed")}
+        return render(request, "health_graph.html", g=ov, q=q, found=g.lookup(q) if q.strip() else None, rep=rep,
+                      rep_at=datetime.fromisoformat(rep["at"]) if rep else None, dups=g.duplicates()[:20],
+                      research=g.research_links(), log=g.changes(30),
+                      titles={t["topic_id"]: t["title"] for t in store.list_topics(include_archived=True)})
+
+    @app.post("/health/graph/{action}")
+    async def health_graph_action(request: Request, action: str, _=Depends(admin)):
+        from research_agent.graph.core import Graph, GraphError
+
+        form = await request.form()
+        a, b = form.get("a", ""), form.get("b", "")
+        if action not in ("merge", "apart") or not (a.isdigit() and b.isdigit()):
+            raise HTTPException(404)
+        g = Graph(store)
+        if g.node(int(a)) is None or g.node(int(b)) is None:
+            raise HTTPException(404)
+        try:
+            if action == "merge":
+                return back("/health/graph", msg=g.merge(int(a), int(b), actor="admin") + ".")
+            g.keep_apart(int(a), int(b))
+        except GraphError as e:
+            return back("/health/graph", err=str(e))
+        return back("/health/graph", msg="Kept as two separate ideas.")
 
     @app.get("/health/logs", response_class=HTMLResponse)
     def health_logs(request: Request, source: str = "tick.log", q: str = "", level: str = "all", topic: str = "",

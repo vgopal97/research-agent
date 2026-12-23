@@ -5,6 +5,7 @@ Every drop row is a research round; the engine's readiness check decides whether
 (engine/readiness.py). Rounds are woken by events, not a timetable:
   1. load the day's market data once the exchange has published it
   2. find event triggers (unusual moves, new US filings) and merge them into one round
+  2a. knowledge graph: refresh the backbone and prune it weekly (graph/upkeep.py)
   2b. wake-ups: a new topic's first round, hypotheses whose data has landed, the lead's own
       timers (resolved by code every tick), new stakeholder questions
   3. the fallback schedule (cadence), only if no round ran lately
@@ -550,6 +551,8 @@ def tick(store: Store, market_db: Path, *, now_utc: datetime | None = None, mode
     try:
         if con is not None:
             _guard(store, rep, "event triggers", lambda: find_triggers(store, con, now, rep))
+            if load_data:
+                _guard(store, rep, "knowledge graph", lambda: graph_step(store, con, now, rep))
         _guard(store, rep, "event drops", lambda: request_event_drops(store, now, rep))
         _guard(store, rep, "wake-ups", lambda: refresh_wakeups(store, con, now, rep))
         _guard(store, rep, "wake rounds", lambda: request_wake_rounds(store, now, rep))
@@ -578,6 +581,12 @@ def tick(store: Store, market_db: Path, *, now_utc: datetime | None = None, mode
         apis.flush()
         save_tick(store, now, rep)
     return rep
+
+
+def graph_step(store: Store, con, now: datetime, rep: TickReport) -> None:
+    from research_agent.graph import upkeep
+
+    upkeep.step(store, con, now, rep.add)
 
 
 def llm_holds(models: dict) -> list[str]:

@@ -76,6 +76,10 @@ from research_agent.dataagent.feedback import TOOL as _DISPUTE  # noqa: E402
 
 TOOLS.append(_DISPUTE)
 
+from research_agent.graph import agents as _graph  # noqa: E402
+
+TOOLS += _graph.RESEARCH_TOOLS
+
 
 @dataclass
 class Toolbox:
@@ -114,6 +118,12 @@ class Toolbox:
         """Run a tool. Returns (text for the model, evidence_id or None, is_error)."""
         if name == "request_data":
             return self._request_data(args, caller)
+        if name in _graph.RESEARCH_NAMES:        # the graph is a map, so its answers get no evidence id
+            text, err = (_graph.lookup(self.store, args) if name == "graph_lookup" else
+                         _graph.propose(self.store, args, topic_id=self.topic_id, drop_id=self.drop_id, actor=caller))
+            telemetry.emit("tool", topic_id=self.topic_id, drop_id=self.drop_id, worker=caller, tool=name,
+                           ok=not err, ms=0, evidence_id=None, cached=False, error=text[:200] if err else None)
+            return text[:MAX_CHARS], None, err
         if name == "dispute_data":
             from research_agent.dataagent.feedback import dispute
 

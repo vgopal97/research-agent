@@ -308,3 +308,79 @@ wakeups = Table(
     Column("updated_at", DateTime, nullable=False),
 )
 WAKEUP_OPEN = ("waiting", "due")
+
+# ---- Knowledge graph -----------------------------------------------------------------------
+
+# Typed nodes and links shared by all topics (research_agent.graph; ordinary tables, no graph
+# database). Code is the only writer. status: proposed | tested | confirmed | archived. backbone
+# rows come from the seeding job (listings, sectors, indicators, regulators) and are never pruned.
+kg_nodes = Table(
+    "kg_nodes", metadata,
+    Column("node_id", Integer, primary_key=True),
+    Column("type", String(12), nullable=False),          # see graph.model.NODE_TYPES
+    Column("name", String(300), nullable=False),
+    Column("key", String(300), nullable=False),          # normalised name; companies: issuer id
+    Column("status", String(12), nullable=False),
+    Column("backbone", Boolean, nullable=False, default=False),
+    Column("origin", String(20), nullable=False),        # seed | research | data agent | admin
+    Column("attrs", JSON, nullable=False),               # data series, SIC, listing flags, distinct_from ...
+    Column("topic_id", Integer, ForeignKey("topics.topic_id", ondelete="SET NULL")),   # who proposed it
+    Column("merged_into", Integer),
+    Column("created_at", DateTime, nullable=False),
+    Column("updated_at", DateTime, nullable=False),
+    UniqueConstraint("type", "key"),
+)
+
+# Other names and identifiers: "nse:hdfcbank", "us:iren", "isin:...", "cik:...", normalised names.
+# One alias may point at several nodes (two companies can share a name); lookups then ask which.
+kg_aliases = Table(
+    "kg_aliases", metadata,
+    Column("alias", String(300), primary_key=True),
+    Column("node_id", Integer, ForeignKey("kg_nodes.node_id", ondelete="CASCADE"), primary_key=True, index=True),
+)
+
+kg_edges = Table(
+    "kg_edges", metadata,
+    Column("edge_id", Integer, primary_key=True),
+    Column("src", Integer, ForeignKey("kg_nodes.node_id", ondelete="CASCADE"), nullable=False),
+    Column("rel", String(16), nullable=False),           # see graph.model.RELS
+    Column("dst", Integer, ForeignKey("kg_nodes.node_id", ondelete="CASCADE"), nullable=False, index=True),
+    Column("direction", Integer, nullable=False, default=0),   # +1 same way, -1 opposite, 0 unclear / n.a.
+    Column("strength", String(10)),                      # weak | medium | strong
+    Column("share", Float),                              # exposed_to: share of revenue, 0-1
+    Column("confidence", Float, nullable=False, default=0.5),  # as of evidence_at; decays on read
+    Column("status", String(12), nullable=False),
+    Column("basis", String(10)),                         # what the status rests on: source | ledger
+    Column("backbone", Boolean, nullable=False, default=False),
+    Column("origin", String(20), nullable=False),
+    Column("note", Text),
+    Column("sources", JSON, nullable=False),             # facts: filing accessions, URLs, datasets
+    Column("topic_id", Integer, ForeignKey("topics.topic_id", ondelete="SET NULL")),
+    Column("evidence_at", DateTime),                     # last evidence that counted
+    Column("archived_why", String(200)),
+    Column("created_at", DateTime, nullable=False),
+    Column("updated_at", DateTime, nullable=False),
+    UniqueConstraint("src", "rel", "dst"),
+)
+
+# Which ledger claims test a link. stance +1: the claim being true supports the link; -1: it speaks against it.
+kg_edge_findings = Table(
+    "kg_edge_findings", metadata,
+    Column("edge_id", Integer, ForeignKey("kg_edges.edge_id", ondelete="CASCADE"), primary_key=True),
+    Column("finding_id", Integer, ForeignKey("findings.finding_id", ondelete="CASCADE"), primary_key=True),
+    Column("stance", Integer, nullable=False),
+)
+
+# Every change to the graph. Bulk seeding writes one line per run with counts.
+kg_log = Table(
+    "kg_log", metadata,
+    Column("log_id", Integer, primary_key=True),
+    Column("at", DateTime, nullable=False),
+    Column("actor", String(40), nullable=False),
+    Column("action", String(24), nullable=False),
+    Column("node_id", Integer),
+    Column("edge_id", Integer),
+    Column("topic_id", Integer),
+    Column("drop_id", Integer),
+    Column("detail", Text),
+)

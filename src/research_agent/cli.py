@@ -116,6 +116,13 @@ def main(argv: list[str] | None = None) -> int:
     da.add_argument("--link", default="", help="request: how the data links to the topic's stocks")
     da.add_argument("--state-db", help="topic state database (default: $RA_STATE_DB or data/state.sqlite)")
 
+    kg = sub.add_parser("graph", help="knowledge graph: refresh the backbone, place US companies, prune, look up")
+    kg.add_argument("action", choices=["seed", "classify", "prune", "show"])
+    kg.add_argument("arg", nargs="?", help="show: a name, or a company as EXCHANGE:SYMBOL")
+    kg.add_argument("--limit", type=int, default=300, help="classify: how many companies to read from SEC EDGAR")
+    kg.add_argument("--offline", action="store_true", help="seed: use only what the market database holds")
+    kg.add_argument("--state-db", help="topic state database (default: $RA_STATE_DB or data/state.sqlite)")
+
     mt = sub.add_parser("metrics", help="cost, quality and cache report from traces and the state DB")
     mt.add_argument("--days", type=int, default=30)
     mt.add_argument("--state-db", help="topic state database (default: $RA_STATE_DB or data/state.sqlite)")
@@ -154,6 +161,8 @@ def main(argv: list[str] | None = None) -> int:
         return _metrics(a)
     if a.cmd == "data":
         return _data(a)
+    if a.cmd == "graph":
+        return _graph(a)
 
     try:
         if a.cmd in ("init", "load", "check"):
@@ -411,6 +420,27 @@ def _data(a) -> int:
     except StateError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
+    return 0
+
+
+def _graph(a) -> int:
+    from research_agent.graph import seed, upkeep
+    from research_agent.graph.core import Graph
+    from research_agent.state.store import DEFAULT_STATE_DB, Store, make_engine
+
+    store = Store(make_engine(a.state_db or DEFAULT_STATE_DB))
+    if a.action == "seed":
+        con = db.connect_readonly(a.db)
+        try:
+            _print(seed.seed(store, con, online=not a.offline))
+        finally:
+            con.close()
+    elif a.action == "classify":
+        _print(seed.classify_us(store, limit=a.limit))
+    elif a.action == "prune":
+        _print(upkeep.prune(store))
+    else:
+        _print(Graph(store).lookup(a.arg or ""))
     return 0
 
 

@@ -1,0 +1,75 @@
+{% extends "base.html" %}
+{% block title %}Graph · Health{% endblock %}
+{% block body %}
+{% set here = "graph" %}
+<h1>Knowledge graph</h1>
+{% include "_health_nav.html" %}
+<p class="muted small">What the agents think drives what, on top of a fixed list of companies, sectors and indicators. Research adds links as proposed; evidence from later rounds moves them to tested and confirmed.</p>
+{% if g.empty %}
+<div class="card"><p class="empty">The graph is empty. The scheduler fills it on its next run after market data is loaded.</p></div>
+{% else %}
+<div class="tiles">
+  <div class="tile"><div class="n">{{ "{:,}".format(g.companies) }}</div><div class="l">companies</div></div>
+  <div class="tile"><div class="n">{{ "{:,}".format(g.links.confirmed) }}</div><div class="l">confirmed links</div></div>
+  <div class="tile"><div class="n">{{ "{:,}".format(g.links.tested) }}</div><div class="l">tested links</div></div>
+  <div class="tile"><div class="n">{{ "{:,}".format(g.links.proposed) }}</div><div class="l">waiting for a test</div></div>
+  <div class="tile"><div class="n">{{ "{:,}".format(g.links.archived) }}</div><div class="l">archived</div></div>
+</div>
+<p class="muted small" style="margin-top:-8px">Link counts leave out the {{ "{:,}".format(g.backbone_links) }} fixed ones. US companies still without a sector: {{ "{:,}".format(g.unclassified) }} (about 300 are placed each day). List refreshed {{ ist(g.seeded) }}.</p>
+
+<form method="get" action="/health/graph" class="card">
+  <h2>Look something up</h2>
+  <div class="actions"><input type="text" name="q" value="{{ q }}" aria-label="Name to look up" placeholder="US:IREN, NSE:HDFCBANK, Crude oil price" style="max-width:420px"><button class="btn primary">Look up</button></div>
+  {% if found %}
+    {% if found.error %}<p>{{ found.error[0]|upper }}{{ found.error[1:] }}.{% if found.similar %} Similar: {{ found.similar|join(", ") }}.{% endif %}</p>
+    {% else %}
+    <p style="margin-bottom:6px">{% for n in found.nodes %}<b>{{ n.name }}</b> <span class="muted small">{{ n.type }}, {{ n.status }}{% if n.data_series %}, data in {{ n.data_series.dataset }}.{{ n.data_series.column }}{% endif %}</span>{% if not loop.last %}<br>{% endif %}{% endfor %}</p>
+    <ul class="blockers small">{% for l in found.links %}<li>{{ l }}</li>{% else %}<li class="muted">No links yet.</li>{% endfor %}</ul>
+    {% if found.note %}<p class="muted small">Showing the {{ found.note }}.</p>{% endif %}
+    {% endif %}
+  {% endif %}
+</form>
+
+<div class="card">
+  <h2>Pruning report</h2>
+  {% if rep %}
+  <p class="small muted" style="margin-top:0">Last run {{ ist(rep_at) }}: {{ rep.summary }}. It runs weekly; untested links are archived after {{ rep.days }} days.</p>
+  {% for title, rows in (("Archived links", rep.archived_links), ("Changed status", rep.status_changes)) if rows %}
+  <h3 class="small">{{ title }}</h3>
+  <table class="small"><tr><th>Link</th><th>{{ "Why" if title == "Archived links" else "Change" }}</th></tr>
+  {% for r in rows[:50] %}<tr><td>{{ r.link }}</td><td>{{ r.why or (r["from"] ~ " to " ~ r.to) }}</td></tr>{% endfor %}</table>
+  {% if rows|length > 50 %}<p class="small muted">and {{ rows|length - 50 }} more</p>{% endif %}
+  {% endfor %}
+  {% if rep.archived_nodes %}<p class="small"><b>Archived ideas:</b> {{ rep.archived_nodes|join(", ") }}</p>{% endif %}
+  {% if rep.merged %}<p class="small"><b>Merged:</b> {{ rep.merged|join("; ") }}</p>{% endif %}
+  {% else %}<p class="empty">No pruning run yet.</p>{% endif %}
+</div>
+
+{% if dups %}
+<div class="card">
+  <h2>Possible duplicates</h2>
+  <table class="small"><tr><th>These two look alike</th><th class="num">Similarity</th><th></th></tr>
+  {% for score, a, b in dups %}
+  <tr><td>{{ a.name }} <span class="muted">({{ a.type }})</span><br>{{ b.name }} <span class="muted">({{ b.type }})</span></td><td class="num">{{ "%.0f"|format(score * 100) }}%</td>
+  <td><div class="actions">
+    <form class="inline" method="post" action="/health/graph/merge"><input type="hidden" name="a" value="{{ a.node_id }}"><input type="hidden" name="b" value="{{ b.node_id }}"><button class="btn">Merge into {{ b.name|truncate(30) }}</button></form>
+    <form class="inline" method="post" action="/health/graph/apart"><input type="hidden" name="a" value="{{ a.node_id }}"><input type="hidden" name="b" value="{{ b.node_id }}"><button class="btn">Keep both</button></form>
+  </div></td></tr>
+  {% endfor %}</table>
+</div>
+{% endif %}
+
+<div class="card">
+  <h2>Research links</h2>
+  {% if research %}
+  <table class="small"><tr><th>Link</th><th>Topic</th><th>Added</th></tr>
+  {% for r in research %}<tr><td>{{ r.text }}</td><td>{% if r.topic_id %}<a href="/topics/{{ r.topic_id }}">{{ titles.get(r.topic_id, r.topic_id) }}</a>{% else %}—{% endif %}</td><td style="white-space:nowrap">{{ ist(r.at, "%d %b %Y") }}</td></tr>{% endfor %}</table>
+  {% else %}<p class="empty">None yet. The next research round adds the links its hypotheses test.</p>{% endif %}
+</div>
+<div class="card">
+  <h2>Recent changes</h2>
+  <table class="small"><tr><th>When</th><th>Who</th><th>What</th></tr>
+  {% for x in log %}<tr><td style="white-space:nowrap">{{ ist(x.at, "%d %b, %H:%M") }}</td><td>{{ x.actor }}</td><td>{{ x.action|replace("_", " ") }}: {{ x.detail }}</td></tr>{% endfor %}</table>
+</div>
+{% endif %}
+{% endblock %}

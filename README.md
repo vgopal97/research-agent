@@ -269,6 +269,8 @@ may ask whether Python may accept incoming connections: allow it.
   records missing data as a gap. Set a daily or monthly quota, optionally pausing the service
   when it's reached. "Today" is the UTC day. A service that fails 3 times in a row emails the
   admin once a day.
+- **Graph** (`/health/graph`): the knowledge graph's size, a look-up box, the weekly pruning report,
+  possible duplicates to merge or keep apart, research links and recent changes.
 - **Logs** (`/health/logs`): `data/logs/*.log` (RA_LOG_DIR) and the model/tool traces, filtered
   by text, level, topic, drop or service, with keys and passwords masked; tick lines now carry a
   time and a source.
@@ -410,6 +412,33 @@ the worker model). The scout's web search uses the vendor's own search tool, so 
 must be `openai:` (Responses API) or `anthropic:`; it can still read pages and probe files
 without search on other models.
 
+## Knowledge graph
+
+One map, shared by all topics, of what drives what: themes, drivers, indicators, companies, sources,
+industries, places and policies, joined by typed links (`drives`, `measures`, `exposed_to`,
+`supplier_of`, `competitor_of`, `evidenced_by`, `part_of`). It lives in ordinary tables (`kg_*` in the
+state database); `src/research_agent/graph/` is the only code that writes them.
+
+- **Backbone** (`graph/seed.py`, no model): NSE, BSE and US listed companies, one node per issuer;
+  NSE's sector tree, with US companies placed by SIC code (300 a day from SEC EDGAR); sector indices,
+  macro indicators, their drivers, regulators and programmes. Refreshed weekly, never pruned.
+- **Research proposes meaning.** The planner sees the part of the graph within two links of the
+  topic's stocks, and declares which links each hypothesis tests. Workers can look things up
+  (`graph_lookup`) and suggest links (`propose_link`). Unknown companies are refused, and near-identical
+  names are read as the idea that already exists. The graph is a map, never citable evidence.
+- **The data agent keeps facts**: which dataset holds an indicator (`link_series`), and relationships
+  a source states (`add_relation`). One SEC filing makes a relationship tested, a second source
+  confirms it, and a web page alone leaves it proposed.
+- **Code decides status** from the findings ledger. *Tested*: evidence that counted exists for a claim
+  that tests the link. *Confirmed*: 85% or more, the claim is settled, and one supporting result was a
+  strong pattern test (30+ cases, out of sample, as the worker reported it). 15% or less archives the
+  link. There is no backtest engine yet, so these links carry `basis = ledger`.
+- **Pruning** (weekly): confidence halves its distance to 50% every 90 days, which can take a link
+  back to tested; links untested after 75 days are archived, not deleted; duplicates with the same
+  words are merged. Limits (8 new links per round, 60 untested per topic, 75 days) are on Settings.
+
+`ra graph seed | classify --limit N | prune | show US:IREN` runs the same steps by hand.
+
 ## Email
 
 The agent uses its own mailbox over SMTP + IMAP (a dedicated Gmail account with an app
@@ -470,6 +499,7 @@ src/research_agent/
   tools/              research tools; each returns a JSON-ready dict
   state/              topic state: schema, admin rules (config.py), store (the only writer)
   web/                admin dashboard (FastAPI, server-rendered templates)
+  graph/              knowledge graph: vocabulary, store, seeding, agent tools, pruning
   health/             outside-service counters and switches (apis.py), pipeline blockers, log viewer
   mail/               email: transport (SMTP/IMAP), building and parsing mail, reply router, gateway
   engine/             research drops: budgets, LLM wrapper, toolbox, workers, ledger, verifier, render

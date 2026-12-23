@@ -21,6 +21,7 @@ from research_agent.dataagent import spec as S
 from research_agent.dataagent.agent import DataAgent, _hosts, repair_prompt, request_prompt
 from research_agent.engine.budget import BudgetStop
 from research_agent.engine.llm import LLMError
+from research_agent.graph import agents as KG
 from research_agent.health import apis
 from research_agent.state import schema as SS
 from research_agent.state.store import StateError, Store, utcnow
@@ -140,8 +141,9 @@ def process_requests(store: Store, market_db: Path, make_llm: Callable[[int | No
         con = db.connect_readonly(market_db)
         try:
             agent = DataAgent(make_llm(r["topic_id"]), con, symbols=_symbols(store), allowed=_known_hosts(store),
-                              scout_fn=scout_fn)
-            res = agent.run(request_prompt(r, topic, fb, feed))
+                              scout_fn=scout_fn, store=store)
+            gaps = KG.topic_slice(store, topic).get("indicators_without_data") if topic else None
+            res = agent.run(request_prompt(r, topic, fb, feed, gaps))
         except BudgetStop as e:
             store.update_data_request(rid, status="open", detail=f"waiting: {e}")
             notes.add(f"R{rid}: waits ({e})")
@@ -158,6 +160,8 @@ def process_requests(store: Store, market_db: Path, make_llm: Callable[[int | No
             notes.add(f"R{rid}: already have it in {res.dataset}")
         elif res.decision == "feed":
             _accept(store, market_db, r, topic, res.spec, res.note, notes)
+        elif res.decision == "graph":
+            pass                                         # the facts below are the answer
         elif res.decision == "not_feasible":
             store.update_data_request(rid, status="not_feasible", detail=f"{res.note} | scout: {findings}")
             notes.add(f"R{rid} ({r['need'][:80]}): not feasible: {res.note}", tell_admin=True)
@@ -167,6 +171,27 @@ def process_requests(store: Store, market_db: Path, make_llm: Callable[[int | No
                                       detail=f"{res.note or res.stopped} | scout: {findings}")
             notes.add(f"R{rid}: data agent didn't finish ({res.note or res.stopped})"
                       + ("; giving up" if final else "; will retry"), tell_admin=final)
+        if res.facts:
+            _record_facts(store, market_db, r, res, agent.hosts(), notes)
+
+
+def _record_facts(store: Store, market_db: Path, req: dict, res, hosts: set[str], notes: Notes) -> None:
+    """Write the graph facts the data agent queued. They are the whole answer when it decided "graph"."""
+    from research_agent import db
+
+    rid = req["request_id"]
+    con = db.connect_readonly(market_db)
+    try:
+        ok, bad = KG.apply_facts(store, con, res.facts, hosts, req["topic_id"])
+    finally:
+        con.close()
+    if res.decision == "graph":
+        store.update_data_request(rid, status="done" if ok else "failed", detail=(
+            "in the knowledge graph (graph_lookup): " + "; ".join(ok) if ok else "; ".join(bad))[:1500])
+    if ok:
+        notes.add(f"R{rid}: knowledge graph: " + "; ".join(ok[:5]) + (f" and {len(ok) - 5} more" if len(ok) > 5 else ""))
+    if bad:
+        notes.add(f"R{rid}: knowledge graph refused: " + "; ".join(bad[:3]))
 
 
 def r_topic(req: dict) -> int | None:
@@ -435,6 +460,8 @@ def data_notes(store: Store, topic_id: int, since: datetime | None) -> list[str]
             out.append(f"R{r['request_id']} ({r['need'][:80]}): {r['detail'][:250]}")
         elif r["status"] == "one_off":
             out.append(f"R{r['request_id']}: {r['detail'][:200]} — unvalidated, used with care")
+        elif r["status"] == "done" and (r["detail"] or "").startswith("in the knowledge graph"):
+            out.append(f"R{r['request_id']}: {r['detail'][:400]}")
         elif r["status"] == "done" and r["feed_id"]:
             f = store.feed(r["feed_id"])
             out.append(f"R{r['request_id']}: new dataset ds_{f['name']} ({f['spec'].get('title', '')})")

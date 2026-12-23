@@ -47,6 +47,7 @@ SERVICES: dict[str, Service] = {
     "google": Service("Google Gemini", "llm", ("GEMINI_API_KEY", "GOOGLE_API_KEY"), "Billed per token.",
                       "every model call that uses Gemini"),
     "nse": Service("NSE archives", "market", (), "Daily bhavcopy, indices, corporate actions. No key."),
+    "bse": Service("BSE", "market", (), "Weekly list of BSE-listed companies for the knowledge graph. No key."),
     "massive": Service("Massive (US prices)", "market", ("MASSIVE_API_KEY", "POLYGON_API_KEY"),
                        "Free plan: 5 calls per minute (paced in code, MASSIVE_CALLS_PER_MIN)."),
     "edgar": Service("SEC EDGAR", "market", ("SEC_USER_AGENT",), "US filings. SEC allows 10 requests per second."),

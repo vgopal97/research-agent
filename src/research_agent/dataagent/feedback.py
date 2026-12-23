@@ -116,7 +116,7 @@ def record_reply(store, request_id: int, decision: str, note: str) -> None:
     rows = [r for r in store.feedback(request_id) if r["outcome"] == "pending"]
     if not rows:
         return
-    outcome = {"feed": "retried", "already_have": "defended", "not_feasible": "conceded"}.get(decision)
+    outcome = {"feed": "retried", "already_have": "defended", "graph": "retried", "not_feasible": "conceded"}.get(decision)
     if outcome:
         store.update_feedback(rows[-1]["feedback_id"], outcome=outcome, agent_reply=note[:1500])
 

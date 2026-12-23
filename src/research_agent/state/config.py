@@ -66,3 +66,7 @@ class GlobalSettings(BaseModel):
     # Data feedback: rounds of "research disputes the data, data agent retries" before a judge decides
     data_feedback_rounds: int = Field(2, ge=1, le=5)
     default_topic: TopicConfig = Field(default_factory=TopicConfig)
+    # Knowledge graph: how much research may add, and how long an untested link stays
+    graph_links_per_round: int = Field(8, ge=0, le=50)
+    graph_open_links_per_topic: int = Field(60, ge=1, le=500)
+    graph_proposal_days: int = Field(75, ge=60, le=90)
