@@ -240,3 +240,21 @@ def test_planned_pause_is_not_an_alert(proj, monkeypatch):
     os.utime(pause, (old, old))             # forgotten for over a day: alert after all
     rep = MN.maintain(*args, now_utc=later, mcfg=CFG, tr=tr, lock_wait_s=0)
     assert rep.problems and len(tr.sent) == 1
+
+
+def test_tick_waits_for_the_clock(monkeypatch, capsys):
+    from types import SimpleNamespace as NS
+
+    from research_agent import cli
+    from research_agent import service as SV
+
+    monkeypatch.setattr(SV.sys, "platform", "linux")
+    monkeypatch.setattr(SV.shutil, "which", lambda _: "/usr/bin/timedatectl")
+    monkeypatch.setattr(SV.subprocess, "run", lambda *a, **k: NS(returncode=0, stdout="no\n"))
+    assert SV.clock_synced() is False
+    assert cli._tick(NS()) == 0 and "clock not synced" in capsys.readouterr().out   # touches nothing
+    assert cli._maintain(NS()) == 0
+    monkeypatch.setattr(SV.subprocess, "run", lambda *a, **k: NS(returncode=0, stdout="yes\n"))
+    assert SV.clock_synced() is True
+    monkeypatch.setattr(SV.shutil, "which", lambda _: None)
+    assert SV.clock_synced() is True
