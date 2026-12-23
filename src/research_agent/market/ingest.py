@@ -22,7 +22,7 @@ def ingest_nse_equities(con, start: date, end: date, client: nse.NSEClient | Non
     client = client or nse.NSEClient()
     res = loader.start_load(con, "nse_bhavcopy", {"start": start, "end": end})
     ca_res = loader.start_load(con, "nse_corporate_actions", {"start": start, "end": end})
-    days_found, pr_missing = 0, 0
+    days_found, pr_missing, pr_unread = 0, 0, []
     try:
         for d in nse.weekdays(start, end):
             data = client.bhavcopy(d)
@@ -36,19 +36,26 @@ def ingest_nse_equities(con, start: date, end: date, client: nse.NSEClient | Non
             if pr is None:
                 pr_missing += 1
             else:
-                ca.load_corporate_actions(con, nse.parse_pr_corporate_actions(pr), nse.EXCHANGE, ca_res,
-                                          nse.publish_time(d))
+                try:
+                    actions = nse.parse_pr_corporate_actions(pr)
+                except ValueError as e:     # prices still load; the corporate-action load is marked failed
+                    log.warning("%s: %s", d, e)
+                    pr_unread.append(f"{d}: {e}")
+                else:
+                    ca.load_corporate_actions(con, actions, nse.EXCHANGE, ca_res, nse.publish_time(d))
             log.info("%s: %d stocks", d, len(df))
         res.messages.append(f"{days_found} trading days")
         if getattr(ca_res, "ca_unknown_symbols", 0):
             ca_res.messages.append(f"{ca_res.ca_unknown_symbols} listings for symbols not in price history skipped")
         if pr_missing:
             ca_res.messages.append(f"corporate-action file missing for {pr_missing} trading days")
+        if pr_unread:
+            ca_res.messages.append(f"{len(pr_unread)} files unreadable, first {pr_unread[0]}")
         ca.derive_adjustments(con, nse.EXCHANGE, start, end, res, nse.publish_time)
         if getattr(res, "unconfirmed_actions", 0):
             res.messages.append(f"{res.unconfirmed_actions} listed splits/bonuses not applied: "
                                 "prices on the listed ex-date show no such gap (see ra check)")
-        loader.finish_load(con, ca_res)
+        loader.finish_load(con, ca_res, status="failed" if pr_unread else "ok")
         loader.finish_load(con, res)
     except Exception as e:
         res.messages.append(f"failed: {e}")
