@@ -48,6 +48,7 @@ SERVICES: dict[str, Service] = {
     "google": Service("Google Gemini", "llm", ("GEMINI_API_KEY", "GOOGLE_API_KEY"), "Billed per token.",
                       "every model call that uses Gemini"),
     "nse": Service("NSE archives", "market", (), "Daily bhavcopy, indices, corporate actions. No key."),
+    "bse": Service("BSE", "market", (), "Weekly list of BSE-listed companies for the knowledge graph. No key."),
     "massive": Service("Massive (US prices)", "market", ("MASSIVE_API_KEY", "POLYGON_API_KEY"),
                        "Free plan: 5 calls per minute (paced in code, MASSIVE_CALLS_PER_MIN)."),
     "edgar": Service("SEC EDGAR", "market", ("SEC_USER_AGENT",), "US filings. SEC allows 10 requests per second."),
@@ -58,7 +59,9 @@ SERVICES: dict[str, Service] = {
                          "drop, plan and admin emails"),
     "mail_read": Service("Email reading (IMAP)", "mail", ("RA_MAIL_PASSWORD",),
                          "Stakeholder replies and plan approvals by email.", "reading replies and approvals"),
-    "web": Service("Web pages (data agent)", "web", (), "Pages the scout reads while looking for data sources."),
+    "web_search": Service("Web search (research)", "web", (), "Searches the workers ask for. The model provider runs and "
+                          "bills them; limits per round and per day are on Settings.", "the workers' web searches"),
+    "web": Service("Web pages", "web", (), "Pages the workers and the data scout read."),
 }
 FEED_PREFIX = "feed:"
 NO_ERROR_STATUS = {404}           # "not there" is an answer, not a failure
@@ -82,6 +85,7 @@ DEFAULT_PLANS: dict[str, dict] = {
     "mail_send": dict(plan="Gmail (free)", cost_usd_month=0.0, limits="About 500 recipients a day",
                       resets="rolling 24 hours"),
     "mail_read": dict(plan="Gmail (free)", cost_usd_month=0.0),
+    "web_search": dict(plan="Billed by the model provider", limits="About $10 per 1,000 searches, plus tokens"),
     "web": dict(plan="Public web pages", cost_usd_month=0.0),
 }
 # Feeds are named by the data agent; recognise known paid APIs by host.

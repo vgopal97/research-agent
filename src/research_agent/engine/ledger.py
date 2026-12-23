@@ -36,16 +36,23 @@ class Evidence:
     n_cases: int | None = None
     out_of_sample: bool = False
     evidence_ids: tuple[int, ...] = ()
+    unverified: bool = False  # rests on web pages only: no database result or filing behind it
+
+
+UNVERIFIED_KIND = "web"       # ledger kind for such evidence; it never helps to settle a claim
 
 
 def effective_bucket(e: Evidence) -> tuple[str, str | None]:
     """Apply the rubric's hard rules. Returns (bucket, reason if downgraded)."""
+    why = None
     b = e.bucket if e.bucket in LR else "anecdotal"
     if e.n_cases is not None and e.n_cases < 20 and b in ("strong", "moderate_strong") and e.kind == "quant":
         return "anecdotal", f"only {e.n_cases} cases (<20)"
     if b == "strong" and not (e.n_cases is not None and e.n_cases >= 30 and e.out_of_sample):
-        return "moderate", "strong needs n >= 30 and an out-of-sample check"
-    return b, None
+        b, why = "moderate", "strong needs n >= 30 and an out-of-sample check"
+    if e.unverified and LR[b] > LR["weak"]:
+        return "weak", "unverified web claim: no database result or filing confirms it"
+    return b, why
 
 
 @dataclass
@@ -84,6 +91,7 @@ def is_settled(log_odds: float, history: list[float], kinds: set[str]) -> bool:
     """Above 0.85 or below 0.15, moved < 0.2 (probability) over the last 2 drops, 2+ kinds of evidence.
     `history` is the claim's log-odds after each drop, oldest first, including the current one."""
     p = prob(log_odds)
+    kinds = kinds - {UNVERIFIED_KIND}
     if SETTLED_LOW <= p <= SETTLED_HIGH or len(kinds) < 2 or len(history) < SETTLED_DROPS + 1:
         return False
     recent = [prob(x) for x in history[-(SETTLED_DROPS + 1):]]

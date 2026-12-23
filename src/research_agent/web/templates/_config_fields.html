@@ -41,6 +41,8 @@
   <div><label>Monthly budget (USD)</label><input type="number" step="0.5" min="0" name="monthly_budget_usd" value="{{ cfg.monthly_budget_usd }}"></div>
   <div><label>Token budget per drop</label><input type="number" step="10000" min="10000" name="drop_token_budget" value="{{ cfg.drop_token_budget }}"></div>
   <div><label>Max workers per drop</label><input type="number" min="1" max="12" name="max_workers" value="{{ cfg.max_workers }}"></div>
+  <div><label>Web searches per round</label><input type="number" min="0" max="30" name="web_searches_per_round" value="{{ cfg.web_searches_per_round }}">
+    <div class="hint">Shared by the round's workers. 0 turns off web access for the topic.</div></div>
 </div>
 
 <h2 style="margin-top:20px">Approvals and ending</h2>

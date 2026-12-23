@@ -56,6 +56,10 @@ def headers_for(url: str, extra: dict | None = None) -> dict:
     host = urlparse(url).hostname or ""
     if host.endswith("sec.gov") and os.environ.get("SEC_USER_AGENT"):
         h["User-Agent"] = os.environ["SEC_USER_AGENT"]   # SEC asks for a contact in the UA
+    if host == "nseindia.com" or host.endswith(".nseindia.com"):
+        from research_agent.adapters.nse import NSEClient
+
+        h.update(NSEClient.HEADERS)                      # NSE refuses clients that don't look like a browser
     if extra:
         h.update(extra)
     return h
@@ -72,14 +76,17 @@ def service_for(url: str) -> str:
 
 
 def get(url: str, *, headers: dict | None = None, params: dict | None = None, max_bytes: int = MAX_BYTES,
-        allowed_hosts: set[str] | None = None, service: str | None = None) -> tuple[bytes, str, str]:
+        allowed_hosts: set[str] | None = None, service: str | None = None,
+        check_host=None) -> tuple[bytes, str, str]:
     """GET with manual redirects (each hop checked). Returns (body, content_type, final_url).
-    Counted on the health page under `service` (a feed passes "feed:<name>")."""
+    check_host(host) may raise FetchError to refuse a hop. Counted on the health page under `service` (a feed passes "feed:<name>")."""
     with apis.client(service or service_for(url), TRANSPORT, timeout=TIMEOUT, follow_redirects=False) as client:
         for _ in range(6):
             host = check_url(url)
             if allowed_hosts is not None and not any(host == h or host.endswith("." + h) for h in allowed_hosts):
                 raise FetchError(f"{host} is not one of this feed's hosts ({', '.join(sorted(allowed_hosts))})")
+            if check_host is not None:
+                check_host(host)
             try:
                 with client.stream("GET", url, headers=headers_for(url, headers), params=params) as r:
                     if r.is_redirect:

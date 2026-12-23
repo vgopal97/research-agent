@@ -44,7 +44,7 @@ TEMPLATE = """<!DOCTYPE html>
 {% for u in updates %}
 <tr><td style="padding:6px 4px;border-bottom:1px solid #f5f5f4;vertical-align:top;">{{ u.claim }}{% if u.status == 'settled' %} <span style="color:#15803d;">(settled)</span>{% endif %}</td>
 <td style="padding:6px 4px;border-bottom:1px solid #f5f5f4;vertical-align:top;white-space:nowrap;">{{ pct(u.before) }} → <b>{{ pct(u.after) }}</b>{% if u.capped %}<sup title="capped at ±1.5 log-odds per drop">cap</sup>{% endif %}</td>
-<td style="padding:6px 4px;border-bottom:1px solid #f5f5f4;vertical-align:top;color:#57534e;">{{ u.strength.replace('_', ' ') }} {{ u.kind }}{{ cite(u.evidence_ids) }}</td></tr>
+<td style="padding:6px 4px;border-bottom:1px solid #f5f5f4;vertical-align:top;color:#57534e;">{{ u.strength.replace('_', ' ') }} {{ u.kind }}{% if u.unverified %} <span style="color:#b45309;">(unverified web)</span>{% endif %}{{ cite(u.evidence_ids) }}</td></tr>
 {% endfor %}
 </table>
 {% endif %}
@@ -73,6 +73,11 @@ TEMPLATE = """<!DOCTYPE html>
 {% if c.next_steps %}
 <h2 style="font-size:16px;margin:22px 0 8px;">Next drop</h2>
 <ul style="padding-left:20px;margin:0;">{% for w in c.next_steps %}<li style="font-size:14px;line-height:1.55;">{{ w }}</li>{% endfor %}</ul>
+{% endif %}
+
+{% if links %}
+<h2 style="font-size:16px;margin:22px 0 8px;">Pages cited</h2>
+<ul style="padding-left:20px;margin:0;">{% for w in links %}<li style="font-size:13px;line-height:1.55;color:#57534e;">[{% for i in w.evidence_ids %}E{{ i }}{% if not loop.last %}, {% endif %}{% endfor %}] <a href="{{ w.url }}">{{ w.title }}</a>{% if not w.official %} (unverified){% endif %}</li>{% endfor %}</ul>
 {% endif %}
 
 {% if data_notes %}
@@ -132,7 +137,7 @@ def render_html(run, admin: bool = True) -> str:
     return _tmpl.render(
         title=run.ctx.get("title", run.topic["title"]), n=run.ctx.get("drop_number", "?"),
         when=now.strftime("%d %b %Y, %H:%M IST"), c=run.composed, updates=getattr(run, "view", None) or run.updates,
-        why=run.decision.why if getattr(run, "decision", None) else "", booked=getattr(run, "booked", []),
+        why=run.decision.why if getattr(run, "decision", None) else "", booked=getattr(run, "booked", []), links=getattr(run, "links", []),
         questions={q["item_id"]: q["question"] for q in run.ctx.get("backlog", [])},
         data_as_of=run.ctx.get("data_as_of", {}), data_notes=run.ctx.get("data_notes", []), unverified=run.unverified, gates=run.gates,
         plan=run.plan, worker_note=worker_note, admin=admin, cost=b.cost, tokens=b.tokens, calls=b.calls,

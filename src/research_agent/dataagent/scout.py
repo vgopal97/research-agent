@@ -15,6 +15,7 @@ from urllib.parse import urljoin, urlparse
 from research_agent.dataagent import fetch
 from research_agent.dataagent.loop import run_loop
 from research_agent.mail.messages import html_to_text
+from research_agent.webaccess.policy import BLOCKED
 
 SYSTEM = """You are a data scout for a stock research system (Indian NSE/BSE and US markets). Find
 where the requested data can be downloaded as files or a simple API: the source, a direct file
@@ -63,7 +64,7 @@ FINDINGS_SCHEMA = {
 }
 
 TOOLS = [
-    {"name": "web_search", "server": True, "max_uses": 8},
+    {"name": "web_search", "server": True, "max_uses": 8, "blocked_domains": list(BLOCKED)},
     {"name": "fetch_page",
      "description": "Read a web page as text, plus the links on it that look like data (csv, zip, json, "
                     "api, download). Public sites only.",

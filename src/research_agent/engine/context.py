@@ -8,6 +8,7 @@ from datetime import date, timedelta
 from research_agent.dataagent.service import data_notes
 from research_agent.engine.ledger import prob
 from research_agent.engine.toolbox import Toolbox
+from research_agent.graph.agents import topic_slice
 from research_agent.state.store import Store
 
 MAX_STOCKS = 15
@@ -83,6 +84,8 @@ def gather(store: Store, tb: Toolbox, topic: dict, drop_id: int) -> dict:
         "woke_for": [w["reason"] for w in woke if w["kind"] == "timer"],
         # Data the data agent added since the last drop; one-off fetches are unvalidated.
         "data_notes": data_notes(store, tid, last_drop),
+        # What the team links to these stocks: a map for planning, not evidence.
+        "knowledge_graph": topic_slice(store, topic),
     }
 
 

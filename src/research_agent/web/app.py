@@ -29,6 +29,7 @@ from research_agent.scheduler import next_scheduled_drop  # noqa: F401 - also us
 from research_agent.state import schema as S
 from research_agent.state.config import CADENCES, SOURCES, WEEKDAYS, GlobalSettings, TopicConfig
 from research_agent.state.store import TRANSITIONS, StateError, Store, resolve_stocks, utcnow
+from research_agent.webaccess.policy import BLOCKED, split_domains
 
 IST = ZoneInfo("Asia/Kolkata")
 TEMPLATES = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
@@ -115,6 +116,7 @@ def parse_config(form) -> TopicConfig:
         first_drop_max_days=_num(form, "first_drop_max_days", 3),
         weekly_round_budget_usd=_num(form, "weekly_round_budget_usd", 15.0),
         max_wakeups=_num(form, "max_wakeups", 3),
+        web_searches_per_round=_num(form, "web_searches_per_round", 8),
     )
 
 
@@ -359,7 +361,7 @@ def create_app(store: Store, password: str, market_db: str | Path | None = None)
 
     @app.get("/settings", response_class=HTMLResponse)
     def settings_page(request: Request, _=Depends(admin)):
-        return render(request, "settings.html", gs=store.get_settings().model_dump(), **form_ctx)
+        return render(request, "settings.html", web_blocked=", ".join(BLOCKED), gs=store.get_settings().model_dump(), **form_ctx)
 
     @app.post("/settings", response_class=HTMLResponse)
     async def save_settings(request: Request, _=Depends(admin)):
@@ -375,6 +377,13 @@ def create_app(store: Store, password: str, market_db: str | Path | None = None)
                 "worker_max_tool_calls": form.get("worker_max_tool_calls") or 15,
                 "worker_time_limit_min": form.get("worker_time_limit_min") or 10,
                 "drop_time_limit_min": form.get("drop_time_limit_min") or 60,
+                "graph_links_per_round": _num(form, "graph_links_per_round", 8),
+                "graph_open_links_per_topic": form.get("graph_open_links_per_topic") or 60,
+                "graph_proposal_days": form.get("graph_proposal_days") or 75,
+                "web_pages_per_round": _num(form, "web_pages_per_round", 20),
+                "web_daily_usd": _num(form, "web_daily_usd", 1.0),
+                "web_allow_domains": "\n".join(split_domains(form.get("web_allow_domains", ""))),
+                "web_block_domains": "\n".join(split_domains(form.get("web_block_domains", ""))),
                 "default_topic": parse_config(form),
             })
             store.save_settings(gs)
@@ -502,6 +511,38 @@ def create_app(store: Store, password: str, market_db: str | Path | None = None)
             store.log(None, "admin", "service_plan", f"{svc}: provider limit cleared")
             return back("/health/apis", msg=f"{name}: limit cleared; calls go to it again.")
         raise HTTPException(400, "unknown action")
+
+    @app.get("/health/graph", response_class=HTMLResponse)
+    def health_graph(request: Request, q: str = "", _=Depends(admin)):
+        from research_agent.graph import seed, upkeep
+        from research_agent.graph.core import Graph
+
+        g = Graph(store)
+        rep = upkeep.last_report(store)
+        ov = {**g.overview(), "unclassified": len(seed.unclassified_us(g)), "seeded": upkeep.last_run(g, "seed")}
+        return render(request, "health_graph.html", g=ov, q=q, found=g.lookup(q) if q.strip() else None, rep=rep,
+                      rep_at=datetime.fromisoformat(rep["at"]) if rep else None, dups=g.duplicates()[:20],
+                      research=g.research_links(), log=g.changes(30),
+                      titles={t["topic_id"]: t["title"] for t in store.list_topics(include_archived=True)})
+
+    @app.post("/health/graph/{action}")
+    async def health_graph_action(request: Request, action: str, _=Depends(admin)):
+        from research_agent.graph.core import Graph, GraphError
+
+        form = await request.form()
+        a, b = form.get("a", ""), form.get("b", "")
+        if action not in ("merge", "apart") or not (a.isdigit() and b.isdigit()):
+            raise HTTPException(404)
+        g = Graph(store)
+        if g.node(int(a)) is None or g.node(int(b)) is None:
+            raise HTTPException(404)
+        try:
+            if action == "merge":
+                return back("/health/graph", msg=g.merge(int(a), int(b), actor="admin") + ".")
+            g.keep_apart(int(a), int(b))
+        except GraphError as e:
+            return back("/health/graph", err=str(e))
+        return back("/health/graph", msg="Kept as two separate ideas.")
 
     @app.get("/health/telemetry", response_class=HTMLResponse)
     def health_telemetry(request: Request, service: str = "", errors: int = 0, q: str = "", hours: int = 24,

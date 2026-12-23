@@ -43,6 +43,7 @@ def models_from_env() -> dict[str, ModelSpec]:
             # milestone 5: the data agent writes feed specs (rare, needs care); the scout browses
             "data": parse_spec(os.environ.get("RA_DATA_MODEL", lead)),
             "scout": parse_spec(os.environ.get("RA_SCOUT_MODEL", worker)),
+            "search": parse_spec(os.environ.get("RA_SEARCH_MODEL", worker)),    # runs web_search for the workers
             "scope": parse_spec(os.environ.get("RA_SCOPE_MODEL", worker)),
             "judge": parse_spec(os.environ.get("RA_JUDGE_MODEL", worker))}
 
@@ -120,7 +121,8 @@ class LLM:
                     endpoint=f"{spec.provider}:{spec.model}",
                     info={**ctx, "model": spec.model, "answered_by": reply.model, "tokens": tokens,
                           "input": reply.usage.input_tokens, "output": reply.usage.output_tokens,
-                          "cost": round(cost, 6), "stop": reply.stop, "tool_calls": len(reply.tool_calls),
+                          "cost": round(cost, 6), "searches": reply.usage.searches,
+                          "stop": reply.stop, "tool_calls": len(reply.tool_calls),
                           "fallback_from": fell_from})
         u = reply.usage
         telemetry.emit("llm", **tags, ok=True, ms=tm.ms, stop=reply.stop, answered_by=reply.model,

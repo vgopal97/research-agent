@@ -55,7 +55,8 @@ class AnthropicProvider:
             if t.get("server"):
                 if t["name"] != "web_search":
                     raise ProviderError(f"server tool {t['name']} is not supported by the Anthropic adapter")
-                out.append({"type": "web_search_20260318", "name": "web_search", "max_uses": t.get("max_uses", 5)})
+                out.append({"type": "web_search_20260318", "name": "web_search", "max_uses": t.get("max_uses", 5),
+                            **{k: list(t[k]) for k in ("allowed_domains", "blocked_domains") if t.get(k)}})
             else:
                 out.append({"name": t["name"], "description": t["description"], "input_schema": t["input_schema"],
                             **({"strict": True} if t.get("strict") else {})})
@@ -109,9 +110,28 @@ class AnthropicProvider:
         u = resp.usage
         g = lambda k: (u.get(k) if isinstance(u, dict) else getattr(u, k, None)) or 0  # noqa: E731
         usage = Usage(g("input_tokens"), g("output_tokens"), g("cache_read_input_tokens"),
-                      g("cache_creation_input_tokens"))
+                      g("cache_creation_input_tokens"), searches=self._searches(u))
         detail = ""
         if stop == "refusal" and getattr(resp, "stop_details", None):
             detail = str(getattr(resp.stop_details, "category", "") or "")
         return Reply(text, calls, stop, usage, getattr(resp, "model", None) or model, self.name,
-                     native=resp.content, detail=detail)
+                     native=resp.content, detail=detail, citations=self._citations(resp.content))
+
+    @staticmethod
+    def _searches(u) -> int:
+        s = u.get("server_tool_use") if isinstance(u, dict) else getattr(u, "server_tool_use", None)
+        return ((s.get("web_search_requests") if isinstance(s, dict) else getattr(s, "web_search_requests", 0)) or 0) \
+            if s else 0
+
+    @staticmethod
+    def _citations(content) -> list[dict]:
+        out = []
+        for b in content:
+            kind = getattr(b, "type", None)
+            if kind == "text":
+                out += [{"url": c.url, "title": getattr(c, "title", "") or "", "cited": True}
+                        for c in getattr(b, "citations", None) or [] if getattr(c, "url", None)]
+            elif kind == "web_search_tool_result" and isinstance(b.content, list):   # an object: the search failed
+                out += [{"url": r.url, "title": getattr(r, "title", "") or "", "cited": False} for r in b.content
+                        if getattr(r, "url", None)]
+        return out

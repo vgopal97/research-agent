@@ -37,6 +37,7 @@ UDIFF_START = date(2024, 7, 8)
 PR_URL = ARCHIVES + "/archives/equities/bhavcopy/pr/PR{dmy2}.zip"
 INDEX_CLOSE_URL = ARCHIVES + "/content/indices/ind_close_all_{dmy}.csv"
 NIFTY500_URL = ARCHIVES + "/content/indices/ind_nifty500list.csv"
+TOTAL_MARKET_URL = ARCHIVES + "/content/indices/ind_niftytotalmarket_list.csv"   # ~750 stocks, with industry
 
 # Equity series in order of preference when a stock trades in several on one day.
 SERIES_PREFERENCE = ["EQ", "BE", "BZ", "SM", "ST", "SZ"]
@@ -232,6 +233,9 @@ class NSEClient:
 
     def nifty500(self) -> bytes | None:
         return self.get(NIFTY500_URL)
+
+    def total_market(self) -> bytes | None:
+        return self.get(TOTAL_MARKET_URL)
 
 
 def weekdays(start: date, end: date):

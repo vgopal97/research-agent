@@ -56,7 +56,8 @@ TOOLS = [
      "description": "One read-only DuckDB SQL query over the whole market database (at most 50 rows back; "
                     "aggregate in SQL). Use views prices_latest, price_adjustments_latest, "
                     "index_levels_latest, fx_rates_latest and tables securities, security_ids, "
-                    "corporate_actions, index_members, filings, catalog. Use catalog_search first if unsure.",
+                    "corporate_actions, index_members, filings, catalog. In security_ids a ticker is in value,"
+                    " with id_type 'US' or 'NSE' (never 'ticker' or 'symbol'). Use catalog_search first if unsure.",
      "input_schema": {"type": "object", "properties": {"query": {"type": "string"}},
                       "required": ["query"], "additionalProperties": False}},
     {"name": "catalog_search",
@@ -76,6 +77,13 @@ from research_agent.dataagent.feedback import TOOL as _DISPUTE  # noqa: E402
 
 TOOLS.append(_DISPUTE)
 
+from research_agent.graph import agents as _graph  # noqa: E402
+
+TOOLS += _graph.RESEARCH_TOOLS
+from research_agent.webaccess import access as webaccess  # noqa: E402
+
+TOOLS += webaccess.TOOLS
+
 
 @dataclass
 class Toolbox:
@@ -89,6 +97,13 @@ class Toolbox:
     key_locks: dict = field(default_factory=dict)
     topic: dict | None = None               # set by the drop, for request_data scope checks
     hypothesis_ids: set = field(default_factory=set)
+    web: object = None                      # webaccess.access.WebAccess, set by the drop; None: no web
+
+    def tools(self) -> list[dict]:
+        """The tools a worker gets: no web tools when web access is off for the topic."""
+        if self.web is not None and self.web.enabled:
+            return TOOLS
+        return [t for t in TOOLS if t["name"] not in webaccess.NAMES]
 
     def _run(self, name: str, a: dict) -> dict:
         cur = self.con.cursor()
@@ -114,6 +129,12 @@ class Toolbox:
         """Run a tool. Returns (text for the model, evidence_id or None, is_error)."""
         if name == "request_data":
             return self._request_data(args, caller)
+        if name in _graph.RESEARCH_NAMES:        # the graph is a map, so its answers get no evidence id
+            text, err = (_graph.lookup(self.store, args) if name == "graph_lookup" else
+                         _graph.propose(self.store, args, topic_id=self.topic_id, drop_id=self.drop_id, actor=caller))
+            telemetry.emit("tool", topic_id=self.topic_id, drop_id=self.drop_id, worker=caller, tool=name,
+                           ok=not err, ms=0, evidence_id=None, cached=False, error=text[:200] if err else None)
+            return text[:MAX_CHARS], None, err
         if name == "dispute_data":
             from research_agent.dataagent.feedback import dispute
 
@@ -140,8 +161,12 @@ class Toolbox:
         if hit:
             eid, text = hit
             return f"evidence_id: E{eid} (cached)\n{text}", eid, False
+        source_type = "tool"
         try:
-            out = self._run(name, args)
+            if name in webaccess.NAMES:
+                out, source_type = self._web(name, args, caller)
+            else:
+                out = self._run(name, args)
         except (ToolError, KeyError, TypeError, ValueError) as e:
             return f"error: {e}", None, True
         except Exception as e:  # duckdb errors etc.: report, don't crash the worker
@@ -149,11 +174,20 @@ class Toolbox:
         text = json.dumps(out, default=str)
         if len(text) > MAX_CHARS:
             text = text[:MAX_CHARS] + ' ... [truncated: narrow the query or aggregate in SQL]'
-        eid = self.store.add_evidence(self.topic_id, self.drop_id, "tool",
+        eid = self.store.add_evidence(self.topic_id, self.drop_id, source_type,
                                       f"{name} {key[1]}" + (f" ({caller})" if caller else ""), text)
         with self.lock:
             self.cache[key] = (eid, text)
         return f"evidence_id: E{eid}\n{text}", eid, False
+
+    def _web(self, name: str, args: dict, caller: str) -> tuple[dict, str]:
+        """Returns (result, evidence type): "filing" for an official document, else "web" (unverified)."""
+        if self.web is None or self.as_of is not None:      # a back-dated run must not see today's web
+            raise ToolError("web access is not available in this run")
+        if name == "web_search":
+            return self.web.search(args["query"], args.get("sites"), caller), "web"
+        out, official = self.web.fetch(args["url"], args.get("find", ""), args.get("offset", 0), caller)
+        return out, "filing" if official else "web"
 
     def _request_data(self, args: dict, caller: str) -> tuple[str, int | None, bool]:
         from research_agent.dataagent.service import submit_request
