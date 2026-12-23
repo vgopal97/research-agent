@@ -266,3 +266,109 @@ def test_log_viewer_filters_and_masks(web):
     r = web.get("/health/logs", params={"source": "tick.log", "level": "warning"})
     assert "rate limited" in r.text and "loaded NSE" not in r.text
     assert "No such log" in web.get("/health/logs", params={"source": "../state.sqlite"}).text
+
+
+# ---- telemetry, plans, limits and fallbacks ---------------------------------------------------------
+def test_each_request_is_recorded_without_keys(store):
+    def handler(req):
+        if req.url.path == "/bad":
+            return httpx.Response(401, text='{"error": "invalid apiKey=SECRETSECRET"}')
+        return httpx.Response(200, content=b"abc", headers={"content-length": "3"})
+
+    c = _client(handler)
+    c.get("https://api.massive.com/v2/ok?apiKey=SECRETSECRET")
+    c.get("https://api.massive.com/bad?apiKey=SECRETSECRET")
+    apis.flush()
+    rows = apis.calls(store.eng, since=utcnow() - timedelta(hours=1), service="massive")
+    assert [r["endpoint"] for r in rows] == ["api.massive.com/bad", "api.massive.com/v2/ok"]
+    bad, ok = rows
+    assert ok["status"] == 200 and ok["bytes_in"] == 3 and ok["method"] == "GET"
+    assert bad["status"] == 401 and not bad["ok"] and "SECRET" not in bad["info"]["response"]
+    st = apis.call_stats(store.eng, since=utcnow() - timedelta(hours=1))[0]
+    assert st["requests"] == 2 and st["errors"] == 1 and st["p50"] is not None
+    assert apis.calls(store.eng, since=utcnow() - timedelta(hours=1), errors_only=True)[0]["status"] == 401
+
+
+def test_http_402_marks_the_plan_limited_and_stop_blocks(store):
+    c = _client(lambda req: httpx.Response(402, text="out of points"), "feed:news")
+    c.get("https://api.worldnewsapi.com/search-news")
+    assert apis.blocked("feed:news") is None               # default: keep calling
+    apis.set_plan(store.eng, "feed:news", on_limit="stop")
+    assert apis.blocked("feed:news").startswith("at its limit")
+    apis.set_plan(store.eng, "feed:news", limited_until=None)
+    assert apis.blocked("feed:news") is None
+
+
+def test_plan_defaults_and_overrides(store):
+    p = apis.plan_for("feed:wn", None, host="api.worldnewsapi.com")
+    assert p["plan"] == "World News API Reporter" and p["cost_usd_month"] == 39.0 and p["defaulted"]
+    apis.set_plan(store.eng, "massive", plan="Starter", cost_usd_month=29.0)
+    p = apis.plan_for("massive", apis.plans(store.eng)["massive"])
+    assert p["plan"] == "Starter" and p["limits"].startswith("5 calls") and not p["defaulted"]
+    with pytest.raises(ValueError):
+        apis.set_plan(store.eng, "massive", on_limit="explode")
+
+
+class _LimitedProv(_Prov):
+    def complete(self, **kw):
+        from research_agent.engine.providers import ProviderError
+
+        self.calls += 1
+        raise ProviderError("429 You exceeded your current quota (insufficient_quota)")
+
+
+def _llm(store, provs, models):
+    tid = store.create_topic(title="T", question="Q?", markets=["NSE"], start=True)
+    return LLM(UsageBudget(store, tid, store.get_settings()), models=models, providers=provs)
+
+
+def test_llm_falls_back_when_provider_is_at_its_limit(store):
+    bad, good = _LimitedProv(), _Prov()
+    llm = _llm(store, {"openai": bad, "anthropic": good}, {"worker": ModelSpec("openai", "gpt-x")})
+    apis.set_plan(store.eng, "openai", on_limit="fallback", fallback="anthropic:claude-sonnet-5-5")
+    llm.create(role="worker", system="s", messages=[{"role": "user", "content": "hi"}])
+    assert bad.calls == 1 and good.calls == 1
+    assert apis.blocked("openai").startswith("at its limit")
+    llm.create(role="worker", system="s", messages=[{"role": "user", "content": "hi"}])
+    assert bad.calls == 1 and good.calls == 2              # goes straight to the fallback now
+    apis.flush()
+    rows = apis.calls(store.eng, since=utcnow() - timedelta(hours=1))
+    assert rows[0]["service"] == "anthropic" and rows[0]["info"]["fallback_from"] == "openai:gpt-x"
+    assert any(r["service"] == "openai" and not r["ok"] for r in rows)
+    models = {r: ModelSpec("openai", "gpt-x") for r in SC.DROP_ROLES}
+    assert SC.llm_holds(models) == []                      # drops keep running on the fallback
+
+
+def test_llm_without_fallback_stops_after_limit(store):
+    bad = _LimitedProv()
+    llm = _llm(store, {"openai": bad}, {"worker": ModelSpec("openai", "gpt-x")})
+    apis.set_plan(store.eng, "openai", on_limit="stop")
+    with pytest.raises(LLMError, match="quota"):
+        llm.create(role="worker", system="s", messages=[{"role": "user", "content": "hi"}])
+    with pytest.raises(LLMError, match="at its limit"):
+        llm.create(role="worker", system="s", messages=[{"role": "user", "content": "hi"}])
+    assert bad.calls == 1
+
+
+def test_plan_form_and_telemetry_page(web, store):
+    r = web.post("/health/apis", data={"service": "openai", "action": "plan", "plan": "Tier 2", "cost_usd_month": "20",
+                                       "on_limit": "fallback", "fallback": "anthropic:claude-sonnet-5-5",
+                                       "quota_day": "500", "billing_url": "https://platform.openai.com/x"})
+    assert r.status_code == 303 and "err" not in r.headers["location"]
+    p = apis.plans(store.eng)["openai"]
+    assert p["plan"] == "Tier 2" and p["fallback"] == "anthropic:claude-sonnet-5-5"
+    assert _row(store, "openai")["quota_day"] == 500 and _row(store, "openai")["pause_on_quota"]
+    for bad in ({"on_limit": "fallback", "fallback": "openai:gpt-x"}, {"billing_url": "javascript:alert(1)"},
+                {"cost_usd_month": "abc"}):
+        r = web.post("/health/apis", data={"service": "openai", "action": "plan", **bad})
+        assert "err=" in r.headers["location"]
+    r = web.post("/health/apis", data={"service": "massive", "action": "plan", "on_limit": "fallback",
+                                       "fallback": "anthropic:x"})
+    assert "err=" in r.headers["location"]
+    _client(lambda req: httpx.Response(500, text="boom"), "nse").get("https://nsearchives.nseindia.com/a")
+    page = web.get("/health/telemetry", params={"service": "nse", "errors": 1}).text
+    assert "nsearchives.nseindia.com/a" in page and "boom" in page
+    assert web.get("/health/apis").status_code == 200
+    assert 'role="switch"' in web.get("/health/apis").text
+    for h in (1, 168, 720):
+        assert web.get("/health/telemetry", params={"hours": h}).status_code == 200

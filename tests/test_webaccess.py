@@ -107,6 +107,9 @@ def test_search_returns_provider_links_and_is_marked_unverified(store, market_db
     assert math.isclose(log[0]["cost_usd"], 0.01)
     # the fee is in the drop's own cost too, so every existing budget sees it
     assert store.get_drop(r.tid, r.did)["cost_usd"] >= 0.01
+    apis.flush()
+    call = apis.calls(store.eng, since=utcnow() - timedelta(minutes=5), service="web_search")[0]
+    assert call["ok"] and "defence order" in call["endpoint"] and call["info"]["searches"] == 1
 
 
 def test_repeat_search_comes_from_the_cache_for_free(store, market_db):

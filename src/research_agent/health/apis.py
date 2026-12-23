@@ -15,14 +15,15 @@ from __future__ import annotations
 
 import atexit
 import os
+import re
 import ssl
 import threading
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import httpx
-from sqlalchemy import func, insert, select, update
+from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 
@@ -65,6 +66,39 @@ SERVICES: dict[str, Service] = {
 FEED_PREFIX = "feed:"
 NO_ERROR_STATUS = {404}           # "not there" is an answer, not a failure
 FLUSH_EVERY_S, FLUSH_EVERY_N, STATUS_TTL_S = 5.0, 50, 15.0
+ON_LIMIT = ("continue", "stop", "fallback")
+CALLS_KEEP_DAYS = 30
+
+# What we know about each service's plan; the admin can change any of it on the APIs page.
+DEFAULT_PLANS: dict[str, dict] = {
+    "openai": dict(plan="Pay as you go", limits="Usage-tier rate limits; spend capped by the budgets on Settings",
+                   resets="monthly billing", billing_url="https://platform.openai.com/settings/organization/billing"),
+    "anthropic": dict(plan="Pay as you go", limits="Usage-tier rate limits; spend capped by the budgets on Settings",
+                      resets="monthly billing", billing_url="https://platform.claude.com/settings/billing"),
+    "google": dict(plan="Gemini API", limits="Per-project rate limits", billing_url="https://aistudio.google.com/"),
+    "massive": dict(plan="Free (Basic)", cost_usd_month=0.0, limits="5 calls a minute, end-of-day data",
+                    billing_url="https://massive.com/dashboard"),
+    "edgar": dict(plan="Free public API", cost_usd_month=0.0, limits="10 requests a second; contact in User-Agent"),
+    "nse": dict(plan="Free public archives", cost_usd_month=0.0),
+    "fred": dict(plan="Free public data", cost_usd_month=0.0),
+    "nasdaq": dict(plan="Free public endpoint", cost_usd_month=0.0),
+    "mail_send": dict(plan="Gmail (free)", cost_usd_month=0.0, limits="About 500 recipients a day",
+                      resets="rolling 24 hours"),
+    "mail_read": dict(plan="Gmail (free)", cost_usd_month=0.0),
+    "web_search": dict(plan="Billed by the model provider", limits="About $10 per 1,000 searches, plus tokens"),
+    "web": dict(plan="Public web pages", cost_usd_month=0.0),
+}
+# Feeds are named by the data agent; recognise known paid APIs by host.
+HOST_PLANS: dict[str, dict] = {
+    "worldnewsapi.com": dict(plan="World News API Reporter", cost_usd_month=39.0,
+                             limits="500 points a day (search = 1 point + 0.01 per result)", resets="05:30 IST daily",
+                             billing_url="https://worldnewsapi.com/console/"),
+    "benzinga.com": dict(plan="Benzinga sandbox key", cost_usd_month=0.0, limits="Dow 30 tickers only, 25 per page"),
+}
+# A model provider's own "you're out" errors: rate limits pass in minutes, quota and billing in hours.
+_RATE = re.compile(r"\b429\b|rate.?limit|too many requests", re.I)
+_QUOTA = re.compile(r"insufficient_quota|quota|exceeded your current|credit balance|billing|\b402\b", re.I)
+RATE_COOLDOWN, QUOTA_COOLDOWN = timedelta(minutes=2), timedelta(hours=1)
 
 
 class ServiceDisabled(RuntimeError):
@@ -106,7 +140,9 @@ class _Tracker:
     pending: dict[tuple[str, str], _Pending] = field(default_factory=dict)
     n_pending: int = 0
     last_flush: float = field(default_factory=time.monotonic)
+    calls: list[dict] = field(default_factory=list)
     status: dict[str, dict] = field(default_factory=dict)
+    plans: dict[str, dict] = field(default_factory=dict)
     status_at: float = 0.0
     lock: threading.RLock = field(default_factory=threading.RLock)
 
@@ -120,7 +156,7 @@ def bind(engine: Engine | None) -> None:
         if _T.engine is not None and _T.engine is not engine:
             _flush_locked()
         _T.engine = engine
-        _T.status, _T.status_at = {}, 0.0
+        _T.status, _T.plans, _T.status_at = {}, {}, 0.0
 
 
 def bound() -> Engine | None:
@@ -135,6 +171,7 @@ def _load_status() -> dict[str, dict]:
     if now - _T.status_at > STATUS_TTL_S:
         with _T.engine.connect() as c:
             _T.status = {r["service"]: dict(r) for r in c.execute(select(S.api_services)).mappings()}
+            _T.plans = {r["service"]: dict(r) for r in c.execute(select(S.api_plans)).mappings()}
         _T.status_at = now
     return _T.status
 
@@ -154,21 +191,63 @@ def usage(service: str, since_day: str) -> int:
     return int(n)
 
 
+def on_limit(service: str) -> str:
+    with _T.lock:
+        _load_status()
+        return (_T.plans.get(service) or {}).get("on_limit") or "continue"
+
+
 def blocked(service: str) -> str | None:
     """Why calls to this service are blocked right now ("switched off", "over its daily quota"), or None."""
     with _T.lock:
         st = _load_status().get(service)
-        if not st:
-            return None
-        if not st["enabled"]:
+        pl = _T.plans.get(service) or {}
+        mode = pl.get("on_limit") or "continue"
+        if st and not st["enabled"]:
             return "switched off"
-        if st["pause_on_quota"]:
+        if mode != "continue" and pl.get("limited_until") and pl["limited_until"] > utcnow():
+            return f"at its limit ({pl.get('limited_reason') or 'provider limit'})"
+        if st and (st["pause_on_quota"] or mode != "continue"):
             today = day_key()
             if st["quota_day"] and usage(service, today) >= st["quota_day"]:
                 return "paused: daily quota reached"
             if st["quota_month"] and usage(service, today[:8] + "01") >= st["quota_month"]:
                 return "paused: monthly quota reached"
         return None
+
+
+def limit_kind(error: str) -> str | None:
+    """'rate' or 'quota' when a provider's error says we're over a limit."""
+    if _QUOTA.search(error or ""):
+        return "quota"
+    if _RATE.search(error or ""):
+        return "rate"
+    return None
+
+
+def mark_limited(service: str, error: str, kind: str | None = None) -> None:
+    """The provider said we're out: remember until when, so on_limit can stop or reroute calls."""
+    kind = kind or limit_kind(error) or "rate"
+    until = utcnow() + (QUOTA_COOLDOWN if kind == "quota" else RATE_COOLDOWN)
+    if _T.engine is None:
+        return
+    try:
+        set_plan(_T.engine, service, limited_until=until, limited_reason=redact(error)[:300])
+    except Exception:  # noqa: BLE001 - never fail the call over this
+        pass
+
+
+def fallback_spec(service: str) -> str | None:
+    """The "provider:model" to use instead when this service is blocked and on_limit says fall back."""
+    with _T.lock:
+        _load_status()
+        pl = _T.plans.get(service) or {}
+    if (pl.get("on_limit") or "continue") != "fallback" or not pl.get("fallback"):
+        return None
+    target = pl["fallback"]
+    if target.split(":", 1)[0] == service or blocked(target.split(":", 1)[0]):
+        return None
+    return target
 
 
 def check(service: str) -> None:
@@ -178,9 +257,14 @@ def check(service: str) -> None:
 
 
 # ---- recording ---------------------------------------------------------------------------------
-def record(service: str, *, ok: bool, ms: int = 0, error: str | None = None, tokens: int = 0) -> None:
+def record(service: str, *, ok: bool, ms: int = 0, error: str | None = None, tokens: int = 0,
+           method: str | None = None, endpoint: str | None = None, status: int | None = None,
+           bytes_out: int | None = None, bytes_in: int | None = None, info: dict | None = None) -> None:
     now = utcnow()
     with _T.lock:
+        _T.calls.append(dict(at=now, service=service, method=method, endpoint=(endpoint or "")[:300] or None,
+                             status=status, ok=ok, ms=max(int(ms), 0), bytes_out=bytes_out, bytes_in=bytes_in,
+                             error=redact(error)[:1000] if error else None, info=info or None))
         p = _T.pending.setdefault((service, day_key(now)), _Pending())
         p.requests += 1
         p.ms += max(int(ms), 0)
@@ -204,16 +288,19 @@ def flush() -> None:
 def _flush_locked() -> None:
     _T.last_flush = time.monotonic()
     if _T.engine is None:          # nowhere to write: drop the counts
-        _T.pending, _T.n_pending = {}, 0
+        _T.pending, _T.n_pending, _T.calls = {}, 0, []
         return
     if not _T.pending:
         return
     batch, _T.pending, _T.n_pending = _T.pending, {}, 0
+    calls, _T.calls = _T.calls, []
     try:
         with _T.engine.begin() as c:
             for (svc, day), p in batch.items():
                 _add_usage(c, svc, day, p)
                 _update_service(c, svc, p)
+            if calls:
+                c.execute(insert(S.api_calls), calls)
     except Exception:  # noqa: BLE001 - counting must never break the call that was counted
         pass
 
@@ -272,6 +359,93 @@ def configure(engine: Engine, service: str, **vals) -> None:
     invalidate()
 
 
+def plan_for(service: str, row: dict | None = None, host: str = "") -> dict:
+    """The service's plan: the admin's values over what we know (DEFAULT_PLANS, HOST_PLANS)."""
+    base = dict(DEFAULT_PLANS.get(service, {}))
+    for suffix, p in HOST_PLANS.items():
+        if host and (host == suffix or host.endswith("." + suffix)):
+            base = {**base, **p}
+    out = {k: base.get(k) for k in ("plan", "cost_usd_month", "limits", "resets", "billing_url", "notes")}
+    out.update(on_limit="continue", fallback=None, limited_until=None, limited_reason=None)
+    for k, v in (row or {}).items():
+        if k in out and v not in (None, ""):
+            out[k] = v
+    out["defaulted"] = not row or not row.get("plan")
+    return out
+
+
+def plans(engine: Engine) -> dict[str, dict]:
+    with engine.connect() as c:
+        return {r["service"]: dict(r) for r in c.execute(select(S.api_plans)).mappings()}
+
+
+def set_plan(engine: Engine, service: str, **vals) -> None:
+    allowed = {"plan", "cost_usd_month", "limits", "resets", "billing_url", "notes", "on_limit", "fallback",
+               "limited_until", "limited_reason"}
+    bad = set(vals) - allowed
+    if bad:
+        raise ValueError(f"unknown plan settings: {', '.join(sorted(bad))}")
+    if "on_limit" in vals and vals["on_limit"] not in ON_LIMIT:
+        raise ValueError(f"on_limit must be one of {', '.join(ON_LIMIT)}")
+    with engine.begin() as c:
+        t = S.api_plans
+        if c.execute(update(t).where(t.c.service == service).values(**vals, updated_at=utcnow())).rowcount == 0:
+            try:
+                with c.begin_nested():
+                    c.execute(insert(t).values(service=service, **vals, updated_at=utcnow()))
+            except IntegrityError:
+                c.execute(update(t).where(t.c.service == service).values(**vals, updated_at=utcnow()))
+    invalidate()
+
+
+def calls(engine: Engine, *, since: datetime, service: str = "", errors_only: bool = False, q: str = "",
+          limit: int = 300) -> list[dict]:
+    t = S.api_calls
+    stmt = select(t).where(t.c.at >= since).order_by(t.c.at.desc(), t.c.call_id.desc()).limit(limit)
+    if service:
+        stmt = stmt.where(t.c.service == service)
+    if errors_only:
+        stmt = stmt.where(t.c.ok.is_(False))
+    if q:
+        stmt = stmt.where(t.c.endpoint.like(f"%{q}%") | t.c.error.like(f"%{q}%"))
+    with engine.connect() as c:
+        return [dict(r) for r in c.execute(stmt).mappings()]
+
+
+def call_stats(engine: Engine, *, since: datetime, service: str = "") -> list[dict]:
+    """Per service: requests, errors, latency (p50/p95), bytes, tokens, cost, and per-hour counts."""
+    t = S.api_calls
+    stmt = select(t.c.service, t.c.at, t.c.ok, t.c.ms, t.c.bytes_in, t.c.status, t.c.info).where(t.c.at >= since)
+    if service:
+        stmt = stmt.where(t.c.service == service)
+    by: dict[str, dict] = {}
+    with engine.connect() as c:
+        for r in c.execute(stmt):
+            a = by.setdefault(r.service, {"service": r.service, "requests": 0, "errors": 0, "ms": [], "bytes_in": 0,
+                                          "tokens": 0, "cost": 0.0, "limited": 0, "hours": {}})
+            a["requests"] += 1
+            a["errors"] += 0 if r.ok else 1
+            a["limited"] += 1 if r.status in (402, 429) else 0
+            a["ms"].append(r.ms or 0)
+            a["bytes_in"] += r.bytes_in or 0
+            info = r.info or {}
+            a["tokens"] += int(info.get("tokens") or 0)
+            a["cost"] += float(info.get("cost") or 0.0)
+            h = a["hours"].setdefault(r.at.strftime("%Y-%m-%d %H"), [0, 0])
+            h[0] += 1
+            h[1] += 0 if r.ok else 1
+    for a in by.values():
+        ms = sorted(a.pop("ms"))
+        a["p50"] = ms[len(ms) // 2] if ms else None
+        a["p95"] = ms[min(len(ms) - 1, int(len(ms) * 0.95))] if ms else None
+    return sorted(by.values(), key=lambda a: -a["requests"])
+
+
+def prune_calls(engine: Engine, keep_days: int = CALLS_KEEP_DAYS) -> int:
+    with engine.begin() as c:
+        return c.execute(delete(S.api_calls).where(S.api_calls.c.at < utcnow() - timedelta(days=keep_days))).rowcount
+
+
 def services(engine: Engine) -> dict[str, dict]:
     with engine.connect() as c:
         return {r["service"]: dict(r) for r in c.execute(select(S.api_services)).mappings()}
@@ -301,15 +475,29 @@ class TrackedTransport(httpx.BaseTransport):
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         check(self.service)
         t0 = time.monotonic()
+        where = dict(method=request.method, endpoint=f"{request.url.host}{request.url.path}",
+                     bytes_out=len(request.content) if request.method != "GET" else None)
         try:
             resp = self.inner.handle_request(request)
         except Exception as e:
             record(self.service, ok=False, ms=int((time.monotonic() - t0) * 1000),
-                   error=f"{request.url.host}: {e.__class__.__name__}: {e}")
+                   error=f"{request.url.host}: {e.__class__.__name__}: {e}", **where)
             raise
-        ok = resp.status_code < 400 or resp.status_code in NO_ERROR_STATUS
-        record(self.service, ok=ok, ms=int((time.monotonic() - t0) * 1000),
-               error=None if ok else f"HTTP {resp.status_code} from {request.url.host}")
+        code = resp.status_code
+        ok = code < 400 or code in NO_ERROR_STATUS
+        info = None
+        if not ok:   # keep the start of an error body: it usually says why (bad key, out of credits)
+            try:
+                resp.read()
+                info = {"response": redact(resp.content[:400].decode("utf-8", "replace"))}
+            except Exception:  # noqa: BLE001
+                pass
+        size = resp.headers.get("content-length")
+        record(self.service, ok=ok, ms=int((time.monotonic() - t0) * 1000), status=code,
+               bytes_in=int(size) if size and size.isdigit() else None, info=info,
+               error=None if ok else f"HTTP {code} from {request.url.host}", **where)
+        if code == 402:   # payment required: the plan's credits are used up
+            mark_limited(self.service, f"HTTP 402 from {request.url.host}", "quota")
         return resp
 
     def close(self) -> None:

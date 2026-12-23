@@ -220,7 +220,7 @@ Code, not the prompt, enforces the rules:
 - **Limits.** Searches per round (topic setting, default 8 shared by all workers, 4 per worker; 0
   turns web access off), pages per round (20) and search fees per day ($1) on Settings. Fees, about
   $10 per 1,000 searches, also count in the drop's cost and so in every other budget. "Web search"
-  and "Web pages" have their own switch and quota on Health > APIs.
+  and "Web pages" have their own switch and quota on Health > APIs, and each search shows in Telemetry.
 - **Cache.** The same search or page within 24 hours is free (PDFs from official sites: 30 days).
 - **Block list.** Economic Times and Mint always (their terms), plus your own on Settings. Redirects
   are checked hop by hop, and only public addresses are opened.
@@ -301,6 +301,15 @@ may ask whether Python may accept incoming connections: allow it.
   admin once a day.
 - **Graph** (`/health/graph`): the knowledge graph's size, a look-up box, the weekly pruning report,
   possible duplicates to merge or keep apart, research links and recent changes.
+- Each API row also shows its **plan** (name, monthly cost, limits, when it resets, billing link;
+  pre-filled where we know it, editable) and **what happens when a limit is reached**: keep
+  calling (count only), stop, or, for model providers, switch to a fallback `provider:model`.
+  Limits include the provider's own: a model provider's rate-limit or quota error, or HTTP 402
+  from a paid API, marks it limited for a while (2 minutes for rate limits, 1 hour for quota).
+- **Telemetry** (`/health/telemetry`): every request and response (`api_calls`, kept 30 days,
+  RA_API_CALLS_KEEP_DAYS): time, endpoint without its query, status, latency, size, model, tokens,
+  cost, fallbacks, and the start of any error response; requests per hour, error rate and
+  p50/p95 latency per service.
 - **Logs** (`/health/logs`): `data/logs/*.log` (RA_LOG_DIR) and the model/tool traces, filtered
   by text, level, topic, drop or service, with keys and passwords masked; tick lines now carry a
   time and a source.

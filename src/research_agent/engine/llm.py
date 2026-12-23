@@ -85,23 +85,45 @@ class LLM:
         if worker_budget is not None:
             worker_budget.check()
         spec = self.spec_for(role)
-        tags = dict(topic_id=getattr(self.budget, "topic_id", None), drop_id=getattr(self.budget, "drop_id", None),
-                    role=role, worker=worker, provider=spec.provider, model=spec.model)
-        try:
-            apis.check(spec.provider)
-        except apis.ServiceDisabled as e:
-            raise LLMError(f"{role}: {e}") from None
-        try:
-            with telemetry.Timer() as tm:
-                reply = self.provider(spec.provider).complete(model=spec.model, system=system, messages=messages,
-                                                              tools=tools, schema=schema, effort=effort,
-                                                              max_tokens=max_tokens)
-        except ProviderError as e:
-            telemetry.emit("llm", **tags, ok=False, error=str(e)[:300])
-            apis.record(spec.provider, ok=False, error=f"{spec.model}: {e}")
-            raise LLMError(f"{role}: {e}") from None
+        fell_from = None
+        why = apis.blocked(spec.provider)
+        if why:   # switched off or at its limit: use the fallback the admin set on the health page, if any
+            alt = apis.fallback_spec(spec.provider)
+            if alt is None:
+                raise LLMError(f"{role}: {apis.ServiceDisabled(spec.provider, why)}")
+            fell_from, spec = str(spec), parse_spec(alt)
+        ctx = dict(topic_id=getattr(self.budget, "topic_id", None), drop_id=getattr(self.budget, "drop_id", None),
+                   role=role, worker=worker)
+        for attempt in (1, 2):
+            tags = dict(**ctx, provider=spec.provider, model=spec.model)
+            try:
+                with telemetry.Timer() as tm:
+                    reply = self.provider(spec.provider).complete(model=spec.model, system=system,
+                                                                  messages=messages, tools=tools, schema=schema,
+                                                                  effort=effort, max_tokens=max_tokens)
+                break
+            except ProviderError as e:
+                telemetry.emit("llm", **tags, ok=False, error=str(e)[:300])
+                apis.record(spec.provider, ok=False, ms=tm.ms,
+                            error=f"{spec.model}: {e}", method="CALL", endpoint=f"{spec.provider}:{spec.model}",
+                            info={**ctx, "model": spec.model, "fallback_from": fell_from})
+                kind = apis.limit_kind(str(e))
+                if kind:   # the provider says we're over a limit: remember it, and fall back if set
+                    apis.mark_limited(spec.provider, str(e), kind)
+                    alt = apis.fallback_spec(spec.provider) if attempt == 1 else None
+                    if alt:
+                        log.warning("%s is at its limit (%s); falling back to %s", spec.provider, kind, alt)
+                        fell_from, spec = str(spec), parse_spec(alt)
+                        continue
+                raise LLMError(f"{role}: {e}") from None
         tokens, cost = self.budget.add(reply.model or spec.model, reply.usage, role=role)
-        apis.record(spec.provider, ok=True, ms=tm.ms, tokens=tokens)
+        apis.record(spec.provider, ok=True, ms=tm.ms, tokens=tokens, method="CALL",
+                    endpoint=f"{spec.provider}:{spec.model}",
+                    info={**ctx, "model": spec.model, "answered_by": reply.model, "tokens": tokens,
+                          "input": reply.usage.input_tokens, "output": reply.usage.output_tokens,
+                          "cost": round(cost, 6), "searches": reply.usage.searches,
+                          "stop": reply.stop, "tool_calls": len(reply.tool_calls),
+                          "fallback_from": fell_from})
         u = reply.usage
         telemetry.emit("llm", **tags, ok=True, ms=tm.ms, stop=reply.stop, answered_by=reply.model,
                        input=u.input_tokens, output=u.output_tokens, cache_read=u.cache_read_tokens,

@@ -416,3 +416,43 @@ web_log = Table(
     Column("error", Text),
     Column("sources", JSON),                             # [{url, domain, title}]
 )
+
+# One row per outside call (HTTP request, model call, mail session), for the telemetry page.
+# endpoint: host + path without the query (keys live there), or "provider:model" for model
+# calls. info: model, role, tokens, cost, topic/drop, fallback, a snippet of an error response.
+# Kept 30 days (`ra maintain`).
+api_calls = Table(
+    "api_calls", metadata,
+    Column("call_id", Integer, primary_key=True),
+    Column("at", DateTime, nullable=False, index=True),
+    Column("service", String(80), nullable=False, index=True),
+    Column("method", String(10)),
+    Column("endpoint", String(300)),
+    Column("status", Integer),                           # HTTP status; None for network errors and non-HTTP
+    Column("ok", Boolean, nullable=False),
+    Column("ms", Integer, nullable=False, default=0),
+    Column("bytes_out", Integer),
+    Column("bytes_in", Integer),
+    Column("error", Text),
+    Column("info", JSON),
+)
+
+# The admin's notes on each service's subscription, and what happens when it hits a limit.
+# on_limit: stop (no more calls) | continue (count only) | fallback (send calls to `fallback`,
+# a "provider:model" spec for model providers). limited_until/limited_reason: the provider
+# itself said we're out (HTTP 402, or a model provider's rate limit or quota error).
+api_plans = Table(
+    "api_plans", metadata,
+    Column("service", String(80), primary_key=True),
+    Column("plan", String(120)),
+    Column("cost_usd_month", Float),
+    Column("limits", Text),
+    Column("resets", String(120)),
+    Column("billing_url", String(300)),
+    Column("notes", Text),
+    Column("on_limit", String(20)),
+    Column("fallback", String(120)),
+    Column("limited_until", DateTime),
+    Column("limited_reason", Text),
+    Column("updated_at", DateTime, nullable=False),
+)

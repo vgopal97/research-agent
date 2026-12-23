@@ -77,6 +77,7 @@ def service_rows(store: Store, now: datetime | None = None) -> list[dict]:
             a["today"], a["errors_today"] = u["requests"], u["errors"]
             a["ms_today"], a["tokens_today"] = u["ms_total"], u["tokens"]
     feeds = {apis.FEED_PREFIX + f["name"]: f for f in store.feeds()}
+    plan_rows = apis.plans(store.eng)
     names = list(apis.SERVICES) + sorted(feeds) + sorted(set(cfg) - set(apis.SERVICES) - set(feeds))
     rows = []
     for svc in names:
@@ -104,9 +105,27 @@ def service_rows(store: Store, now: datetime | None = None) -> list[dict]:
             "consecutive_errors": c.get("consecutive_errors") or 0,
             "blocked": apis.blocked(svc), "key": apis.env_present(svc, (f["spec"].get("api_key_env") or "") if f else ""),
         }
+        row["plan"] = apis.plan_for(svc, plan_rows.get(svc), (f["spec"].get("host") or "") if f else "")
+        row["can_fallback"] = svc in apis.LLM_PROVIDERS
+        row["on_limit_text"] = on_limit_text(svc, row["plan"])
+        if row["plan"]["limited_until"] and row["plan"]["limited_until"] <= now:
+            row["plan"]["limited_until"] = None   # passed
         row["level"] = service_level(row, now)
         rows.append(row)
     return rows
+
+
+def on_limit_text(svc: str, plan: dict) -> str:
+    mode = plan.get("on_limit") or "continue"
+    if mode == "stop":
+        return "Stops calling it until the limit resets"
+    if mode == "fallback":
+        if not plan.get("fallback"):
+            return "Fallback chosen but no target set: stops calling it"
+        alt = plan["fallback"]
+        blocked = apis.blocked(alt.split(":", 1)[0])
+        return f"Switches to {alt}" + (f" (but {apis.label(alt.split(':', 1)[0])} is {blocked} too)" if blocked else "")
+    return "Keeps calling it (your quota is only counted)"
 
 
 def service_level(r: dict, now: datetime) -> str:

@@ -159,7 +159,10 @@ class WebAccess:
         finally:
             self._settle("search", n, **row)
             if row["units"] or row.get("error"):
-                apis.record(SERVICE, ok=row["ok"], ms=int((time.monotonic() - t0) * 1000), error=row.get("error"))
+                apis.record(SERVICE, ok=row["ok"], ms=int((time.monotonic() - t0) * 1000), error=row.get("error"),
+                            method="SEARCH", endpoint=query,
+                            info={"topic_id": self.topic_id, "drop_id": self.drop_id, "worker": caller,
+                                  "searches": row["units"], "answered_by": row.get("provider")})
         W.cache_put(self.store.eng, "search", key, out, SEARCH_TTL)
         self._remember(out["sources"])
         return {**out, "searched_at_utc": f"{utcnow():%Y-%m-%d %H:%M}"}
