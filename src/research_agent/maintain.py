@@ -238,6 +238,15 @@ def maintain(project: Path, market_db: Path, state_db: str, store, *, now_utc: d
     rotate_logs(project / "data" / "logs", rep)
     prune_traces(Path(os.environ.get("RA_TRACE_DIR", project / "data" / "traces")), today,
                  _env_int("RA_TRACE_KEEP_DAYS", 180), rep)
+    if store is not None:
+        from research_agent.health import apis
+
+        try:
+            n = apis.prune_calls(store.eng, _env_int("RA_API_CALLS_KEEP_DAYS", apis.CALLS_KEEP_DAYS))
+            if n:
+                rep.add(f"telemetry: removed {n} API call records older than the retention window")
+        except Exception as e:  # noqa: BLE001
+            rep.add(f"telemetry: prune failed: {e}")
     check_disk(backup_dir(project) if backup_dir(project).exists() else project, rep)
     if store is not None:
         check_tick(store, now, rep, project)

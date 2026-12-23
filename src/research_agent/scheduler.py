@@ -583,7 +583,8 @@ def tick(store: Store, market_db: Path, *, now_utc: datetime | None = None, mode
 def llm_holds(models: dict) -> list[str]:
     """Why drops can't run now: a model provider they need is switched off or over quota."""
     provs = sorted({models[r].provider for r in DROP_ROLES if r in models})
-    return [f"{apis.label(p)} is {why}" for p in provs if (why := apis.blocked(p))]
+    return [f"{apis.label(p)} is {why}" for p in provs
+            if (why := apis.blocked(p)) and not apis.fallback_spec(p)]   # a fallback keeps drops going
 
 
 def save_tick(store: Store, at: datetime, rep: TickReport) -> None:

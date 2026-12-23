@@ -486,7 +486,36 @@ def create_app(store: Store, password: str, market_db: str | Path | None = None)
             apis.configure(store.eng, svc, quota_day=qd, quota_month=qm, pause_on_quota=_bool(form, "pause_on_quota"))
             store.log(None, "admin", "service_quota", f"{svc}: day {qd}, month {qm}, pause {_bool(form, 'pause_on_quota')}")
             return back("/health/apis", msg=f"Quota for {name} saved.")
+        if action == "plan":
+            try:
+                vals = _plan_form(form, svc)
+                qd, qm = _whole(form, "quota_day"), _whole(form, "quota_month")
+            except ValueError as e:
+                return back("/health/apis", err=f"{name}: {e}")
+            apis.set_plan(store.eng, svc, **vals)
+            apis.configure(store.eng, svc, quota_day=qd, quota_month=qm, pause_on_quota=vals["on_limit"] != "continue")
+            store.log(None, "admin", "service_plan", f"{svc}: plan {vals['plan'] or '-'}, quota {qd}/{qm} "
+                                                     f"on limit {vals['on_limit']} {vals['fallback'] or ''}".strip())
+            return back("/health/apis", msg=f"{name}: plan and limits saved.")
+        if action == "clear_limit":
+            apis.set_plan(store.eng, svc, limited_until=None, limited_reason=None)
+            store.log(None, "admin", "service_plan", f"{svc}: provider limit cleared")
+            return back("/health/apis", msg=f"{name}: limit cleared; calls go to it again.")
         raise HTTPException(400, "unknown action")
+
+    @app.get("/health/telemetry", response_class=HTMLResponse)
+    def health_telemetry(request: Request, service: str = "", errors: int = 0, q: str = "", hours: int = 24,
+                         _=Depends(admin)):
+        hours = hours if hours in (1, 6, 24, 168, 720) else 24
+        apis.flush()
+        since = utcnow() - timedelta(hours=hours)
+        stats = apis.call_stats(store.eng, since=since)
+        rows = apis.calls(store.eng, since=since, service=service, errors_only=bool(errors), q=q.strip(), limit=300)
+        sel = [st for st in stats if not service or st["service"] == service]
+        buckets = _hour_buckets(since, hours, sel)
+        return render(request, "health_telemetry.html", stats=stats, calls=rows, buckets=buckets,
+                      f=dict(service=service, errors=errors, q=q, hours=hours), label=apis.label,
+                      services=sorted({st["service"] for st in stats} | ({service} if service else set())))
 
     @app.get("/health/logs", response_class=HTMLResponse)
     def health_logs(request: Request, source: str = "tick.log", q: str = "", level: str = "all", topic: str = "",
@@ -504,6 +533,75 @@ def create_app(store: Store, password: str, market_db: str | Path | None = None)
                       self_url="/health/logs?" + urlencode({"source": source, **f}))
 
     return app
+
+
+def _whole(form, k) -> int | None:
+    v = (form.get(k) or "").strip()
+    if not v:
+        return None
+    if not v.isdigit():
+        raise ValueError(f"{k.replace('_', ' ')} must be a whole number")
+    return int(v)
+
+
+def _plan_form(form, svc: str) -> dict:
+    """Plan fields from the APIs page form, checked."""
+    from research_agent.engine.providers import parse_spec
+
+    txt = lambda k, n: (form.get(k) or "").strip()[:n] or None  # noqa: E731
+    cost = (form.get("cost_usd_month") or "").strip()
+    try:
+        cost_v = float(cost) if cost else None
+    except ValueError:
+        raise ValueError("monthly cost must be a number") from None
+    if cost_v is not None and cost_v < 0:
+        raise ValueError("monthly cost can't be negative")
+    url = txt("billing_url", 300)
+    if url and not url.startswith("https://"):
+        raise ValueError("the billing link must start with https://")
+    mode = form.get("on_limit") or "continue"
+    if mode not in apis.ON_LIMIT:
+        raise ValueError("unknown 'when the limit is reached' choice")
+    fb = txt("fallback", 120)
+    if mode == "fallback":
+        if svc not in apis.LLM_PROVIDERS:
+            raise ValueError("only model providers can fall back to another provider")
+        if not fb:
+            raise ValueError("name the fallback as provider:model, e.g. anthropic:claude-sonnet-5-5")
+        try:
+            spec = parse_spec(fb)
+        except Exception as e:  # noqa: BLE001
+            raise ValueError(f"fallback {fb!r}: {e}") from None
+        if spec.provider not in apis.LLM_PROVIDERS or spec.provider == svc:
+            raise ValueError("the fallback must be a different model provider (openai, anthropic or google)")
+        fb = f"{spec.provider}:{spec.model}"
+    return dict(plan=txt("plan", 120), cost_usd_month=cost_v, limits=txt("limits", 2000), resets=txt("resets", 120),
+                billing_url=url, notes=txt("notes", 2000), on_limit=mode, fallback=fb if mode == "fallback" else None)
+
+
+def _hour_buckets(since: datetime, hours: int, stats: list[dict]) -> list[dict]:
+    """Per-hour (or per-day past 2 days) requests and errors for the chart, summed over `stats`."""
+    by_day = hours > 48
+    step = timedelta(days=1) if by_day else timedelta(hours=1)
+    start = since.replace(minute=0, second=0, microsecond=0, **({"hour": 0} if by_day else {}))
+    out, t, end = [], start, utcnow()
+    while t <= end:
+        out.append({"t": t, "requests": 0, "errors": 0})
+        t += step
+    idx = {b["t"]: b for b in out}
+    for st in stats:
+        for h, (n, e) in st["hours"].items():
+            k = datetime.strptime(h, "%Y-%m-%d %H")
+            if by_day:
+                k = k.replace(hour=0)
+            if k in idx:
+                idx[k]["requests"] += n
+                idx[k]["errors"] += e
+    peak = max((b["requests"] for b in out), default=0) or 1
+    for b in out:
+        b["h_ok"] = 100 * (b["requests"] - b["errors"]) / peak
+        b["h_err"] = 100 * b["errors"] / peak
+    return out
 
 
 def _safe_config(form) -> dict:
