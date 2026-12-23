@@ -77,7 +77,7 @@ TEMPLATE = """<!DOCTYPE html>
 
 {% if links %}
 <h2 style="font-size:16px;margin:22px 0 8px;">Pages cited</h2>
-<ul style="padding-left:20px;margin:0;">{% for w in links %}<li style="font-size:13px;line-height:1.55;color:#57534e;">[E{{ w.evidence_id }}] <a href="{{ w.url }}">{{ w.title }}</a>{% if not w.official %} (unverified){% endif %}</li>{% endfor %}</ul>
+<ul style="padding-left:20px;margin:0;">{% for w in links %}<li style="font-size:13px;line-height:1.55;color:#57534e;">[{% for i in w.evidence_ids %}E{{ i }}{% if not loop.last %}, {% endif %}{% endfor %}] <a href="{{ w.url }}">{{ w.title }}</a>{% if not w.official %} (unverified){% endif %}</li>{% endfor %}</ul>
 {% endif %}
 
 {% if data_notes %}

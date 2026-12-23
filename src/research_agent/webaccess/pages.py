@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import logging
+import math
 import re
 import time
 from urllib.parse import urljoin
@@ -14,7 +15,7 @@ from research_agent.mail.messages import html_to_text
 MAX_BYTES = 15_000_000
 MAX_PDF_PAGES = 80
 PDF_SECONDS = 40            # a long scan on the Pi must not hold a worker for minutes
-MAX_TEXT = 400_000          # kept in the cache; the model gets a window of it
+MAX_TEXT = 1_500_000        # kept in the cache (a 10-K runs past 400,000); the model gets a window of it
 WINDOW = 6000
 SNIPPET = 500
 MAX_LINKS = 25
@@ -27,7 +28,13 @@ logging.getLogger("pypdf").setLevel(logging.ERROR)     # it warns about every sl
 
 def read(url: str, check_host) -> dict:
     """Download and extract. Returns {url, title, text, links, format}; raises fetch.FetchError."""
-    raw, ctype, final = fetch.get(url, max_bytes=MAX_BYTES, check_host=check_host)
+    try:
+        raw, ctype, final = fetch.get(url, max_bytes=MAX_BYTES, check_host=check_host)
+    except fetch.FetchError as e:
+        if "MB" in str(e):
+            raise fetch.FetchError(f"{e}; open the main document instead (for SEC, the .htm file in the filing's "
+                                   "folder, not the full-submission .txt)") from None
+        raise
     if raw[:1024].lstrip().startswith(b"%PDF"):
         text, note = pdf_text(raw)
         return {"url": final, "title": "", "text": text[:MAX_TEXT], "links": [], "format": "pdf", "note": note}
@@ -40,6 +47,8 @@ def read(url: str, check_host) -> dict:
         body = raw.decode("utf-8", errors="replace")
     if "html" not in ctype and not re.search(r"<html|<!doctype html", body[:2000], re.I):
         return {"url": final, "title": "", "text": body[:MAX_TEXT], "links": [], "format": "text", "note": ""}
+    # inline XBRL filings start with a long block of hidden tag values
+    body = re.sub(r"(?is)<ix:header\b.*?</ix:header>", "", body)
     t = re.search(r"<title[^>]*>(.*?)</title>", body, re.I | re.S)
     return {"url": final, "title": html_to_text(t.group(1))[:200] if t else "", "text": html_to_text(body)[:MAX_TEXT],
             "links": _links(body, final), "format": "html", "note": ""}
@@ -76,6 +85,20 @@ def pdf_text(raw: bytes) -> tuple[str, str]:
     return "\n".join(parts), "" if len(parts) == n else f"read the first {len(parts)} of {n} pages"
 
 
+def _near(text: str, find: str) -> list[dict]:
+    """Passages with most of the words of `find`, in any order, best first."""
+    words = {w for w in re.findall(r"[a-z0-9]{3,}", find.lower()) if w not in ("the", "and", "for", "from", "with")}
+    if len(words) < 2:
+        return []
+    low, need, scored = text.lower(), max(2, math.ceil(len(words) * 0.6)), []
+    for at in range(0, len(low), SNIPPET):              # windows overlap, so a passage isn't cut in two
+        w = low[at:at + SNIPPET * 3 // 2]
+        n = sum(x in w for x in words)
+        if n >= need:
+            scored.append((-n, at))
+    return [{"offset": at, "text": text[at:at + SNIPPET * 3 // 2]} for _, at in sorted(scored)[:5]]
+
+
 def view(page: dict, find: str = "", offset: int = 0) -> dict:
     """The part of a page the model asked for: passages around `find`, or a window from offset."""
     text = page["text"]
@@ -92,6 +115,10 @@ def view(page: dict, find: str = "", offset: int = 0) -> dict:
             hits.append({"offset": m.start(), "text": text[max(0, m.start() - SNIPPET // 2):m.start() + SNIPPET]})
             if len(hits) >= 8:
                 break
+        if not hits:
+            hits = _near(text, find)
+            if hits:
+                out["note"] = f"{find!r} isn't there word for word; these passages have most of its words"
         out["untrusted_text"] = hits
         if not hits:
             out["note"] = f"{find!r} isn't on this page; try other words, or read it from offset 0"

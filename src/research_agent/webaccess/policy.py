@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse
 
 # Exchanges, regulators and statistics offices: a document fetched from here is a filing or
 # official data, so it can confirm a claim. Kept short on purpose.
@@ -27,6 +27,15 @@ def clean_domain(d: str) -> str:
 
 def host_of(url: str) -> str:
     return (urlparse(url).hostname or "").lower().removeprefix("www.").rstrip(".")
+
+
+def clean_url(url: str) -> str:
+    """Without the fragment and the utm_ tags search providers add, so one page has one address."""
+    u = urlparse(str(url or "").strip())
+    if "utm_" in u.query:
+        u = u._replace(query=urlencode([(k, v) for k, v in parse_qsl(u.query, keep_blank_values=True)
+                                        if not k.startswith("utm_")]))
+    return u._replace(fragment="").geturl()
 
 
 def on_list(host: str, domains) -> bool:

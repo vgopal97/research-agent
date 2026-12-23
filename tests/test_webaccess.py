@@ -227,6 +227,22 @@ def test_page_reader_edges(web):
     assert len(v["untrusted_text"]) == pages.WINDOW and v["next_offset"] == pages.WINDOW
     assert "next_offset" not in pages.view(p, offset=12000)
     assert "isn't on this page" in pages.view(p, find="orders")["note"]
+    p["text"] = "x " * 2000 + "Scheduled maturities of the convertible notes and other debt: 2028" + " y" * 2000
+    v = pages.view(p, find="debt maturities schedule notes")
+    assert "convertible notes" in v["untrusted_text"][0]["text"] and "word for word" in v["note"]
+    web["https://a.com/ix.htm"] = (200, b"<html><body><ix:header><ix:hidden>junk</ix:hidden></ix:header>Real text"
+                                        b"</body></html>", {"content-type": "text/html"})
+    assert pages.read("https://a.com/ix.htm", ok)["text"] == "Real text"
+
+
+def test_one_page_has_one_address(store, market_db, web):
+    r = rig(store, market_db, Searcher(urls=((NEWS + "?utm_source=openai", "A"), (NEWS + "#page=1", ""),
+                                             (NEWS.replace("alpha", "Alpha"), ""))))
+    assert [s["url"] for s in r.web.search("Did ALPHA win an order?")["sources"]] == [NEWS]
+    web[NEWS] = (200, b"<html><body>text</body></html>", {"content-type": "text/html"})
+    with ThreadPoolExecutor(4) as ex:                    # parallel workers download it once
+        list(ex.map(lambda _: r.web.fetch(NEWS + "?utm_source=openai"), range(4)))
+    assert W.used_in_round(store.eng, r.did, "page") == 1
 
 
 # ---------------------------------------------------------------- toolbox and the unverified rules

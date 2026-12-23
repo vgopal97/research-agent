@@ -74,6 +74,11 @@ class WebAccess:
     reserved: Counter = field(default_factory=Counter)
     by_worker: Counter = field(default_factory=Counter)
     lock: threading.Lock = field(default_factory=threading.Lock)
+    key_locks: dict = field(default_factory=dict)    # two workers after the same thing: the second waits for the cache
+
+    def _once(self, key: str) -> threading.Lock:
+        with self.lock:
+            return self.key_locks.setdefault(key, threading.Lock())
 
     @classmethod
     def for_round(cls, store: Store, llm, topic: dict, drop_id: int) -> "WebAccess":
@@ -82,7 +87,7 @@ class WebAccess:
         w = cls(store, llm, topic["topic_id"], drop_id, searches=n, fetches=gs.web_pages_per_round if n else 0,
                 daily_usd=gs.web_daily_usd, allow=tuple(policy.split_domains(gs.web_allow_domains)),
                 block=tuple(policy.split_domains(gs.web_block_domains)))
-        w.seen = {s["url"] for r in W.rows(store.eng, topic_id=w.topic_id) if r["drop_id"] == drop_id
+        w.seen = {policy.clean_url(s["url"]) for r in W.rows(store.eng, topic_id=w.topic_id) if r["drop_id"] == drop_id
                   for s in r["sources"] or []}                  # a round resumed after approval
         return w
 
@@ -121,6 +126,10 @@ class WebAccess:
         if any(policy.on_list(d, blocked) for d in want):
             raise ToolError(f"not allowed: {', '.join(d for d in want if policy.on_list(d, blocked))}")
         key = f"{query.lower()} | {','.join(want)} | {','.join(blocked)}"
+        with self._once(key):
+            return self._search(query, want, blocked, key, caller)
+
+    def _search(self, query: str, want: list[str], blocked: list[str], key: str, caller: str) -> dict:
         hit = W.cache_get(self.store.eng, "search", key)
         if hit:
             at = hit.pop("fetched_at")
@@ -191,24 +200,24 @@ class WebAccess:
         out: dict[str, dict] = {}
         dropped = 0
         for c in sorted(citations, key=lambda c: not c.get("cited")):       # cited ones first
-            url = c["url"]
+            url = policy.clean_url(c["url"])
             host = policy.clean_domain(c.get("domain") or "") or policy.host_of(url)
             if not url.startswith(("https://", "http://")) or not host:
                 continue
             if policy.on_list(host, blocked) or (sites and not policy.on_list(host, sites)):
                 dropped += 1
                 continue
-            out.setdefault(url, {"url": url, "domain": host, "title": (c.get("title") or "")[:200]})
+            out.setdefault(url.lower(), {"url": url, "domain": host, "title": (c.get("title") or "")[:200]})
         return list(out.values())[:MAX_SOURCES], dropped
 
     def _remember(self, sources: list[dict]) -> None:
         with self.lock:
-            self.seen |= {s["url"] for s in sources}
+            self.seen |= {policy.clean_url(s["url"]) for s in sources}
 
     # ---- fetch_page -------------------------------------------------------------------------
     def fetch(self, url: str, find: str = "", offset: int = 0, caller: str = "") -> tuple[dict, bool]:
         """Returns (what the model sees, True if it's an official document)."""
-        url = str(url or "").strip()
+        url = policy.clean_url(url)
         if not self.enabled:
             raise ToolError("web access is off for this topic")
         host, blocked = policy.host_of(url), self._blocked()
@@ -221,6 +230,16 @@ class WebAccess:
             if policy.on_list(h.removeprefix("www."), blocked):
                 raise fetch.FetchError(f"{h} is on the block list")
 
+        with self._once(url):
+            page = self._page(url, check_host, caller)
+        self._remember([{"url": page["url"]}, *page["links"]])
+        official = policy.is_official(url) and policy.is_official(page["url"])
+        out = {"tool": "fetch_page", "verification": "official document" if official else
+               "UNVERIFIED web page: confirm with the database or a filing; don't quote its numbers",
+               **pages.view(page, str(find or ""), int(offset or 0))}
+        return out, official
+
+    def _page(self, url: str, check_host, caller: str) -> dict:
         page = W.cache_get(self.store.eng, "page", url)
         cached = page is not None
         if not cached:
@@ -240,12 +259,7 @@ class WebAccess:
         else:
             self._settle("page", 0, worker=caller, query=url, units=0, cost_usd=0.0, cached=True, ok=True,
                          sources=[{"url": page["url"], "domain": policy.host_of(page["url"]), "title": page["title"]}])
-        self._remember([{"url": page["url"]}, *page["links"]])
-        official = policy.is_official(url) and policy.is_official(page["url"])
-        out = {"tool": "fetch_page", "verification": "official document" if official else
-               "UNVERIFIED web page: confirm with the database or a filing; don't quote its numbers",
-               **pages.view(page, str(find or ""), int(offset or 0))}
-        return out, official
+        return page
 
 
 def strip_links(text: str) -> str:

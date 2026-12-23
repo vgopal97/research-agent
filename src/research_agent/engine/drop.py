@@ -93,6 +93,11 @@ class DropRun:
         if self.ctx.get("resumed_hypotheses"):
             prompt += ("\n\nresumed_hypotheses waited for data that has now arrived (see data_notes): re-test "
                        "each of them in this plan, keeping its finding_id if it has one.")
+        n_web = self.topic["config"]["web_searches_per_round"]
+        if n_web and self.tb.as_of is None:
+            prompt += (f"\n\nWorkers have {n_web} web searches this round. The database holds no news, so if recent "
+                       "events could change the view (deals, orders, policy, guidance, management changes), give at "
+                       "least one hypothesis a test that starts with web_search and then confirms in a filing.")
         if self.ctx.get("woke_for"):
             prompt += ("\n\nThis round woke up for the reasons in woke_for (wake-ups you booked earlier): plan "
                        "the checks they name.")
@@ -509,7 +514,7 @@ class DropRun:
     @staticmethod
     def web_links(ids: set[int], evidence: list[dict]) -> list[dict]:
         """Pages behind the cited web and filing evidence, for the list at the end of the drop."""
-        out = []
+        out: dict[str, dict] = {}
         for e in evidence:
             if e["evidence_id"] not in ids or e["source_type"] not in ("web", "filing"):
                 continue
@@ -519,10 +524,14 @@ class DropRun:
                 m = re.search(r'"url": "(https?://[^"\\]+)"', e["content"])
                 o = {"url": m.group(1)} if m else {}
             pages = (o.get("sources") or [])[:4] if "sources" in o else [o]
-            out += [{"evidence_id": e["evidence_id"], "url": p["url"], "official": e["source_type"] == "filing",
-                     "title": p.get("title") or p["url"].split("/")[2]}
-                    for p in pages if str(p.get("url", "")).startswith(("https://", "http://"))]
-        return out
+            for p in pages:
+                url = str(p.get("url", ""))
+                if url.startswith(("https://", "http://")):
+                    x = out.setdefault(url, {"url": url, "official": False, "evidence_ids": [],
+                                             "title": p.get("title") or url.split("/")[2]})
+                    x["official"] |= e["source_type"] == "filing"
+                    x["evidence_ids"].append(e["evidence_id"])
+        return list(out.values())
 
     @staticmethod
     def _texts(out: dict):

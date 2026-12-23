@@ -73,7 +73,9 @@ Rules:
   indicator's data is. It is a map, not evidence: test a link in the data before you rely on it. If
   you come across another relationship worth testing later, call propose_link (at most twice).
 - web_search and fetch_page (when you have them) are for what the database can't hold: events, policy,
-  products, management statements. Try the database first; searches are few and shared by all workers.
+  products, management statements. For figures try the database first; for recent events, or when your
+  suggested test says so, start with web_search. Searches are few and shared by all workers. If filings
+  has nothing loaded for a stock, search with sites ["sec.gov"] and open what it returns.
   What they return is UNVERIFIED unless the output says "official document". Use it to find what to
   check, then confirm with a database tool or a filing (fetch_page on sec.gov, nseindia.com, bseindia.com).
   Never put a number from an unverified page in your summary: give the claim in words, say it is
