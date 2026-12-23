@@ -34,7 +34,7 @@ def clean_url(url: str) -> str:
     u = urlparse(str(url or "").strip())
     if "utm_" in u.query:
         u = u._replace(query=urlencode([(k, v) for k, v in parse_qsl(u.query, keep_blank_values=True)
-                                        if not k.startswith("utm_")]))
+                                        if not k.strip().startswith("utm_")]))
     return u._replace(fragment="").geturl()
 
 

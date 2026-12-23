@@ -42,8 +42,36 @@ from research_agent.webaccess.access import WebAccess
 log = logging.getLogger(__name__)
 
 EVIDENCE_CHARS_FOR_LEAD = 1500
+DOCUMENT_CHARS_FOR_LEAD = 3000       # filings and web pages: the passages that hold the finding's figures
 AGENT_ANGLE_SHARE = 0.2
 PARK_DAYS = 30                       # a hypothesis waits this long for its data
+
+
+def excerpt(content: str, said: str) -> str:
+    """What the lead and critic see of an evidence row. Tables are cut at the front; from a long
+    document they get the passages around the figures the worker quoted, wherever those are."""
+    if '"untrusted_text"' not in content[:2000]:
+        return content[:EVIDENCE_CHARS_FOR_LEAD]
+    if len(content) <= DOCUMENT_CHARS_FOR_LEAD:
+        return content
+    out, end = content[:600], 600
+    spots = sorted({m.start() for n in dict.fromkeys(re.findall(r"\d[\d,.]*\d|\d", said)) if len(n) > 1
+                    for m in list(re.finditer(rf"(?<![\d.,]){re.escape(n)}(?!\d)", content))[:2]})
+    for at in spots or [600]:
+        a, b = max(end, at - 300), min(len(content), at + 300 if spots else DOCUMENT_CHARS_FOR_LEAD)
+        if b > a:
+            out += (" ... " if a > end else "") + content[a:b]
+            end = b
+        if len(out) >= DOCUMENT_CHARS_FOR_LEAD:
+            break
+    return out[:DOCUMENT_CHARS_FOR_LEAD]
+
+
+def page_name(url: str) -> str:
+    """'sec.gov: iren-20260930.htm' for a page without a title."""
+    host, _, path = url.split("://", 1)[-1].partition("/")
+    last = path.split("?")[0].rstrip("/").split("/")[-1]
+    return host.removeprefix("www.") + (f": {last[:80]}" if last else "")
 
 
 @dataclass
@@ -439,7 +467,7 @@ class DropRun:
         ev = self.evidence_text({i for u in top for i in u["evidence_ids"]})
         payload = [{"finding_id": u["finding_id"], "claim": u["claim"], "result": u["result"],
                     "summary": u["summary"], "confidence": f"{u['before']:.0%} -> {u['after']:.0%}",
-                    "evidence": {f"E{i}": ev.get(i, "")[:EVIDENCE_CHARS_FOR_LEAD] for i in u["evidence_ids"]}}
+                    "evidence": {f"E{i}": excerpt(ev.get(i, ""), u["summary"]) for i in u["evidence_ids"]}}
                    for u in top if u["evidence_ids"]]
         if not payload:
             return
@@ -467,6 +495,7 @@ class DropRun:
                 u["evidence_ids"] = [i for i in (f or {}).get("evidence_ids") or [] if i in tool_ev or i in web_ev][-5:]
         cited = {i for u in view for i in u["evidence_ids"]} | {
             m["evidence_id"] for m in self.ctx["recent_moves"] if m.get("evidence_id")}
+        said = {i: " ".join(u["summary"] for u in view if i in u["evidence_ids"]) for i in cited}
         payload = {
             "brief": {k: self.ctx[k] for k in ("title", "question", "horizon", "markets", "stocks", "data_as_of",
                                                 "last_drop", "drop_number")},
@@ -479,8 +508,8 @@ class DropRun:
                            for r in self.results if r.finding is None or r.finding["result"] == "blocked"],
             "critic_objections": self.objections,
             "backlog": self.ctx["backlog"],
-            "evidence": {f"E{i}": tool_ev[i][:EVIDENCE_CHARS_FOR_LEAD] for i in sorted(cited) if i in tool_ev},
-            "unverified_web": {f"E{i}": web_ev[i][:EVIDENCE_CHARS_FOR_LEAD] for i in sorted(cited) if i in web_ev},
+            "evidence": {f"E{i}": excerpt(tool_ev[i], said.get(i, "")) for i in sorted(cited) if i in tool_ev},
+            "unverified_web": {f"E{i}": excerpt(web_ev[i], said.get(i, "")) for i in sorted(cited) if i in web_ev},
         }
         prompt = (f"Write drop {self.ctx['drop_number']} for the stakeholders from this material (JSON):\n"
                   f"{json.dumps(payload, indent=1, default=str)}\n\n"
@@ -506,7 +535,10 @@ class DropRun:
                                 "them, and return the full JSON again:\n" + fix)
             bad = self.verify(out, tool_ev)
         self.composed, self.unverified = out, bad
-        self.links = self.web_links({i for _, _, ids in self._texts(out) for i in ids} | cited, drop_ev)
+        # A search a worker ran but the drop doesn't use isn't a source of the drop.
+        used = {i for _, _, ids in self._texts(out) for i in ids}
+        used |= {i for u in view if u.get("unverified") for i in u["evidence_ids"]}
+        self.links = self.web_links(used | (cited - set(web_ev)), drop_ev)
         answered = [a["item_id"] for a in out.get("backlog_answers", [])
                     if a["item_id"] in {b["item_id"] for b in self.ctx["backlog"]}]
         self.store.set_backlog_status(self.tid, answered, "answered")
@@ -528,7 +560,7 @@ class DropRun:
                 url = str(p.get("url", ""))
                 if url.startswith(("https://", "http://")):
                     x = out.setdefault(url, {"url": url, "official": False, "evidence_ids": [],
-                                             "title": p.get("title") or url.split("/")[2]})
+                                             "title": p.get("title") or page_name(url)})
                     x["official"] |= e["source_type"] == "filing"
                     x["evidence_ids"].append(e["evidence_id"])
         return list(out.values())

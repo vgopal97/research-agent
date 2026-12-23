@@ -56,7 +56,8 @@ TOOLS = [
      "description": "One read-only DuckDB SQL query over the whole market database (at most 50 rows back; "
                     "aggregate in SQL). Use views prices_latest, price_adjustments_latest, "
                     "index_levels_latest, fx_rates_latest and tables securities, security_ids, "
-                    "corporate_actions, index_members, filings, catalog. Use catalog_search first if unsure.",
+                    "corporate_actions, index_members, filings, catalog. In security_ids a ticker is in value,"
+                    " with id_type 'US' or 'NSE' (never 'ticker' or 'symbol'). Use catalog_search first if unsure.",
      "input_schema": {"type": "object", "properties": {"query": {"type": "string"}},
                       "required": ["query"], "additionalProperties": False}},
     {"name": "catalog_search",

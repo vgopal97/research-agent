@@ -15,7 +15,7 @@ from research_agent import db
 from research_agent.dataagent import fetch
 from research_agent.engine import ledger as L
 from research_agent.engine.budget import DropBudget, call_cost
-from research_agent.engine.drop import DropRun
+from research_agent.engine.drop import DropRun, excerpt, page_name
 from research_agent.engine.llm import LLM
 from research_agent.engine.providers import ModelSpec, Reply, Usage
 from research_agent.engine.providers.anthropic_provider import AnthropicProvider
@@ -236,7 +236,7 @@ def test_page_reader_edges(web):
 
 
 def test_one_page_has_one_address(store, market_db, web):
-    r = rig(store, market_db, Searcher(urls=((NEWS + "?utm_source=openai", "A"), (NEWS + "#page=1", ""),
+    r = rig(store, market_db, Searcher(urls=((NEWS + "?utm_source=openai", "A"), (NEWS + "?+utm_source=x#page=1", ""),
                                              (NEWS.replace("alpha", "Alpha"), ""))))
     assert [s["url"] for s in r.web.search("Did ALPHA win an order?")["sources"]] == [NEWS]
     web[NEWS] = (200, b"<html><body>text</body></html>", {"content-type": "text/html"})
@@ -335,6 +335,15 @@ def test_numbers_from_the_web_fail_the_verifier_and_links_are_listed(store, mark
     assert [(x["url"], x["official"]) for x in run.links] == [(NEWS, False), ("https://www.sec.gov/f", True)]
     html = render_html(run)
     assert f'<a href="{NEWS}">Alpha wins order</a> (unverified)' in html and ">8-K</a></li>" in html
+
+
+def test_lead_and_critic_see_the_passage_with_the_figure():
+    doc = json.dumps({"tool": "fetch_page", "untrusted_text": "lease text " * 300 + "Remainder of 2027 $ 723 total 10,041 "
+                      + "other " * 500})
+    got = excerpt(doc, "Principal of $723 million is due; 10,041 in all.")
+    assert "$ 723 total 10,041" in got and len(got) <= 3000 and got.startswith(doc[:600])
+    assert "$ 723" not in excerpt(doc, "nothing quoted") and len(excerpt("[1]" * 2000, "1")) == 1500
+    assert page_name("https://www.sec.gov/a/iren.htm?x=1") == "sec.gov: iren.htm"
 
 
 def test_numbers_in_filing_text_carry_their_units():

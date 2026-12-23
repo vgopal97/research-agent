@@ -27,7 +27,7 @@ ANSWER_CHARS = 3000
 MAX_SOURCES = 8
 
 SYSTEM = """You look things up on the web for a stock research system (NSE India and US markets).
-Run a search, then report what the sources say about the question in at most 200 words. State the
+Run one search, a second only if the first misses, then report what the sources say about the question in at most 200 words. State the
 date of each fact and cite the source for each. Prefer primary sources (exchange and regulator
 filings, company releases) to news reports, and news reports to blogs. Say so plainly if the
 sources disagree or don't answer the question; never fill gaps from memory. Give no opinion and no
@@ -165,7 +165,7 @@ class WebAccess:
         return {**out, "searched_at_utc": f"{utcnow():%Y-%m-%d %H:%M}"}
 
     def _ask(self, query: str, sites: list[str], blocked: list[str], n: int, row: dict) -> dict:
-        tool = {"name": "web_search", "server": True, "max_uses": n, "max_calls": n + 2, "required": True,
+        tool = {"name": "web_search", "server": True, "max_uses": n, "max_calls": n + 1, "required": True,
                 **({"allowed_domains": sites} if sites else {"blocked_domains": blocked})}
         prompt = (f"Today is {utcnow():%Y-%m-%d}. Search the web and answer: {query}"
                   + (f"\nUse only these sites: {', '.join(sites)}." if sites else
