@@ -128,6 +128,14 @@ def main(argv: list[str] | None = None) -> int:
     lk.add_argument("--find", default="", help="URL: show the passages around these words")
     lk.add_argument("--state-db", help="topic state database (default: $RA_STATE_DB or data/state.sqlite)")
 
+    nw = sub.add_parser("news", help="news APIs: search by hand, run the daily sweep, or show usage")
+    nw.add_argument("action", choices=["search", "sweep", "status"])
+    nw.add_argument("what", nargs="?", default="", help="search: EXCHANGE:SYMBOL (e.g. NSE:HDFCBANK) or theme words")
+    nw.add_argument("--company", default="", help="search: name to search for instead of the looked-up one")
+    nw.add_argument("--start", default="", help="search: YYYY-MM-DD")
+    nw.add_argument("--end", default="", help="search: YYYY-MM-DD")
+    nw.add_argument("--state-db", help="topic state database (default: $RA_STATE_DB or data/state.sqlite)")
+
     mt = sub.add_parser("metrics", help="cost, quality and cache report from traces and the state DB")
     mt.add_argument("--days", type=int, default=30)
     mt.add_argument("--state-db", help="topic state database (default: $RA_STATE_DB or data/state.sqlite)")
@@ -170,6 +178,8 @@ def main(argv: list[str] | None = None) -> int:
         return _graph(a)
     if a.cmd == "lookup":
         return _lookup(a)
+    if a.cmd == "news":
+        return _news(a)
 
     try:
         if a.cmd in ("init", "load", "check"):
@@ -334,6 +344,55 @@ def _lookup(a) -> int:
         return 1
     print(json.dumps(out, indent=2, default=str))
     return 0
+
+
+def _news(a) -> int:
+    """news_search by hand (same caches, caps and log as the workers), the sweep, or today's usage."""
+    from research_agent.health import apis
+    from research_agent.news import store as N
+    from research_agent.news import sweep
+    from research_agent.news.access import NewsAccess
+    from research_agent.state.store import DEFAULT_STATE_DB, Store, make_engine, utcnow
+
+    store = Store(make_engine(a.state_db or DEFAULT_STATE_DB))
+    con = db.connect_readonly(a.db) if Path(a.db).exists() else None
+    name_of = sweep.name_lookup(con)
+
+    try:
+        if a.action == "sweep":
+            rep = sweep.step(store, utcnow(), print, name_of=name_of)
+            print(json.dumps(rep, indent=2, default=str))
+            return 1 if rep["errors"] else 0
+        if a.action == "status":
+            day = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+            rows = N.rows(store.eng, day - timedelta(days=6))
+            print(json.dumps({"saved": N.counts(store.eng),
+                              "world_news_points_today": round(N.points_since(store.eng, day), 2),
+                              "world_news_points_left_reported": N.last_points_left(store.eng, day),
+                              "requests_7d": {p: sum(1 for r in rows if r["provider"] == p and not r["cached"])
+                                              for p in ("worldnews", "benzinga")},
+                              "errors_7d": [r["error"] for r in rows if not r["ok"]][-5:]}, indent=2))
+            return 0
+        gs = store.get_settings()
+        topic = {"topic_id": None, "stocks": [], "config": gs.default_topic.model_dump()}
+        news = NewsAccess.for_round(store, topic, None, name_of=name_of)
+        if not news.enabled:
+            print("error: no news API key set (WORLD_NEWS_API_KEY, BENZINGA_API_KEY)", file=sys.stderr)
+            return 1
+        news.searches = 10**6
+        exch, _, sym = a.what.partition(":")
+        args = ({"exchange": exch.upper(), "symbol": sym} if sym and exch.upper() in ("NSE", "US")
+                else {"query": a.what})
+        args.update({k: v for k, v in (("company", a.company), ("start", a.start), ("end", a.end)) if v})
+        print(json.dumps(news.search(args, caller="cli"), indent=2, default=str))
+        return 0
+    except ToolError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    finally:
+        apis.flush()
+        if con is not None:
+            con.close()
 
 
 def _maintain(a) -> int:

@@ -72,6 +72,11 @@ Rules:
 - graph_lookup shows what the team already links to a stock, driver or indicator and where an
   indicator's data is. It is a map, not evidence: test a link in the data before you rely on it. If
   you come across another relationship worth testing later, call propose_link (at most twice).
+- news_search (when you have it) gives dated news articles for a stock (symbol + exchange) or a theme
+  (query), with sentiment. Use it before web_search for recent events. News is reporting, not proof:
+  check what it says against prices (event_study on the article date) or a filing, and never put a
+  number that only the news gives in your summary. Cite its evidence ID. If a stock returns nothing,
+  try company with the short name people use ("Old Dominion", "Coforge").
 - web_search and fetch_page (when you have them) are for what the database can't hold: events, policy,
   products, management statements. For figures try the database first; for recent events, or when your
   suggested test says so, start with web_search. Searches are few and shared by all workers. If filings

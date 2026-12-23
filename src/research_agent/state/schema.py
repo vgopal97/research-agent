@@ -456,3 +456,53 @@ api_plans = Table(
     Column("limited_reason", Text),
     Column("updated_at", DateTime, nullable=False),
 )
+
+# ---- News (World News API, Benzinga) ----------------------------------------------------------
+
+# Articles from the news APIs, kept so a later round, a back-dated run or a repeat search reads
+# them without spending quota. published_at is the publisher's time; first_seen_at is when we got it.
+news_articles = Table(
+    "news_articles", metadata,
+    Column("article_id", Integer, primary_key=True),
+    Column("provider", String(20), nullable=False),      # worldnews | benzinga
+    Column("ext_id", String(64), nullable=False),        # the provider's id
+    Column("published_at", DateTime, nullable=False, index=True),
+    Column("first_seen_at", DateTime, nullable=False),
+    Column("title", Text, nullable=False),
+    Column("url", Text),
+    Column("domain", String(200)),
+    Column("summary", Text),
+    Column("body", Text),                                # plain text, capped
+    Column("sentiment", Float),                          # -1..1 (World News API only)
+    Column("tickers", JSON),                             # tickers the provider tagged (Benzinga)
+    Column("authors", JSON),
+    UniqueConstraint("provider", "ext_id"),
+)
+
+# Which stock an article was found for (by a sweep or a search).
+news_links = Table(
+    "news_links", metadata,
+    Column("article_id", Integer, ForeignKey("news_articles.article_id", ondelete="CASCADE"), primary_key=True),
+    Column("exchange", String(10), primary_key=True),
+    Column("symbol", String(40), primary_key=True),
+)
+
+# One row per news API request (or cache hit). points: World News API quota points it cost.
+news_log = Table(
+    "news_log", metadata,
+    Column("log_id", Integer, primary_key=True),
+    Column("at", DateTime, nullable=False, index=True),
+    Column("topic_id", Integer, ForeignKey("topics.topic_id", ondelete="CASCADE")),
+    Column("drop_id", Integer, ForeignKey("drops.drop_id", ondelete="SET NULL"), index=True),
+    Column("worker", String(40)),
+    Column("kind", String(10), nullable=False),          # search | sweep
+    Column("provider", String(20), nullable=False),
+    Column("key", Text, nullable=False),                 # the request, normalised (cache key)
+    Column("points", Float, nullable=False, default=0.0),
+    Column("points_left", Float),                        # X-API-Quota-Left after the call
+    Column("available", Integer),                        # matches the provider reported
+    Column("article_ids", JSON),                         # what it returned, for cache hits
+    Column("cached", Boolean, nullable=False, default=False),
+    Column("ok", Boolean, nullable=False),
+    Column("error", Text),
+)

@@ -62,6 +62,13 @@ SERVICES: dict[str, Service] = {
     "web_search": Service("Web search (research)", "web", (), "Searches the workers ask for. The model provider runs and "
                           "bills them; limits per round and per day are on Settings.", "the workers' web searches"),
     "web": Service("Web pages", "web", (), "Pages the workers and the data scout read."),
+    "worldnews": Service("World News API", "news", ("WORLD_NEWS_API_KEY",),
+                         "News with full text and sentiment; the main source for Indian stocks and themes. "
+                         "1 point a search + 0.01 an article; daily caps on Settings (news_daily_points).",
+                         "the workers' news_search and the daily news sweep"),
+    "benzinga": Service("Benzinga news", "news", ("BENZINGA_API_KEY", "BENNZINGA_API_KEY"),
+                        "Ticker-tagged US market news. The current key is a sandbox: Dow 30 stocks only.",
+                        "US news in news_search and the daily sweep"),
 }
 FEED_PREFIX = "feed:"
 NO_ERROR_STATUS = {404}           # "not there" is an answer, not a failure
@@ -87,6 +94,10 @@ DEFAULT_PLANS: dict[str, dict] = {
     "mail_read": dict(plan="Gmail (free)", cost_usd_month=0.0),
     "web_search": dict(plan="Billed by the model provider", limits="About $10 per 1,000 searches, plus tokens"),
     "web": dict(plan="Public web pages", cost_usd_month=0.0),
+    "worldnews": dict(plan="World News API Reporter", cost_usd_month=39.0,
+                      limits="500 points a day (search = 1 point + 0.01 per result)", resets="05:30 IST daily",
+                      billing_url="https://worldnewsapi.com/console/"),
+    "benzinga": dict(plan="Benzinga sandbox key", cost_usd_month=0.0, limits="Dow 30 tickers only, 25 per page"),
 }
 # Feeds are named by the data agent; recognise known paid APIs by host.
 HOST_PLANS: dict[str, dict] = {

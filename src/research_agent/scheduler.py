@@ -553,6 +553,8 @@ def tick(store: Store, market_db: Path, *, now_utc: datetime | None = None, mode
             _guard(store, rep, "event triggers", lambda: find_triggers(store, con, now, rep))
             if load_data:
                 _guard(store, rep, "knowledge graph", lambda: graph_step(store, con, now, rep))
+        if load_data:
+            _guard(store, rep, "news sweep", lambda: news_step(store, con, now, rep))
         _guard(store, rep, "event drops", lambda: request_event_drops(store, now, rep))
         _guard(store, rep, "wake-ups", lambda: refresh_wakeups(store, con, now, rep))
         _guard(store, rep, "wake rounds", lambda: request_wake_rounds(store, now, rep))
@@ -581,6 +583,12 @@ def tick(store: Store, market_db: Path, *, now_utc: datetime | None = None, mode
         apis.flush()
         save_tick(store, now, rep)
     return rep
+
+
+def news_step(store: Store, con, now: datetime, rep: TickReport) -> None:
+    from research_agent.news import sweep
+
+    sweep.step(store, now, rep.add, name_of=sweep.name_lookup(con))
 
 
 def graph_step(store: Store, con, now: datetime, rep: TickReport) -> None:

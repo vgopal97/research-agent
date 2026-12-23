@@ -230,6 +230,30 @@ Code, not the prompt, enforces the rules:
 
 Try it by hand: `uv run ra lookup "question"` or `uv run ra lookup https://... --find "words"`.
 
+### News
+
+Workers get **`news_search`**: dated articles for a stock (`symbol` + `exchange`; the company name
+is looked up) or a theme (`query`), from two APIs:
+
+- **World News API** (`WORLD_NEWS_API_KEY`, Reporter plan, 500 points a day: 1 a search + 0.01 an
+  article). Indian business press (ET, Mint, Business Standard, BusinessLine, FE) and world news,
+  with full text and sentiment. Stocks are matched by company name in the headline, with the
+  source country set to India or the US; themes search headline and text.
+- **Benzinga** (`BENZINGA_API_KEY`). Ticker-tagged US news. The current key is a sandbox that only
+  covers the 30 Dow stocks; other US stocks fall back to World News API.
+
+Rules in code: news is stored as `web` evidence (unverified, its numbers can't be used in a drop,
+cited articles are listed at the end); every article is saved in `news_articles` with
+`published_at` and `first_seen_at`, so a repeat search within 12 hours (30 days for a past window)
+and a back-dated run cost nothing; searches per round are a topic setting (default 10, 0 = off);
+World News API points per UTC day are capped on Settings (400 for this app, 120 of them for the
+sweep) and nothing runs once the API itself reports fewer than 40 points left.
+
+The scheduler's **news sweep** saves news for every active topic's stocks once a day (the first
+sweep goes back 30 days). Both APIs have their own switch on Health > APIs, and each request shows
+in Telemetry. By hand: `uv run ra news search NSE:HDFCBANK`, `uv run ra news search "RBI repo rate"`,
+`uv run ra news sweep`, `uv run ra news status`.
+
 ### Models and providers
 
 The engine talks to one provider-neutral interface (`engine/providers/`), with adapters for

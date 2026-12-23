@@ -245,6 +245,12 @@ def maintain(project: Path, market_db: Path, state_db: str, store, *, now_utc: d
             web_store.prune(store.eng)
         except Exception as e:  # noqa: BLE001
             rep.add(f"web cache: prune failed: {e}")
+        from research_agent.news import store as news_store
+
+        try:
+            news_store.prune(store.eng)
+        except Exception as e:  # noqa: BLE001
+            rep.add(f"news log: prune failed: {e}")
         from research_agent.health import apis
 
         try:

@@ -117,6 +117,7 @@ def parse_config(form) -> TopicConfig:
         weekly_round_budget_usd=_num(form, "weekly_round_budget_usd", 15.0),
         max_wakeups=_num(form, "max_wakeups", 3),
         web_searches_per_round=_num(form, "web_searches_per_round", 8),
+        news_searches_per_round=_num(form, "news_searches_per_round", 10),
     )
 
 
@@ -382,6 +383,8 @@ def create_app(store: Store, password: str, market_db: str | Path | None = None)
                 "graph_proposal_days": form.get("graph_proposal_days") or 75,
                 "web_pages_per_round": _num(form, "web_pages_per_round", 20),
                 "web_daily_usd": _num(form, "web_daily_usd", 1.0),
+                "news_daily_points": _num(form, "news_daily_points", 400.0),
+                "news_sweep_points": _num(form, "news_sweep_points", 120.0),
                 "web_allow_domains": "\n".join(split_domains(form.get("web_allow_domains", ""))),
                 "web_block_domains": "\n".join(split_domains(form.get("web_block_domains", ""))),
                 "default_topic": parse_config(form),
@@ -457,7 +460,7 @@ def create_app(store: Store, password: str, market_db: str | Path | None = None)
         rows = H.service_rows(store)
         groups = [(k, lbl, [r for r in rows if r["kind"] == k]) for k, lbl in (
             ("llm", "Model providers"), ("market", "Market data"), ("feed", "Data-agent feeds"),
-            ("web", "Web"), ("mail", "Email"), ("other", "Other"))]
+            ("news", "News"), ("web", "Web"), ("mail", "Email"), ("other", "Other"))]
         return render(request, "health_apis.html", groups=[g for g in groups if g[2]],
                       day=apis.day_key())
 

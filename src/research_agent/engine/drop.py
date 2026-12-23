@@ -37,6 +37,7 @@ from research_agent.engine.verify import check_text
 from research_agent.engine.worker import WorkerResult, run_worker
 from research_agent.graph import agents as KG
 from research_agent.state.store import StateError, Store, utcnow
+from research_agent.news.access import NewsAccess
 from research_agent.webaccess.access import WebAccess
 
 log = logging.getLogger(__name__)
@@ -122,10 +123,16 @@ class DropRun:
             prompt += ("\n\nresumed_hypotheses waited for data that has now arrived (see data_notes): re-test "
                        "each of them in this plan, keeping its finding_id if it has one.")
         n_web = self.topic["config"]["web_searches_per_round"]
+        n_news = self.topic["config"].get("news_searches_per_round", 10) if NewsAccess.has_provider() else 0
+        if n_news:
+            prompt += (f"\n\nWorkers have news_search ({n_news} searches this round): dated articles from World News "
+                       "API (Indian business press, world news, with sentiment) and Benzinga (US). If recent events "
+                       "could change the view (results, deals, orders, policy, guidance, management changes), give at "
+                       "least one hypothesis a test that starts with news_search and then confirms in a filing or "
+                       "the price data.")
         if n_web and self.tb.as_of is None:
-            prompt += (f"\n\nWorkers have {n_web} web searches this round. The database holds no news, so if recent "
-                       "events could change the view (deals, orders, policy, guidance, management changes), give at "
-                       "least one hypothesis a test that starts with web_search and then confirms in a filing.")
+            prompt += (f"\n\nWorkers have {n_web} web searches this round, for what news and the database don't "
+                       "cover; pair them with a filing check.")
         if self.ctx.get("woke_for"):
             prompt += ("\n\nThis round woke up for the reasons in woke_for (wake-ups you booked earlier): plan "
                        "the checks they name.")
@@ -228,6 +235,8 @@ class DropRun:
                                                               drop_id=self.drop_id)) or {}
         if self.tb.as_of is None:
             self.tb.web = WebAccess.for_round(self.store, self.llm, self.topic, self.drop_id)
+        self.tb.news = NewsAccess.for_round(self.store, self.topic, self.drop_id, as_of=self.tb.as_of,
+                                            name_of=self.tb.company_name)
         gs = self.llm.budget.gs
         n = max(1, min(len(hyps), self.topic["config"]["max_workers"]))
 
