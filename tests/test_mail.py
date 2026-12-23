@@ -92,6 +92,7 @@ def test_plan_approval_then_drop_email(store, market_db, setup):
     send_plan(store, tr, CFG, tid, did)
     plan_mail = tr.sent[-1]
     assert plan_mail["To"] == CFG.admin and "H1" in plan_mail.get_content() and "+p" in plan_mail["Reply-To"]
+    assert "How to reply" in plan_mail.get_content() and "NO (or cancel, stop)" in plan_mail.get_content()
 
     # the admin approves by email, with a comment the lead must apply
     tr.deliver(inbound(CFG.admin, "OK, but also compare with the Nifty Bank index.\n\nOn Sat, X wrote:\n> plan",
@@ -117,9 +118,12 @@ def test_plan_approval_then_drop_email(store, market_db, setup):
     for m in drops:
         html = m.get_body(("html",)).get_content()
         assert "Admin notes" not in html and "unsubscribe" in html
+        assert "How to reply to this email" in html and "Ask a question" in html
+        assert "How to reply to this email" in m.get_body(("plain",)).get_content()   # text part too
         assert m["Auto-Submitted"] == "auto-generated" and re.search(r"\+s[0-9a-f]+@gmail\.com", m["Reply-To"])
     admin = [m for m in tr.sent if m["Subject"].startswith("[ADMIN_ONLY] Report with admin notes: ")]
     assert "Admin notes" in admin[0].get_body(("html",)).get_content()
+    assert "Replies to this copy are not read" in admin[0].get_body(("html",)).get_content()
     assert send_drop(store, tr, CFG, tid, did)["sent"] == []          # idempotent
 
 
@@ -151,6 +155,7 @@ def test_reply_routing(store, market_db, setup):
     replies = tr.sent[n:]
     assert all(m["To"] == "asha@example.com" for m in replies)    # only the asker
     assert re.search(r"volatility was \d+\.\d%", replies[0].get_content()) and "Sources: E" in replies[0].get_content()
+    assert "Reply with a follow-up question" in replies[0].get_content()
     assert replies[0]["In-Reply-To"] and replies[0]["Auto-Submitted"] == "auto-replied"
     assert "99.9" not in replies[3].get_content()
     bl = {b["question"]: b for b in store.backlog(tid)}
