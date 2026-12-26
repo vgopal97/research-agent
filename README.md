@@ -22,6 +22,8 @@ from model arithmetic); **nothing runs continuously**; **the admin sets rules on
 | Tools: `price_stats`, `event_study`, read-only `sql`, `catalog_search` | done |
 | Data checks after loads | done |
 | US adapter: Massive daily summary (all US stocks and ETFs per call), splits, dividends | done |
+| Alpaca (US daily prices since 2016, splits, dividends, live IEX prices), Massive as backup | built, not run live yet |
+| Upstox (NSE live prices, check of our NSE history) | built, not run live yet |
 | US identity: composite FIGI keys (survive ticker changes; reused tickers stay separate), CIK | done |
 | SEC EDGAR filings with acceptance times; `filings` tool; after-close events roll to next session | done |
 | Benchmarks: Nifty 50 (NSE), QQQ / SPY / sector ETFs (US); Nasdaq-100 membership | done |
@@ -99,6 +101,26 @@ uv run ra tool event_study NVDA --from-filings 8-K:2.02 --estimation-window 60
 The free plan allows 5 calls a minute, so a 6-month US backfill (about 130 days) takes about
 27 minutes. Splits and dividends are applied from Massive's lists; unlike NSE there is no gap
 inference, because US stocks have no price bands and 50% news moves are real.
+
+**Alpaca** takes over the daily US prices once `ALPACA_API_KEY_ID` and `ALPACA_API_SECRET_KEY` are
+set (free account; paper-trading keys work). It reaches back to 2016 and allows 200 calls a minute,
+so a day takes about 30 calls. Massive still supplies the ticker list (`us-reference`, needed for
+the FIGI keys) and loads the prices itself when Alpaca fails or is switched off on Health > APIs.
+Days one vendor has filled are not rewritten by the other. `--source alpaca|massive` picks one by hand.
+
+### Live prices and the NSE history check
+
+```bash
+uv run ra prices test                              # tries every Upstox and Alpaca feature we use
+uv run ra prices live HDFCBANK,ICICIBANK           # Upstox
+uv run ra prices live NVDA --exchange US           # Alpaca, IEX trades only
+uv run ra prices check HDFCBANK --start 2025-06-02 # our NSE history against Upstox (default: Nifty 500)
+```
+
+Upstox needs `UPSTOX_ANALYTICS_TOKEN` (free with an Upstox account, read-only, lasts a year). Its
+candles are already adjusted and leave out delisted stocks, so NSE's own files stay the stored
+history; `check` lists days where the two disagree, which usually means a missed split or bonus.
+Research workers get a `live_price` tool when either key is set; back-dated runs never do.
 
 The database lives at `data/market.duckdb` (override with `--db` or `RA_DB`).
 A full year of NSE bhavcopies is about 250 requests; the client waits between requests.
@@ -387,8 +409,8 @@ Each tick, in order (a lock file stops two ticks overlapping; a failing step is 
 rest still run):
 
 1. **Data loads.** After 19:00 IST on weekdays, missing NSE days (bhavcopy, corporate actions,
-   indices). After 18:30 New York, missing US days and filings for topic stocks, if
-   `MASSIVE_API_KEY` is set. Tried at most every 2 hours; the first full load is still manual.
+   indices). After 20:20 New York (18:30 when only Massive is set up), missing US
+   days and filings for topic stocks, if `ALPACA_API_KEY_ID` or `MASSIVE_API_KEY` is set. Tried at most every 2 hours; the first full load is still manual.
 2. **Event triggers** (topics with event triggers on). An unusual move: the latest day's return
    over the benchmark is beyond 3x its 60-day standard deviation and at least 3%. A new 8-K for
    a US stock. Each event is recorded once; triggers within the topic's merge window

@@ -44,14 +44,14 @@ ET = ZoneInfo("America/New_York")
 UTC = ZoneInfo("UTC")
 
 NSE_DATA_READY = time(19, 0)       # IST; bhavcopy is usually out by 18:30
-US_DATA_READY = time(18, 30)       # New York; end-of-day aggregates settle after the close
+US_DATA_READY = time(18, 30)       # New York; Massive's end-of-day aggregates settle after the close
+ALPACA_DATA_READY = time(20, 20)   # New York; Alpaca's daily bar is final once after-hours trading ends
 LOAD_RETRY_EVERY = timedelta(hours=2)
 MOVE_SIGMA = 3.0                   # unusual move: |excess return| > 3x trailing std
 MOVE_MIN_ABS = 0.03                # ... and at least 3% (quiet stocks have tiny std)
 MOVE_WINDOW = 60                   # trading days of history for the std
 FRESH_DAYS = 5                     # only react to data this recent
 MAX_RETRIES = 2
-LOAD_SERVICE = {"NSE": "nse", "US": "massive"}
 DROP_ROLES = ("lead", "worker", "reviewer", "critic")
 SERVICE_ALERT_AFTER = 3            # failures in a row before the admin gets an email
 SERVICE_ALERT_EVERY = timedelta(hours=24)
@@ -133,8 +133,12 @@ def _missing_range(con, exchange: str, today: date) -> tuple[date, date] | None:
 
 def due_loads(store: Store, con, now_utc: datetime) -> list[tuple[str, date, date]]:
     """(market, start, end) loads that are due: published data missing, not tried in 2 hours."""
+    from research_agent.market.ingest import us_price_vendors
+
     out = []
-    for mkt, tz, ready in (("NSE", IST, NSE_DATA_READY), ("US", ET, US_DATA_READY)):
+    us = us_price_vendors()
+    us_ready = ALPACA_DATA_READY if us[:1] == ["alpaca"] else US_DATA_READY
+    for mkt, tz, ready in (("NSE", IST, NSE_DATA_READY), ("US", ET, us_ready)):
         local = now_utc.replace(tzinfo=UTC).astimezone(tz)
         today = local.date() if local.time() >= ready else local.date() - timedelta(days=1)
         while today.weekday() >= 5:
@@ -142,10 +146,8 @@ def due_loads(store: Store, con, now_utc: datetime) -> list[tuple[str, date, dat
         rng = _missing_range(con, mkt, today)
         if rng is None:
             continue
-        if mkt == "US" and not os.environ.get("MASSIVE_API_KEY"):
-            continue
-        if apis.blocked(LOAD_SERVICE[mkt]):
-            continue   # switched off (or over quota) on the health page
+        if (mkt == "US" and not us) or (mkt == "NSE" and apis.blocked("nse")):
+            continue   # no key, or switched off (or over quota) on the health page
         last = store.last_log("data_load", f"{mkt} ")
         if last and now_utc - last < LOAD_RETRY_EVERY:
             continue
@@ -166,7 +168,7 @@ def run_loads(store: Store, market_db: Path, now_utc: datetime, rep: TickReport,
             if mkt == "NSE":
                 results = [ingest.ingest_nse_equities(con, start, end), ingest.ingest_nse_indices(con, start, end)]
             else:
-                results = [ingest.ingest_us_equities(con, start, end)]
+                results = [ingest.ingest_us_prices(con, start, end)]
                 syms = _topic_symbols(store, "US")
                 if syms:
                     results.append(ingest.ingest_us_filings(con, syms))

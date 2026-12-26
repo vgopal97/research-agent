@@ -13,7 +13,9 @@ WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 SOURCES = {
     "nse_bhavcopy": "NSE bhavcopy and indices (free, official)",
     "nse_corporate_actions": "NSE corporate actions (free, official)",
-    "massive": "Massive US prices, splits, dividends (API key)",
+    "upstox": "Upstox live NSE prices (free token)",
+    "alpaca": "Alpaca US prices, splits, dividends (free key)",
+    "massive": "Massive US ticker list and backup prices (API key)",
     "edgar": "SEC EDGAR filings (free, official)",
     "fred": "FRED macro and USD/INR (free, official)",
     "news_rss": "News feeds: summary and link only (free)",
@@ -46,7 +48,7 @@ class TopicConfig(BaseModel):
     drop_token_budget: int = Field(1_500_000, ge=10_000)
     max_workers: int = Field(6, ge=1, le=12)
     approved_sources: list[str] = Field(default_factory=lambda: [
-        "nse_bhavcopy", "nse_corporate_actions", "massive", "edgar", "fred", "news_rss"])
+        "nse_bhavcopy", "nse_corporate_actions", "upstox", "alpaca", "massive", "edgar", "fred", "news_rss"])
     auto_free_feeds: bool = True          # free feeds from approved sources without asking
     plan_approval_drops: int = Field(2, ge=0, le=20)  # admin approves plans for the first N drops
     approval_timeout_hours: int = Field(24, ge=1, le=168)  # proceed without reply after this
