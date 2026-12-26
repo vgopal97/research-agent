@@ -86,6 +86,9 @@ TOOLS += webaccess.TOOLS
 from research_agent.news import access as newsaccess  # noqa: E402
 
 TOOLS += newsaccess.TOOLS
+from research_agent.market import live  # noqa: E402
+
+TOOLS.append(live.TOOL)
 
 
 @dataclass
@@ -115,6 +118,8 @@ class Toolbox:
             off |= set(webaccess.NAMES)
         if self.news is None or not self.news.enabled:
             off |= set(newsaccess.NAMES)
+        if self.as_of is not None or not live.available():     # a back-dated run must not see today's price
+            off |= set(live.NAMES)
         return [t for t in TOOLS if t["name"] not in off]
 
     def _run(self, name: str, a: dict) -> dict:
@@ -129,6 +134,10 @@ class Toolbox:
             if name == "filings":
                 return filings(cur, a["symbol"], forms=a.get("forms"), items=a.get("items"), start=a.get("start"),
                                end=a.get("end"), as_of=self.as_of)
+            if name == "live_price":
+                if self.as_of is not None:
+                    raise ToolError("live prices are not available in a back-dated run")
+                return live.live_price(cur, a["symbols"], a["exchange"])
             if name == "sql":
                 return run_sql(cur, a["query"])
             if name == "catalog_search":

@@ -52,7 +52,11 @@ def services_in_use(store: Store) -> dict[str, list[str]]:
     markets = {m for t in store.list_topics() if t["status"] == S.ACTIVE for m in t["markets"]}
     if "NSE" in markets:
         use.setdefault("nse", []).append("NSE topics")
+        if apis.env_present("upstox"):
+            use.setdefault("upstox", []).append("NSE live prices")
     if "US" in markets:
+        if apis.env_present("alpaca"):
+            use.setdefault("alpaca", []).append("US topics")
         for s in ("massive", "edgar", "nasdaq"):
             use.setdefault(s, []).append("US topics")
         use.setdefault("benzinga", []).append("US news")
@@ -317,7 +321,8 @@ def topic_health(store: Store, t: dict, now: datetime | None = None, sched: dict
         out.append(_b(WARN, f"Drop {last['drop_id']} finished with no evidence: the research found no data. "
                             f"Check the data sources this topic needs.", link=f"/topics/{tid}/drops/{last['drop_id']}",
                       logs=f"drop={last['drop_id']}&topic={tid}"))
-    needs = {"NSE": ["nse"], "US": ["massive", "edgar", "nasdaq"]}
+    prices = "alpaca" if apis.env_present("alpaca") else "massive"
+    needs = {"NSE": ["nse"], "US": [prices, "edgar", "nasdaq"]}
     for m in t["markets"]:
         for svc in needs.get(m, []):
             r = (services or {}).get(svc)

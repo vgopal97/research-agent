@@ -261,6 +261,25 @@ def load_equity_eod(
     con.unregister("days_df")
 
 
+def drop_rows_from_other_vendors(con, df: pd.DataFrame, exchange: str, vendor: str) -> pd.DataFrame:
+    """Leave out days another vendor already filled. Two vendors differ slightly on volume and
+    trade counts; without this, switching between them would rewrite every row as a correction.
+    A vendor's load ids start with its name (`alpaca_daily-...`)."""
+    if df.empty:
+        return df
+    df = with_keys(df)
+    have = con.execute(
+        """SELECT DISTINCT i.id_type AS key_type, i.value AS key, p.trade_date FROM prices_daily p
+           JOIN security_ids i ON i.security_id = p.security_id AND i.id_type IN ('FIGI', 'TICKER', 'ISIN')
+           WHERE p.exchange = ? AND p.trade_date BETWEEN ? AND ? AND NOT starts_with(p.load_id, ?)""",
+        [exchange, df["trade_date"].min(), df["trade_date"].max(), vendor + "_"]).df()
+    if have.empty:
+        return df
+    taken = pd.MultiIndex.from_arrays([have["key_type"], have["key"], pd.to_datetime(have["trade_date"])])
+    mine = pd.MultiIndex.from_arrays([df["key_type"], df["key"], pd.to_datetime(df["trade_date"])])
+    return df[~mine.isin(taken)].reset_index(drop=True)
+
+
 # ---------------------------------------------------------------------------- indices, fx
 
 def load_index_levels(con, df: pd.DataFrame, exchange: str, res: LoadResult, publish_time) -> None:

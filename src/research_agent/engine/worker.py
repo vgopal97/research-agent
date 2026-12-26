@@ -72,6 +72,8 @@ Rules:
 - graph_lookup shows what the team already links to a stock, driver or indicator and where an
   indicator's data is. It is a map, not evidence: test a link in the data before you rely on it. If
   you come across another relationship worth testing later, call propose_link (at most twice).
+- live_price (when you have it) gives the price now. Tests on past data use price_stats and event_study;
+  use live_price only when today's level or move is the point, and say the time of the price.
 - news_search (when you have it) gives dated news articles for a stock (symbol + exchange) or a theme
   (query), with sentiment. Use it before web_search for recent events. News is reporting, not proof:
   check what it says against prices (event_study on the article date) or a filing, and never put a

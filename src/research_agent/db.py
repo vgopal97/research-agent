@@ -86,7 +86,8 @@ CREATE TABLE IF NOT EXISTS corporate_actions (
 );
 
 -- Price factors. Adjusted price on day d = raw price on d times the product of
--- factors for ex_date > d. Sources: nse_bc / massive (listed corporate actions),
+-- factors for ex_date > d. Sources: nse_bc / massive (listed corporate actions; "massive" is the
+-- label for every US vendor list, Alpaca included; corporate_actions.load_id names the vendor),
 -- gap_inferred (large gap matching a common ratio), manual. Best source wins.
 CREATE TABLE IF NOT EXISTS price_adjustments (
     security_id  INTEGER NOT NULL,
