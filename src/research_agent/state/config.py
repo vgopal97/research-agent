@@ -40,7 +40,7 @@ class TopicConfig(BaseModel):
     weekly_round_budget_usd: float = Field(15.0, ge=0)  # spend cap on rounds per 7 days (0: no cap)
     max_wakeups: int = Field(3, ge=0, le=10)            # timers the agent may have booked at once
     web_searches_per_round: int = Field(8, ge=0, le=30)  # shared by the round's workers (0: no web access)
-    news_searches_per_round: int = Field(10, ge=0, le=40)  # news_search calls per round (0: no news tool)
+    news_searches_per_round: int = Field(20, ge=0, le=40)  # news_search calls per round (0: no news tool)
     scope_width: Literal["narrow", "standard", "wide"] = "standard"
     monthly_budget_usd: float = Field(50.0, ge=0)
     drop_token_budget: int = Field(1_500_000, ge=10_000)
@@ -74,8 +74,12 @@ class GlobalSettings(BaseModel):
     web_block_domains: str = ""                          # extra sites never to read or cite
     # News APIs: World News API points a UTC day for this app (the Reporter plan has 500), and the
     # part of them the daily sweep of the topics' stocks may use
-    news_daily_points: float = Field(400.0, ge=0)
+    news_daily_points: float = Field(480.0, ge=0)
     news_sweep_points: float = Field(120.0, ge=0)
+    # World News API's terms allow caching for 1 hour, with their written permission, and no storing.
+    # Off: its articles are deleted an hour after we get them, and the sweep skips it. Switch on only
+    # once World News API has agreed in writing to longer storage.
+    news_store_worldnews: bool = False
     default_topic: TopicConfig = Field(default_factory=TopicConfig)
     # Knowledge graph: how much research may add, and how long an untested link stays
     graph_links_per_round: int = Field(8, ge=0, le=50)
