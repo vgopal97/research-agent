@@ -63,6 +63,15 @@ def for_stock(eng: Engine, exchange: str, symbol: str, start: datetime, end: dat
         return [dict(r) for r in c.execute(q).mappings()]
 
 
+def purge_provider(eng: Engine, provider: str, older_than: timedelta) -> int:
+    """Delete a provider's articles we got more than `older_than` ago (their terms limit caching)."""
+    a, cut = S.news_articles, utcnow() - older_than
+    with eng.begin() as c:
+        ids = select(a.c.article_id).where(a.c.provider == provider, a.c.first_seen_at < cut)
+        c.execute(delete(S.news_links).where(S.news_links.c.article_id.in_(ids)))
+        return c.execute(delete(a).where(a.c.provider == provider, a.c.first_seen_at < cut)).rowcount
+
+
 def log(eng: Engine, **vals) -> None:
     with eng.begin() as c:
         c.execute(insert(S.news_log).values(at=utcnow(), **vals))

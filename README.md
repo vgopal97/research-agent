@@ -242,12 +242,19 @@ is looked up) or a theme (`query`), from two APIs:
 - **Benzinga** (`BENZINGA_API_KEY`). Ticker-tagged US news. The current key is a sandbox that only
   covers the 30 Dow stocks; other US stocks fall back to World News API.
 
+**World News API's terms forbid storing or caching** its data without their written permission
+(and require deleting it when you stop using the API). So by default its articles are used live,
+for the answer they were fetched for, and never saved: no cache, no sweep, and when a round ends
+their titles, summaries and sentiment are removed from its evidence (links, dates and sources
+stay). Settings has a switch, "Keep World News API articles", for if they ever agree in writing.
+`uv run ra news purge-worldnews` deletes World News articles saved before this rule.
+
 Rules in code: news is stored as `web` evidence (unverified, its numbers can't be used in a drop,
 cited articles are listed at the end); every article is saved in `news_articles` with
 `published_at` and `first_seen_at`, so a repeat search within 12 hours (30 days for a past window)
 and a back-dated run cost nothing; searches per round are a topic setting (default 10, 0 = off);
-World News API points per UTC day are capped on Settings (400 for this app, 120 of them for the
-sweep) and nothing runs once the API itself reports fewer than 40 points left.
+World News API points per UTC day are capped on Settings (480 for this app, 120 of them for the
+sweep) and nothing runs once the API itself reports fewer than 15 points left, so there's no overage.
 
 The scheduler's **news sweep** saves news for every active topic's stocks once a day (the first
 sweep goes back 30 days). Both APIs have their own switch on Health > APIs, and each request shows

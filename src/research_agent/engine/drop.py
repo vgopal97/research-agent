@@ -704,7 +704,19 @@ def run_drop(store: Store, llm: LLM, market_con, topic_id: int, drop_id: int, ou
     except Exception as e:  # noqa: BLE001 - record, then re-raise for the operator
         store.finish_drop(topic_id, drop_id, status="failed", error=f"{run.step}: {e.__class__.__name__}: {e}")
         raise
+    finally:
+        if not run.awaiting_approval:          # a plan waiting for approval has run no workers yet
+            _strip_news(store, drop_id)
     return run
+
+
+def _strip_news(store: Store, drop_id: int) -> None:
+    from research_agent.news.access import strip_world_news
+
+    try:
+        strip_world_news(store, drop_id=drop_id)
+    except Exception:  # noqa: BLE001 - the sweep retries it
+        log.exception("could not strip World News text from drop %s", drop_id)
 
 
 def _gate(run: DropRun, name: str) -> bool:
