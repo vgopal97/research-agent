@@ -248,6 +248,26 @@ def test_pool_filters_terms_and_suggests_links(pooled):
     assert rows["network hash rate"]["edge_id"] and rows["market conditions"]["status"] == "rejected"
 
 
+def test_only_steady_drivers_become_links():
+    def rows(**said):
+        out = []
+        for k in ("bitcoin", "bitcoin price", "power", "digital assets", "hash rate", "spare"):
+            d, way, imp = said.get(k.replace(" ", "_")) or (None, None, None)
+            out.append({"key": k, "score": 1.0, **({"driver": d, "direction": way, "importance": imp} if d else {"why": "not a driver: x"})})
+        return out
+    btc, coin, power = ("Bitcoin price", "same", 1), ("Value of mined coins", "same", 1), ("Power price", "opposite", 2)
+    got = {r["key"]: r for r in P.agree([
+        rows(bitcoin=btc, bitcoin_price=btc, power=power, digital_assets=("Mining regulation", "opposite", 1), hash_rate=("Hash rate", "opposite", 1)),
+        rows(bitcoin=coin, bitcoin_price=coin, power=power, digital_assets=btc, hash_rate=("Hash rate", "same", 3), spare=power),
+        rows(bitcoin=btc, bitcoin_price=btc, power=("Power price", "opposite", 1), digital_assets=("Mining regulation", "opposite", 1),
+             hash_rate=("Hash rate", "opposite", 3))])}
+    steady = {k for k, r in got.items() if r.get("steady")}
+    assert steady == {"bitcoin", "bitcoin price", "power"}                     # another name for the same terms is fine
+    assert got["bitcoin"]["direction"] == "same" and got["power"]["importance"] == 2
+    assert not got["digital assets"].get("why") and got["hash rate"]["direction"] == "opposite"     # kept, but not linked
+    assert got["hash rate"]["importance"] == 3 and got["spare"]["why"] == "only 1 of 3 readings called it a driver"
+
+
 def test_unused_terms_are_archived(pooled, monkeypatch):
     store, con, tid = pooled  # noqa: F811
     monkeypatch.setattr(P, "LINKS_PER_RUN", 1)

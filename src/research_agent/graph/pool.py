@@ -11,9 +11,11 @@ that stopped it, so the filters themselves can be judged (`ra graph terms US:IRE
                  moves its revenue, costs or funding, and must quote the filing. Code checks the quote
   5 merged       a second pass puts terms that mean the same under one driver, an existing one if it
                  matches, and settles which way the driver pushes the business
+  6 agreed       steps 4 and 5 run three times. A term needs two of the readings; a link needs all three
+                 to name the driver and the same direction
 
 The clearest drivers are suggested as links ("proposed"); research rounds then test them. Only US stocks
-have filing texts to read, and only the stocks named in the graph_pool_stocks setting are read.
+have filing texts to read; the graph_pool_stocks setting can limit which ones are read.
 """
 
 from __future__ import annotations
@@ -55,6 +57,7 @@ MAX_WORDS = 4
 JUDGED, BATCH = 200, 30
 KEEP_TERMS, KEEP_REJECTED = 25, 20     # per company; rejected ones per filter
 LINKS_PER_RUN = 3
+READINGS, MAJORITY = 3, 2               # a term needs MAJORITY of the readings, a link all of them
 UNUSED = timedelta(days=90)
 AGAIN = timedelta(days=30)             # re-read without a new report, for the news weight
 RETRY = timedelta(days=1)
@@ -394,6 +397,57 @@ def consolidate(llm, company: str, rows: list[dict], drivers: list[str]) -> None
                 r["direction"] = "unclear"
 
 
+def agree(readings: list[list[dict]]) -> list[dict]:
+    """Filter 6: one list from several readings of the same terms (row i is the same term in each). Sets why on
+    terms too few readings kept, and driver, direction, importance and steady (every reading agrees) on the rest."""
+    found = []                                     # one entry per driver of each reading
+    for n, rows in enumerate(readings):
+        by = defaultdict(dict)
+        for r in rows:
+            if not r.get("why"):
+                by[r["driver"]][r["key"]] = r
+        found += [{"reading": n, "name": d, "rows": x} for d, x in by.items()]
+
+    def weight(keys, x):
+        return sum(x["rows"][k]["score"] for k in keys)
+
+    def same(x, y):
+        """Under one name, or under two names with mostly the same terms."""
+        if M.similarity(M.norm(x["name"]), M.norm(y["name"])) >= M.SAME:
+            return True
+        both = x["rows"].keys() & y["rows"].keys()
+        return len(both) > 1 and 2 * weight(both, x) >= weight(x["rows"], x) + weight(y["rows"].keys() - both, y)
+
+    drivers: list[list[dict]] = []
+    for x in found:
+        hit = [d for d in drivers if any(same(x, y) for y in d)]
+        drivers = [d for d in drivers if d not in hit] + [[y for d in hit for y in d] + [x]]
+    verdict, name_of = {}, {}
+    for d in drivers:
+        name = Counter(x["name"] for x in d).most_common(1)[0][0]
+        ways, ranks = [], []
+        for n in sorted({x["reading"] for x in d}):
+            rows = [r for x in d if x["reading"] == n for r in x["rows"].values()]
+            ways.append(Counter(r["direction"] for r in rows).most_common(1)[0][0])
+            ranks.append(min(r.get("importance", 2) for r in rows))
+        way, votes = Counter(ways).most_common(1)[0]
+        verdict[name] = {"driver": name, "direction": way if votes >= MAJORITY else "unclear",
+                         "importance": sorted(ranks)[len(ranks) // 2],
+                         "steady": votes == len(readings) and way != "unclear"}
+        name_of |= {(x["reading"], x["name"]): name for x in d}
+
+    out = []
+    for versions in zip(*readings):
+        yes = [(name_of[n, r["driver"]], r) for n, r in enumerate(versions) if not r.get("why")]
+        if len(yes) < MAJORITY:
+            r = next(r for r in versions if r.get("why"))
+            out.append({**r, "why": f"only {len(yes)} of {len(readings)} readings called it a driver" if yes else r["why"]})
+            continue
+        name = Counter(d for d, _ in yes).most_common(1)[0][0]
+        out.append({**next(r for d, r in yes if d == name), **verdict[name]})
+    return out
+
+
 # ---- one company -------------------------------------------------------------------------------------------
 def _drivers(g: Graph) -> tuple[list[str], set[str]]:
     with g.eng.connect() as c:
@@ -447,10 +501,16 @@ def build(store: Store, con, llm, symbol: str, *, topic_id: int | None = None, c
     ok, bad = candidates(reports, baseline(g, client, now, say), known, own)
     late = [{**r, "why": "below the cut-off for review"} for r in ok[JUDGED:]]
     ok = ok[:JUDGED]
-    judge(llm, node["name"], ok, reports, names)
-    consolidate(llm, node["name"], [r for r in ok if not r.get("why")], names)
+    readings = []
+    for i in range(READINGS):
+        rows = [dict(r) for r in ok]
+        judge(llm, node["name"], rows, reports, names)
+        consolidate(llm, node["name"], [r for r in rows if not r.get("why")], names)
+        _canonical(g, [r for r in rows if not r.get("why")])
+        readings.append(rows)
+        say(f"graph terms for {ticker}: reading {i + 1} of {READINGS} done")
+    ok = agree(readings)
     kept = [r for r in ok if not r.get("why")]
-    _canonical(g, kept)
     _news(store, "US", symbol, kept, now)
     for r in kept:
         r["score"] *= (1 + math.log1p(r["news"]) / 4) * {1: 3.0, 2: 1.0, 3: 0.3}[r.get("importance", 2)]
@@ -488,11 +548,9 @@ def _suggest(g: Graph, node: dict, ticker: str, kept: list[dict], topic_id, now:
             old_link = c.execute(select(S.kg_edges.c.edge_id).where(
                 S.kg_edges.c.src == n["node_id"], S.kg_edges.c.rel == "drives",
                 S.kg_edges.c.dst == node["node_id"])).scalar() if n else None
-        if old_link is None and room <= 0:
+        if old_link is None and (room <= 0 or not rows[0].get("steady")):
             continue
-        clear = Counter(r["direction"] for r in rows if r["direction"] != "unclear")
-        way = clear.most_common(1)[0][0] if clear and len(clear) == 1 else "unclear"
-        best = rows[0]
+        way, best = rows[0]["direction"], rows[0]
         try:
             p = g.propose_link(src_type="driver", src=driver, rel="drives", dst_type="company", dst=ticker, direction=way,
                                strength="medium", topic_id=topic_id, actor="code", origin="filings",
@@ -550,7 +608,7 @@ def allowed(setting: str) -> set[str] | None:
 
 
 def step(store: Store, con, now: datetime, make_llm, say) -> None:
-    """Scheduler step: read a stock's filings the first time, after each new report, and monthly."""
+    """Scheduler step: read a stock's filings the first time, after each new report, and monthly. One stock a run."""
     g = Graph(store)
     if g.empty() or not os.environ.get("SEC_USER_AGENT") or apis.blocked("edgar"):
         return
@@ -571,9 +629,11 @@ def step(store: Store, con, now: datetime, make_llm, say) -> None:
         try:
             r = build(store, con, make_llm(tid), symbol, topic_id=tid, now=now, say=say)
             say(f"graph terms for {r['stock']}: {len(r['kept'])} kept, {len(r['links'])} link(s) suggested")
+            return
         except Exception as e:  # noqa: BLE001 - tried again tomorrow; other stocks go on
             log.exception("term pool for %s", symbol)
             with g.eng.begin() as c:
                 log_change(c, "code", "term_pool_failed", node_id=node["node_id"], topic_id=tid,
                            detail=f"US:{symbol}: {e.__class__.__name__}: {e}"[:500])
             say(f"graph terms for US:{symbol} failed: {e}"[:300])
+            return

@@ -381,7 +381,7 @@ def create_app(store: Store, password: str, market_db: str | Path | None = None)
                 "graph_links_per_round": _num(form, "graph_links_per_round", 8),
                 "graph_open_links_per_topic": form.get("graph_open_links_per_topic") or 60,
                 "graph_proposal_days": form.get("graph_proposal_days") or 75,
-                "graph_pool_stocks": str(form.get("graph_pool_stocks", "US:IREN")).strip(),
+                "graph_pool_stocks": str(form.get("graph_pool_stocks", "all")).strip(),
                 "web_pages_per_round": _num(form, "web_pages_per_round", 20),
                 "web_daily_usd": _num(form, "web_daily_usd", 1.0),
                 "news_daily_points": _num(form, "news_daily_points", 480.0),
