@@ -423,7 +423,7 @@ def set_plan(engine: Engine, service: str, **vals) -> None:
 
 
 def calls(engine: Engine, *, since: datetime, service: str = "", errors_only: bool = False, q: str = "",
-          limit: int = 300) -> list[dict]:
+          topic: int | None = None, limit: int = 300) -> list[dict]:
     t = S.api_calls
     stmt = select(t).where(t.c.at >= since).order_by(t.c.at.desc(), t.c.call_id.desc()).limit(limit)
     if service:
@@ -432,16 +432,20 @@ def calls(engine: Engine, *, since: datetime, service: str = "", errors_only: bo
         stmt = stmt.where(t.c.ok.is_(False))
     if q:
         stmt = stmt.where(t.c.endpoint.like(f"%{q}%") | t.c.error.like(f"%{q}%"))
+    if topic is not None:
+        stmt = stmt.where(t.c.info["topic_id"].as_integer() == topic)
     with engine.connect() as c:
         return [dict(r) for r in c.execute(stmt).mappings()]
 
 
-def call_stats(engine: Engine, *, since: datetime, service: str = "") -> list[dict]:
+def call_stats(engine: Engine, *, since: datetime, service: str = "", topic: int | None = None) -> list[dict]:
     """Per service: requests, errors, latency (p50/p95), bytes, tokens, cost, and per-hour counts."""
     t = S.api_calls
     stmt = select(t.c.service, t.c.at, t.c.ok, t.c.ms, t.c.bytes_in, t.c.status, t.c.info).where(t.c.at >= since)
     if service:
         stmt = stmt.where(t.c.service == service)
+    if topic is not None:
+        stmt = stmt.where(t.c.info["topic_id"].as_integer() == topic)
     by: dict[str, dict] = {}
     with engine.connect() as c:
         for r in c.execute(stmt):

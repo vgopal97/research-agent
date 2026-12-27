@@ -305,3 +305,28 @@ def test_map_and_link_details(store, g, tid):  # noqa: F811
     assert [h["what"] for h in x["history"]] == ["add", "tested"] and c.get("/health/graph/link/999999").status_code == 404
     page = c.get("/health/graph")
     assert page.status_code == 200 and 'data-at="US:IREN"' in page.text and "&lt;b&gt;" not in page.text.split("gm-canvas")[0]
+
+
+def test_topic_page_opens_its_own_map_and_telemetry(store, g, tid):
+    from fastapi.testclient import TestClient
+    from research_agent.health import apis
+    from research_agent.web.app import create_app
+
+    link(g, tid)
+    other = store.create_topic(title="Other topic", question="q", markets=["US"])
+    apis.bind(store.eng)
+    for t, model in ((tid, "model-mine"), (other, "model-other")):
+        apis.record("openai", ok=True, info={"model": model, "topic_id": t, "tokens": 5, "input": 3, "output": 2, "stop": "end"})
+    apis.record("nse", ok=True, endpoint="nse.example/file")
+    apis.flush()
+    c = TestClient(create_app(store, "a-long-password"))
+    c.auth = ("admin", "a-long-password")
+    page = c.get(f"/topics/{tid}").text
+    for want in (f"/health/graph?topic={tid}#gmap", f"/health/telemetry?topic={tid}&hours=168", f"/health/graph?topic={tid}&at=US%3AIREN#gmap"):
+        assert want in page, want
+    assert 'data-at="US:IREN"' in c.get(f"/health/graph?topic={tid}").text
+    mine = c.get(f"/health/telemetry?topic={tid}").text
+    assert "model-mine" in mine and "model-other" not in mine and "nse.example" not in mine
+    everything = c.get("/health/telemetry").text
+    assert "model-other" in everything and "nse.example" in everything
+    assert c.get("/health/telemetry?topic=9999").status_code == 404 and c.get("/health/graph?topic=9999").status_code == 404

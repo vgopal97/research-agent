@@ -21,6 +21,7 @@ a { color:var(--accent); text-decoration:none; } a:hover { text-decoration:under
 h1 { font-size:22px; margin:0 0 4px; } h2 { font-size:17px; margin:0 0 12px; }
 .muted { color:var(--muted); } .small { font-size:13px; }
 .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px 20px; margin-bottom:16px; }
+@media (max-width:700px) { .card { overflow-x:auto; } }
 .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:16px; }
 .tiles { display:flex; gap:12px; flex-wrap:wrap; margin:16px 0; }
 .tile { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:10px 16px; min-width:120px; }
