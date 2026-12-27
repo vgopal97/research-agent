@@ -580,14 +580,24 @@ uv run ra drop run-pending   # runs approved drops; plans with no reply proceed 
   `approval_timeout_hours`: it goes ahead.
 - **Replies**: matched to a session by In-Reply-To/References, then the `+s<token>` reply-to
   address. Quoted history is stripped. A small model (`RA_ROUTER_MODEL`, default the worker
-  model) sorts each one: answer from stored evidence (numbers checked against the evidence; an
-  untraced number turns it into a backlog item instead), a gap (added to the backlog for the
-  next drop), or out of scope (polite reply, listed in the backlog as rejected for the admin).
+  model) sorts each one: within the brief, or out of scope (polite reply, listed in the backlog as
+  rejected for the admin). A question within the brief is looked up right away (`mail/answerer.py`, model `RA_ANSWER_MODEL`, default the lead model) with
+  the research tools: prices, SQL, filings, news and web, at most $0.50 a try. The reply gives the
+  answer, or what was found and what is still open. An open question stays on the backlog for the
+  research rounds and is looked up again after each one, up to 4 tries; the answer is emailed in the
+  same thread whether or not a drop goes out, and the last try always gets an email.
   "unsubscribe" / "subscribe" are handled in code. Answers go only to the person who asked.
+- **Conversation memory** (`mail/memory.py`), one per stakeholder per topic, never shared between them.
+  Short-term: the last 6 messages from both sides word for word and the drop they are replying to, so
+  "and the second one?" is understood; the router rewrites each follow-up as a question that stands on
+  its own. Long-term: everything they asked, what they were told and what is still open (kept by code,
+  table `email_questions`), plus interests they stated. Each question keeps the conversation as it stood
+  when it was asked, and retries use that copy.
 - **Loop guards**: auto-replies, out-of-office, lists, bounces, no-reply senders, our own mail
   and unregistered senders are ignored; at most 5 answers per sender per hour and 20 per thread
   per day; duplicate Message-IDs are skipped; outgoing mail carries `Auto-Submitted`. Raw mail
-  is kept in the state DB for audit and never goes into prompts.
+  is kept in the state DB for audit; prompts get only the new text of a person's own mails and what we
+  wrote to them.
 - **Subjects**: everything only the admin gets starts with `[ADMIN_ONLY]`, and what waits for the
   admin's answer (plan and data-source approvals) also has `[REPLY NEEDED]`. Per drop the admin
   gets at most: the plan (first `plan_approval_drops` drops), a receipt for the reply, and the

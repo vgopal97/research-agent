@@ -384,6 +384,17 @@ class Store:
                 continue
         return out
 
+    def question_attempts(self, topic_id: int, item_id: int) -> list[dict]:
+        """Lookups of a stakeholder's question so far, oldest first (from the audit log)."""
+        import json
+
+        with self.eng.connect() as c:
+            rows = c.execute(select(S.audit_log.c.at, S.audit_log.c.detail).where(
+                S.audit_log.c.topic_id == topic_id, S.audit_log.c.action == "question_attempt",
+                S.audit_log.c.detail.like(f'{{"item_id": {int(item_id)},%'))
+                .order_by(S.audit_log.c.entry_id)).all()
+        return [{"at": at, **json.loads(detail)} for at, detail in rows]
+
     def set_backlog_status(self, topic_id: int, item_ids, status: str, actor: str = "engine") -> None:
         if status not in ("open", "planned", "answered", "rejected"):
             raise StateError(f"bad backlog status {status!r}")
@@ -461,10 +472,39 @@ class Store:
             row = c.execute(q).mappings().first()
         return dict(row) if row else None
 
-    def update_session_summary(self, session_id: int, summary: str) -> None:
+    def session_interests(self, session_id: int) -> list[str]:
+        t = S.session_interests
+        with self.eng.connect() as c:
+            return list(c.execute(select(t.c.interests).where(t.c.session_id == session_id)).scalar() or [])
+
+    def set_session_interests(self, session_id: int, interests: list[str]) -> None:
+        t = S.session_interests
+        clean = list(dict.fromkeys(i.strip()[:200] for i in interests if i.strip()))[:10]
         with self.eng.begin() as c:
-            c.execute(update(S.email_sessions).where(S.email_sessions.c.session_id == session_id)
-                      .values(summary=summary[:2000], updated_at=utcnow()))
+            if not c.execute(update(t).where(t.c.session_id == session_id)
+                             .values(interests=clean, updated_at=utcnow())).rowcount:
+                c.execute(insert(t).values(session_id=session_id, interests=clean, updated_at=utcnow()))
+
+    def add_email_question(self, item_id: int, session_id: int, message_id: str, question: str, memory: dict) -> None:
+        with self.eng.begin() as c:
+            c.execute(insert(S.email_questions).values(item_id=item_id, session_id=session_id, message_id=message_id,
+                                                       question=question, memory=memory))
+
+    def record_told(self, item_id: int, told: str, status: str, still_open: str = "", evidence_ids=()) -> None:
+        """After the email is sent: what the person now knows about their question."""
+        with self.eng.begin() as c:
+            c.execute(update(S.email_questions).where(S.email_questions.c.item_id == item_id).values(
+                told=told, told_status=status, still_open=still_open, evidence_ids=list(evidence_ids),
+                told_at=utcnow()))
+
+    def email_questions(self, topic_id: int, stakeholder_id: int) -> list[dict]:
+        """One person's questions on one topic, oldest first."""
+        q, s = S.email_questions, S.email_sessions
+        with self.eng.connect() as c:
+            return [dict(r) for r in c.execute(
+                select(q).join(s, q.c.session_id == s.c.session_id)
+                .where(s.c.topic_id == topic_id, s.c.stakeholder_id == stakeholder_id)
+                .order_by(q.c.item_id)).mappings()]
 
     def stakeholder(self, stakeholder_id: int) -> dict | None:
         with self.eng.connect() as c:

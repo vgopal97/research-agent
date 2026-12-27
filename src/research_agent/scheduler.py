@@ -583,7 +583,7 @@ def tick(store: Store, market_db: Path, *, now_utc: datetime | None = None, mode
         _guard(store, rep, "scheduled drops", lambda: request_scheduled_drops(store, now, rep))
         _guard(store, rep, "retries", lambda: request_retries(store, now, rep))
         if mcfg is not None and models is not None:
-            _guard(store, rep, "mail", lambda: _poll_mail(store, mcfg, tr, models, providers, rep))
+            _guard(store, rep, "mail", lambda: _poll_mail(store, mcfg, tr, models, providers, rep, con))
         _guard(store, rep, "plan timeouts", lambda: [rep.add(f"topic {t} drop {d}: plan timed out, proceeding")
                                                     for t, d in approve_timed_out(store, now)])
         if run and con is not None and models is not None:
@@ -595,6 +595,8 @@ def tick(store: Store, market_db: Path, *, now_utc: datetime | None = None, mode
             if todo:
                 _guard(store, rep, "drops", lambda: run_and_mail(store, con, todo, models, mcfg, tr, out_dir,
                                                                   say=rep.add, providers=providers))
+        if run and con is not None and models is not None and mcfg is not None:   # after the rounds they wait for
+            _guard(store, rep, "question follow-ups", lambda: _follow_up(store, mcfg, tr, models, providers, rep, con))
         _guard(store, rep, "alerts", lambda: send_alerts(store, utcnow() if now_utc is None else now,
                                                          mcfg, tr, rep))
         _guard(store, rep, "service alerts", lambda: service_alerts(store, utcnow() if now_utc is None else now,
@@ -691,7 +693,7 @@ def service_alerts(store: Store, now_utc: datetime, mcfg, tr, rep: TickReport) -
                                        "(Health > APIs). You can switch the service off there."))
 
 
-def _poll_mail(store: Store, mcfg, tr, models: dict, providers, rep: TickReport) -> None:
+def _poll_mail(store: Store, mcfg, tr, models: dict, providers, rep: TickReport, con=None) -> None:
     from research_agent.engine.budget import UsageBudget
     from research_agent.engine.llm import LLM
     from research_agent.mail.service import poll
@@ -700,9 +702,33 @@ def _poll_mail(store: Store, mcfg, tr, models: dict, providers, rep: TickReport)
         return
     gs = store.get_settings()
     res = poll(store, tr, mcfg, lambda tid: LLM(UsageBudget(store, tid, gs), models=models,
-                                                  **({"providers": providers} if providers else {})))
+                                                  **({"providers": providers} if providers else {})),
+               question_look_up(store, con, models, providers) if con is not None else None)
     if res.handled:
         rep.add(f"mail: {len(res.handled)} message(s) handled")
+
+
+def question_look_up(store: Store, con, models: dict, providers=None):
+    """topic id -> a lookup with its own spend limit, for one stakeholder question."""
+    from research_agent.engine.budget import UsageBudget
+    from research_agent.engine.llm import LLM
+    from research_agent.mail import answerer
+
+    def for_topic(tid: int):
+        def look_up(topic, question):
+            llm = LLM(UsageBudget(store, tid, store.get_settings(), limit_usd=answerer.LIMIT_USD), models=models,
+                      **({"providers": providers} if providers else {}))
+            return answerer.look_up(llm, con, store, topic, question)
+        return look_up
+    return for_topic
+
+
+def _follow_up(store: Store, mcfg, tr, models: dict, providers, rep: TickReport, con) -> None:
+    from research_agent.mail.service import follow_up
+
+    if apis.blocked("mail_send") or llm_holds(models):
+        return
+    follow_up(store, tr, mcfg, question_look_up(store, con, models, providers), say=rep.add)
 
 
 def data_step(store: Store, market_db: Path, now: datetime, models, providers, mcfg, tr, rep: TickReport, *,

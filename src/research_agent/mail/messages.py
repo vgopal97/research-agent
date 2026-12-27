@@ -64,9 +64,9 @@ def add_footer(html: str, footer: str) -> str:
 STAKEHOLDER_HELP = reply_help_html(
     "How to reply to this email",
     ["<b>Ask a question</b> about this research, for example <i>\"Why did the stock fall after results?\"</i> "
-     "You get an answer by email, built only from the research done so far.",
+     "It is looked up when your email is read, and you get the answer by email.",
      "<b>Suggest what to look at next</b>, for example <i>\"Compare margins with the nearest competitor.\"</i> "
-     "If the research doesn't cover it yet, it goes on the list for the next drop.",
+     "What can't be answered yet goes on the research list, and you get an email when there is more.",
      "<b>Reply \"unsubscribe\"</b> to stop these emails, or \"subscribe\" later to rejoin."],
     ["Use Reply on this email rather than writing a new one, so your message reaches this topic. Plain words "
      "are fine; one or two questions per email works best. Replies are read about every 15 minutes.",
@@ -107,7 +107,7 @@ AUTO_SUBJECT = re.compile(r"^\s*(auto(matic)?[ -]?reply|out of (the )?office|ooo
                           r"delivery status notification|undeliverable|mail delivery failed|returned mail)", re.I)
 NO_REPLY_SENDER = re.compile(r"(^|[.+_-])(no-?reply|do-?not-?reply|mailer-daemon|postmaster|bounce[s]?)@", re.I)
 QUOTE_HEADER = re.compile(
-    r"^(On .{0,200}wrote:|On .{0,200}$|-----\s*Original Message\s*-----|From: .+|Sent from my \w+.*|"
+    r"^(On .{0,200}wrote:|-----\s*Original Message\s*-----|From: .+|Sent from my \w+.*|"
     r"_{10,}|-- ?$)", re.I)
 
 
@@ -143,17 +143,43 @@ def _body(msg) -> str:
     return html_to_text(content) if part.get_content_type() == "text/html" else content
 
 
+def _wrapped_quote_header(lines: list[str], i: int) -> bool:
+    """A long "On <date>, <name> wrote:" that the mail program broke over up to three lines. Any other
+    line that starts with "On" is the sender's own ("On the second one, who are they?")."""
+    if not lines[i].strip().startswith("On "):
+        return False
+    for line in lines[i + 1:i + 3]:
+        line = line.strip()
+        if not line or line.startswith(("On ", ">")):
+            return False
+        if line.endswith("wrote:"):
+            return True
+    return False
+
+
 def strip_quotes(text: str) -> str:
     """Keep only what the sender wrote this time."""
     out = []
-    for line in text.replace("\r\n", "\n").split("\n"):
+    lines = text.replace("\r\n", "\n").split("\n")
+    for i, line in enumerate(lines):
         s = line.strip()
+        if _wrapped_quote_header(lines, i):
+            break
         if s.startswith(">"):
             break
         if QUOTE_HEADER.match(s):
             break
         out.append(line)
     return "\n".join(out).strip()
+
+
+def sent_text(raw: str) -> str:
+    """What we wrote in an answer we sent, without the how-to-reply help and the disclaimer."""
+    text = _body(BytesParser(policy=policy.default).parsebytes(raw.encode()))
+    text = text.replace("\r\n", "\n")
+    for end in ("\n----\nHow to reply", "\n--\n"):
+        text = text.split(end)[0]
+    return text.strip()
 
 
 def parse(raw: bytes) -> Inbound:

@@ -6,6 +6,7 @@ Roles: plan and compose (the lead), worker, reviewer, critic. Defaults follow th
 doc (frontier model for the lead, small models for the rest). Override per role with env:
   RA_LEAD_MODEL, RA_WORKER_MODEL           (lead / all small-model roles)
   RA_REVIEWER_MODEL, RA_CRITIC_MODEL, RA_ROUTER_MODEL   (optional, default to RA_WORKER_MODEL)
+  RA_ANSWER_MODEL                          (stakeholder questions; defaults to RA_LEAD_MODEL)
 e.g. RA_LEAD_MODEL=openai:gpt-5.1  RA_WORKER_MODEL=google:gemini-3-flash-preview
 """
 
@@ -40,6 +41,7 @@ def models_from_env() -> dict[str, ModelSpec]:
             "reviewer": parse_spec(os.environ.get("RA_REVIEWER_MODEL", worker)),
             "critic": parse_spec(os.environ.get("RA_CRITIC_MODEL", worker)),
             "router": parse_spec(os.environ.get("RA_ROUTER_MODEL", worker)),
+            "answer": parse_spec(os.environ.get("RA_ANSWER_MODEL", lead)),     # looks up stakeholder questions
             # milestone 5: the data agent writes feed specs (rare, needs care); the scout browses
             "data": parse_spec(os.environ.get("RA_DATA_MODEL", lead)),
             "scout": parse_spec(os.environ.get("RA_SCOUT_MODEL", worker)),

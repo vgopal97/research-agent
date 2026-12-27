@@ -41,12 +41,13 @@ def log(eng: Engine, **vals) -> None:
         c.execute(insert(S.web_log).values(at=utcnow(), **vals))
 
 
-def used_in_round(eng: Engine, drop_id: int, kind: str) -> int:
-    """Billed searches, or pages downloaded, so far in this round (cache hits are free)."""
+def used_in_round(eng: Engine, drop_id: int | None, kind: str, since: datetime | None = None) -> int:
+    """Billed searches, or pages downloaded, so far in this round (cache hits are free). A lookup outside
+    a round has no drop id: `since` is when it started."""
     t = S.web_log.c
     with eng.connect() as c:
         return int(c.execute(select(func.coalesce(func.sum(t.units), 0)).where(
-            t.drop_id == drop_id, t.kind == kind)).scalar())
+            t.drop_id == drop_id, t.kind == kind, *([t.at >= since] if since else []))).scalar())
 
 
 def spend_since(eng: Engine, since: datetime) -> float:
