@@ -27,6 +27,7 @@ RELS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
 RESEARCH_RELS = ("drives", "measures", "exposed_to", "supplier_of", "customer_of", "competitor_of")
 FACT_RELS = ("supplier_of", "customer_of", "competitor_of", "exposed_to")
 DIRECTIONS = {"same": 1, "opposite": -1, "unclear": 0}
+SCREENS = ("prices", "filings")        # origins of links code suggested: graph/screen.py, graph/pool.py
 STRENGTHS = ("weak", "medium", "strong")
 STATUSES = ("proposed", "tested", "confirmed", "archived")
 RANK = {"archived": -1, "proposed": 0, "tested": 1, "confirmed": 2}
@@ -66,6 +67,10 @@ def company_key(name: str) -> str:
     base = _ascii(name)
     out = re.sub(r"\s+", " ", _SUFFIX.sub(" ", base)).strip()
     return out or base
+
+
+def direction_word(d: int) -> str:
+    return {1: "same", -1: "opposite"}.get(d, "unclear")
 
 
 def norm(name: str, type_: str = "") -> str:

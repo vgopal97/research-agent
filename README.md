@@ -499,12 +499,23 @@ state database); `src/research_agent/graph/` is the only code that writes them.
   and the plan reviewer can overrule it. An archived link can be tested again, and the planner sees why it
   was archived, but it returns only when a result not counted before supports it and lifts it above 30%.
   There is no backtest engine yet, so these links carry `basis = ledger`.
+- **Code suggests drivers for the topics' stocks**, always as proposed links; a round plans at most one of them.
+  - *From prices* (`graph/screen.py`, weekly): regresses the stock's daily return on the market and each daily
+    FRED series (`driver_series`: yields, oil, gas, dollar, VIX, bitcoin). A driver passes at 1% shared over all
+    series tried, and only if both halves of the history agree. No model is involved.
+  - *From filings* (`graph/pool.py`, US stocks, after each new report): a keyword pool. A term must be in two of the
+    company's 10-K/10-Q/20-F reports and at least 4 times as frequent there as in annual reports from every sector;
+    then a model decides whether it names an outside driver and quotes the filing, and code checks the quote.
+    Up to 3 links per run and 5 untested suggestions per stock. `graph_pool_stocks` on Settings names the stocks it
+    reads (`US:IREN` at first, `all` for every US topic stock). Rejected terms are kept with the filter that stopped them.
 - **Pruning** (weekly): confidence halves its distance to 50% every 90 days, which can take a link
   back to tested; links untested after 75 days are archived, not deleted; duplicates with the same
   words are merged. Limits (8 new links per round, 60 untested per topic, 75 days) are on Settings.
 
 `ra graph seed | classify --limit N | prune | show US:IREN` runs the same steps by hand. `ra graph archived`
 lists archived links, and `ra graph restore LINK --why "..."` puts one back that was judged on narrower claims.
+`ra load drivers` loads the FRED series; `ra graph screen | pool | terms US:IREN` runs either finder for one stock now, or
+lists its keyword pool.
 
 ## Email
 

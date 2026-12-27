@@ -47,11 +47,19 @@ def read(url: str, check_host) -> dict:
         body = raw.decode("utf-8", errors="replace")
     if "html" not in ctype and not re.search(r"<html|<!doctype html", body[:2000], re.I):
         return {"url": final, "title": "", "text": body[:MAX_TEXT], "links": [], "format": "text", "note": ""}
-    # inline XBRL filings start with a long block of hidden tag values
-    body = re.sub(r"(?is)<ix:header\b.*?</ix:header>", "", body)
+    body = _no_xbrl_header(body)
     t = re.search(r"<title[^>]*>(.*?)</title>", body, re.I | re.S)
     return {"url": final, "title": html_to_text(t.group(1))[:200] if t else "", "text": html_to_text(body)[:MAX_TEXT],
             "links": _links(body, final), "format": "html", "note": ""}
+
+
+def _no_xbrl_header(body: str) -> str:
+    """Inline XBRL filings start with a long block of hidden tag values."""
+    return re.sub(r"(?is)<ix:header\b.*?</ix:header>", "", body)
+
+
+def html_text(body: str) -> str:
+    return html_to_text(_no_xbrl_header(body))[:MAX_TEXT]
 
 
 def _links(body: str, base: str) -> list[dict]:

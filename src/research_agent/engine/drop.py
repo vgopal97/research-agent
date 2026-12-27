@@ -179,6 +179,9 @@ class DropRun:
                 h["finding_id"] = None
             if h["finding_id"] is None and not h["new_claim"].strip():
                 h["new_claim"] = h["statement"]
+        n = KG.suggested_tested(plan, self.ctx.get("knowledge_graph") or {})
+        if n > 1:
+            issues.append(f"{n} hypotheses test suggested_links; keep one and use the others for the brief")
         ids = [h["id"] for h in hyps]
         if len(set(ids)) != len(ids):
             for n, h in enumerate(hyps, 1):

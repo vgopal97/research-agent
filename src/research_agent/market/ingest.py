@@ -6,7 +6,7 @@ These are the scheduled loads (no LLM). Each is safe to re-run over the same dat
 from __future__ import annotations
 
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import pandas as pd
 
@@ -94,6 +94,21 @@ def ingest_fx(con, pair: str = "USDINR") -> loader.LoadResult:
     df = fred.parse_fred_csv(fred.fetch(pair))
     loader.load_fx(con, df, pair, fred.SOURCE, res, fred.PUBLISH_LAG)
     loader.finish_load(con, res)
+    return res
+
+
+def ingest_driver_series(con, start: date = date(2015, 1, 1)) -> loader.LoadResult:
+    """The daily FRED series behind the graph's drivers. One that fails is reported; the rest still load."""
+    res = loader.start_load(con, "fred_drivers", {"series": list(fred.DRIVER_SERIES)})
+    failed = 0
+    for sid, (_, lag) in fred.DRIVER_SERIES.items():
+        try:
+            df = fred.parse_fred_csv(fred.fetch_series(sid))
+            loader.load_driver_series(con, df[df["rate_date"] >= start], sid, fred.SOURCE, res, timedelta(days=lag))
+        except Exception as e:  # noqa: BLE001
+            failed += 1
+            res.messages.append(f"{sid} failed: {e.__class__.__name__}: {str(e)[:120]}")
+    loader.finish_load(con, res, **({"status": "failed"} if failed == len(fred.DRIVER_SERIES) else {}))
     return res
 
 

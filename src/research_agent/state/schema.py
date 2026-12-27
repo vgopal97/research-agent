@@ -379,6 +379,31 @@ kg_one_sided = Table(
     Column("finding_id", Integer, ForeignKey("findings.finding_id", ondelete="CASCADE"), primary_key=True),
 )
 
+# Keyword pool: terms from a company's own filings that may name a driver of its business
+# (graph/pool.py). Terms are kept with the filter that rejected them, so the filters can be judged.
+kg_terms = Table(
+    "kg_terms", metadata,
+    Column("term_id", Integer, primary_key=True),
+    Column("node_id", Integer, ForeignKey("kg_nodes.node_id", ondelete="CASCADE"), nullable=False),   # the company
+    Column("key", String(120), nullable=False),          # stemmed words
+    Column("term", String(120), nullable=False),         # as the filings write it
+    Column("status", String(12), nullable=False),        # kept | rejected | archived
+    Column("why", String(200)),                          # the filter that rejected it
+    Column("mentions", Integer, nullable=False, default=0),
+    Column("filings", Integer, nullable=False, default=0),
+    Column("ratio", Float),                              # how much oftener than in other companies' filings
+    Column("news", Integer, nullable=False, default=0),  # saved articles naming it, last 30 days
+    Column("driver", String(120)),                       # the driver it was matched to
+    Column("affects", String(10)),                       # revenue | costs | funding
+    Column("direction", String(10)),
+    Column("quote", Text),
+    Column("accession", String(40)),
+    Column("edge_id", Integer),                          # the link it suggested, if any
+    Column("first_at", DateTime, nullable=False),
+    Column("seen_at", DateTime, nullable=False),         # last run that found it in the filings
+    UniqueConstraint("node_id", "key"),
+)
+
 # Every change to the graph. Bulk seeding writes one line per run with counts.
 kg_log = Table(
     "kg_log", metadata,

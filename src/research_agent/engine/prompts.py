@@ -35,6 +35,9 @@ Principles:
   Say in if_false what the hypothesis failing would mean for the link: usually nothing, unless it tests
   the relationship itself. archived_links were tested and rejected, or went stale. Don't plan one again
   unless you have evidence that wasn't used before; it stays archived until such a result supports it.
+- suggested_links are drivers code found for a stock, in its prices or its filings, and nobody has tested.
+  When there are any, plan exactly one hypothesis that tests one of them and declare that link in `links`.
+  One found in prices needs evidence other than the same price history: filings, peers, or later dates.
 - Workers may have news_search (dated news articles with sentiment for a stock or theme, from World
   News API and Benzinga). News is unverified reporting: pair it with a price or filing check.
 - Workers may also have web_search and fetch_page (a few searches per round, shared). Plan them only

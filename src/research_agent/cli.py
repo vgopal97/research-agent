@@ -32,7 +32,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("init", help="create the database and catalog")
 
     ld = sub.add_parser("load", help="run a load job")
-    ld.add_argument("job", choices=["nse-equities", "nse-indices", "nifty500", "fx", "all",
+    ld.add_argument("job", choices=["nse-equities", "nse-indices", "nifty500", "fx", "drivers", "all",
                                     "us-reference", "us-equities", "nasdaq100", "us-filings", "us-all"])
     ld.add_argument("--symbols", help="comma-separated tickers for us-filings (default: Nasdaq-100 members)")
     ld.add_argument("--active-only", action="store_true", help="us-reference: skip delisted tickers")
@@ -117,8 +117,10 @@ def main(argv: list[str] | None = None) -> int:
     da.add_argument("--state-db", help="topic state database (default: $RA_STATE_DB or data/state.sqlite)")
 
     kg = sub.add_parser("graph", help="knowledge graph: refresh the backbone, place US companies, prune, look up")
-    kg.add_argument("action", choices=["seed", "classify", "prune", "show", "archived", "restore"])
-    kg.add_argument("arg", nargs="?", help="show: a name, or a company as EXCHANGE:SYMBOL; restore: a link number")
+    kg.add_argument("action", choices=["seed", "classify", "prune", "show", "archived", "restore", "screen", "pool",
+                                       "terms"])
+    kg.add_argument("arg", nargs="?", help="show: a name, or a company as EXCHANGE:SYMBOL; restore: a link number; "
+                                             "screen, pool, terms: a stock as EXCHANGE:SYMBOL")
     kg.add_argument("--why", default="judged on claims narrower than the link", help="restore: the reason, for the log")
     kg.add_argument("--limit", type=int, default=300, help="classify: how many companies to read from SEC EDGAR")
     kg.add_argument("--offline", action="store_true", help="seed: use only what the market database holds")
@@ -205,6 +207,7 @@ def main(argv: list[str] | None = None) -> int:
                     "nse-indices": lambda: ingest.ingest_nse_indices(con, a.start, a.end),
                     "nifty500": lambda: ingest.ingest_nifty500(con),
                     "fx": lambda: ingest.ingest_fx(con),
+                    "drivers": lambda: ingest.ingest_driver_series(con),
                     "us-reference": lambda: ingest.ingest_us_reference(con, include_delisted=not a.active_only),
                     "us-equities": lambda: ingest.ingest_us_equities(con, a.start, a.end),
                     "nasdaq100": lambda: ingest.ingest_nasdaq100(con),
@@ -528,6 +531,17 @@ def _graph(a) -> int:
             con.close()
     elif a.action == "classify":
         _print(seed.classify_us(store, limit=a.limit))
+    elif a.action in ("screen", "pool"):
+        return _graph_links(a, store)
+    elif a.action == "terms":
+        from research_agent.graph import pool
+
+        g = Graph(store)
+        with g.eng.connect() as c:
+            n = g._find(c, a.arg or "", "company")
+        for t in pool.terms(store, n["node_id"]) if n else []:
+            print(f"{t['status']:9}{t['term']}  [{t['mentions']} mentions in {t['filings']} reports, {t['ratio'] or 0:g}x usual]  "
+                  + (t["why"] or f"-> {t['driver']} ({t['affects']}, {t['direction']}): \"{t['quote']}\""))
     elif a.action == "archived":
         for e in Graph(store).archived_links():
             print(f"{e['edge_id']}  {e['text']}: {e['why']}")
@@ -537,6 +551,30 @@ def _graph(a) -> int:
         _print(upkeep.prune(store))
     else:
         _print(Graph(store).lookup(a.arg or ""))
+    return 0
+
+
+def _graph_links(a, store) -> int:
+    """Run the price screen or the keyword pool for one stock now, and add what passes as proposed links."""
+    from research_agent.engine.budget import UsageBudget
+    from research_agent.engine.llm import LLM
+    from research_agent.graph import pool, screen
+    from research_agent.health import apis
+
+    exchange, _, symbol = (a.arg or "").upper().partition(":")
+    tid = next((t for e, s, t in screen.topic_stocks(store) if (e, s) == (exchange, symbol)), None)
+    con = db.connect_readonly(a.db)
+    try:
+        if a.action == "screen":
+            _print(screen.suggest(store, con, exchange, symbol, tid))
+        else:
+            llm = LLM(UsageBudget(store, tid, store.get_settings(), limit_usd=pool.JOB_LIMIT_USD))
+            r = pool.build(store, con, llm, symbol, topic_id=tid, say=print)
+            _print({"reports": r["reports"], "kept": len(r["kept"]), "rejected": len(r["rejected"]), "drivers": r["drivers"],
+                    "links": r["links"], "cost_usd": round(llm.budget.cost, 4)})
+    finally:
+        con.close()
+        apis.flush()
     return 0
 
 

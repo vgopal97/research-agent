@@ -111,6 +111,12 @@ def _same_link(x: dict) -> tuple:
     return tuple(M.norm(str(x.get(k, ""))) for k in ("src", "rel", "dst"))
 
 
+def suggested_tested(plan: dict, graph_slice: dict) -> int:
+    """How many hypotheses test a link that code suggested."""
+    ideas = {_same_link(x) for x in graph_slice.get("suggested_links", [])}
+    return sum(any(_same_link(x) in ideas for x in h.get("links") or []) for h in plan.get("hypotheses", []))
+
+
 def narrow_links(plan: dict, hypothesis_ids, reviewed: dict | None = None) -> int:
     """The reviewer found these hypotheses narrower than the links they declare: their failure says
     nothing about the link. `reviewed` is the plan the reviewer saw, if it was revised since."""

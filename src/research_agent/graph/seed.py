@@ -57,6 +57,7 @@ DRIVERS = {
     "Rupee exchange rate": ("usd inr exchange rate", "rupee"), "US dollar strength": ("dollar index",),
     "Market risk appetite": ("risk sentiment", "market volatility"), "US credit conditions": ("credit spreads",),
     "India credit growth": ("bank credit growth",), "Foreign portfolio flows to India": ("fii flows", "fpi flows"),
+    "Bitcoin price": ("btc price", "bitcoin"),
     "India industrial activity": (), "US industrial activity": (), "India foreign trade": ("india trade balance",),
 }
 # (indicator, driver, +1 rises with it / -1 falls with it, source, series id at the source)
@@ -77,6 +78,7 @@ MACRO = [
     ("Global copper price", "Copper price", 1, "FRED", "PCOPPUSDM"),
     ("Broad US dollar index", "US dollar strength", 1, "FRED", "DTWEXBGS"),
     ("CBOE volatility index", "Market risk appetite", -1, "FRED", "VIXCLS"),
+    ("Bitcoin in US dollars", "Bitcoin price", 1, "FRED", "CBBTCUSD"),
     ("Gold spot price", "Gold price", 1, "", ""),
     ("RBI repo rate", "India interest rates", 1, "RBI", "DBIE policy rates"),
     ("India 10-year government bond yield", "India interest rates", 1, "RBI", "DBIE G-Sec yields"),
@@ -157,6 +159,11 @@ def _market_indicators(p: Plan, con) -> None:
                 "dataset": "prices_latest", "column": "close", "where": {"security_id": ids[etf], "exchange": "US"}}})
             p.edge(k, "measures", p.node(t, name), 1)
             p.edge(k, "evidenced_by", p.node("source", "Massive"))
+    loaded = {r[0] for r in con.execute("SELECT DISTINCT series_id FROM driver_series").fetchall()}
+    for name, _, _, _, sid in MACRO:
+        if sid in loaded:
+            p.node("indicator", name, attrs={"series": {"dataset": "driver_series_latest", "column": "value",
+                                                        "where": {"series_id": sid}}})
     if con.execute("SELECT count(*) FROM fx_rates WHERE pair = 'USDINR'").fetchall()[0][0]:
         k = p.node("indicator", "Rupees per US dollar", aliases=["usdinr", "usd inr"], attrs={
             "source": "FRED", "source_id": "DEXINUS",

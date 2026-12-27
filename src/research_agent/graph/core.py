@@ -189,8 +189,9 @@ class Graph:
     # ---- links from research ----------------------------------------------------------------
     def propose_link(self, *, src_type: str, src: str, rel: str, dst_type: str, dst: str, direction: str = "unclear",
                      strength: str = "medium", note: str = "", topic_id: int | None = None,
-                     drop_id: int | None = None, actor: str = "research") -> Proposed:
-        """A link research thinks may hold. Starts as proposed; raises GraphError if it isn't valid."""
+                     drop_id: int | None = None, actor: str = "research", origin: str = "research") -> Proposed:
+        """A link research, or a price or filing screen, thinks may hold. Starts as proposed; raises
+        GraphError if it isn't valid."""
         if rel not in M.RESEARCH_RELS:
             raise GraphError(f"unknown link type {rel!r}; use one of {', '.join(M.RESEARCH_RELS)}")
         if direction not in M.DIRECTIONS:
@@ -198,13 +199,18 @@ class Graph:
         strength = strength if strength in M.STRENGTHS else None
         gs = self.store.get_settings()
         with _LOCK, self.eng.begin() as c:
-            kw = dict(creatable=M.RESEARCH_TYPES, origin="research", actor=actor, topic_id=topic_id, drop_id=drop_id)
+            kw = dict(creatable=M.RESEARCH_TYPES, origin=origin, actor=actor, topic_id=topic_id, drop_id=drop_id)
             a = self._node_for(c, src_type, src, **kw)
             b = self._node_for(c, dst_type, dst, **kw)
             a, rel, b = self._canonical(a, rel, b)
+            if rel == "exposed_to" and a["type"] == "company" and b["type"] in M.IDEAS:
+                a, rel, b = b, "drives", a         # the same idea said from the company's side
             d = M.DIRECTIONS[direction] if rel in ("drives", "exposed_to", "measures") else 0
             old = c.execute(select(E).where(E.c.src == a["node_id"], E.c.rel == rel,
                                             E.c.dst == b["node_id"])).mappings().first()
+            if old is None and rel == "drives":    # a filing's revenue share, or a link from before this rule
+                old = c.execute(select(E).where(E.c.src == b["node_id"], E.c.rel == "exposed_to",
+                                                E.c.dst == a["node_id"])).mappings().first()
             text = f"{label(a)} {rel} {label(b)}"
             if old:
                 shut = old["status"] == "archived"
@@ -224,7 +230,7 @@ class Graph:
                         evidence_at=None, archived_why=None, note=note.strip()[:500], topic_id=topic_id,
                         created_at=now, updated_at=now)
             eid = c.execute(insert(E).values(src=a["node_id"], rel=rel, dst=b["node_id"], backbone=False,
-                                             origin="research", sources=[], **vals)).inserted_primary_key[0]
+                                             origin=origin, sources=[], **vals)).inserted_primary_key[0]
             log_change(c, actor, "link_add", edge_id=eid, topic_id=topic_id,
                        drop_id=drop_id, detail=text + (f" [{direction}]" if d else ""))
         return Proposed(eid, True, 1, f"proposed: {text}")
@@ -552,7 +558,11 @@ class Graph:
         shown = {x for _, e in order for x in (e["src"], e["dst"])}
         gaps = [nodes[i]["name"] for i in shown if nodes[i]["type"] == "indicator"
                 and not (nodes[i]["attrs"] or {}).get("series")]
-        return {"links": [self.describe(e, nodes, now) for _, e in order], "known_themes_and_drivers": list(ideas),
+        ideas_waiting = [{"src": nodes[e["src"]]["name"], "rel": e["rel"],
+                          "dst": nodes[e["dst"]]["attrs"].get("ticker") or nodes[e["dst"]]["name"],
+                          "direction": M.direction_word(e["direction"]), "found_in": e["origin"], "why": e["note"]}
+                         for _, e in seen.values() if e["origin"] in M.SCREENS and e["status"] == "proposed"]
+        return {"suggested_links": ideas_waiting, "links": [self.describe(e, nodes, now) for _, e in order], "known_themes_and_drivers": list(ideas),
                 "archived_links": [f"{self.describe(e, nodes, now)}: {e['archived_why']}" for e in shut],
                 "indicators_without_data": sorted(gaps)}
 

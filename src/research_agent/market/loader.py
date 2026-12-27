@@ -297,12 +297,22 @@ def load_index_levels(con, df: pd.DataFrame, exchange: str, res: LoadResult, pub
 
 def load_fx(con, df: pd.DataFrame, pair: str, source: str, res: LoadResult, publish_lag: timedelta) -> None:
     """df columns: rate_date, rate. First versions are known publish_lag after the rate date."""
+    _load_series(con, df, "fx_rates", ("pair", "rate_date", "rate"), pair, source, res, publish_lag)
+
+
+def load_driver_series(con, df: pd.DataFrame, series: str, source: str, res: LoadResult, publish_lag: timedelta) -> None:
+    """Same as load_fx, for one of the graph's driver series."""
+    _load_series(con, df, "driver_series", ("series_id", "obs_date", "value"), series, source, res, publish_lag)
+
+
+def _load_series(con, df, table: str, cols: tuple[str, str, str], key: str, source: str, res: LoadResult,
+                 publish_lag: timedelta) -> None:
     df = df.dropna(subset=["rate"]).copy()
     df["rate_date"] = pd.to_datetime(df["rate_date"]).dt.date
     res.rows_in += len(df)
     existing = dict(
         ((pd.Timestamp(d).date(), r) for d, r in con.execute(
-            "SELECT rate_date, rate FROM fx_rates_latest WHERE pair = ?", [pair]).fetchall()))
+            f"SELECT {cols[1]}, {cols[2]} FROM {table}_latest WHERE {cols[0]} = ?", [key]).fetchall()))
     now = utcnow()
     rows = []
     for r in df.itertuples(index=False):
@@ -315,9 +325,9 @@ def load_fx(con, df: pd.DataFrame, pair: str, source: str, res: LoadResult, publ
         else:
             known_on = now
             res.rows_changed += 1
-        rows.append((pair, r.rate_date, float(r.rate), source, known_on))
+        rows.append((key, r.rate_date, float(r.rate), source, known_on))
     if rows:
-        run_many(con, "INSERT INTO fx_rates VALUES (?, ?, ?, ?, ?)", rows)
+        run_many(con, f"INSERT INTO {table} VALUES (?, ?, ?, ?, ?)", rows)
 
 
 def load_index_members(con, df: pd.DataFrame, index_name: str, exchange: str, res: LoadResult) -> None:

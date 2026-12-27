@@ -214,6 +214,13 @@ def test_refused_link_leaves_no_new_node(g, tid):
     assert g.search("some new driver") == []
 
 
+def test_exposed_to_a_driver_is_the_same_link(g, tid):
+    p = link(g, tid)
+    q = g.propose_link(src_type="company", src="US:IREN", rel="exposed_to", dst_type="driver", dst="Bitcoin price",
+                       direction="same", topic_id=tid)
+    assert q.edge_id == p.edge_id and not q.created
+
+
 def test_caps(store, g, tid):
     store.save_settings(GlobalSettings(graph_links_per_round=2, graph_open_links_per_topic=3))
     did = store.request_drop(tid)
