@@ -293,3 +293,37 @@ def test_index_members_snapshot(loaded):
 def test_checks_pass_on_clean_data(loaded):
     res = checks.run_checks(ro(loaded))
     assert all(r["ok"] for r in res), res
+
+
+def _pr_zip(dates):
+    import io
+    import zipfile
+
+    head = "SERIES,SYMBOL,SECURITY,RECORD_DT,BC_STRT_DT,BC_END_DT,EX_DT,ND_STRT_DT,ND_END_DT,PURPOSE"
+    rows = [f"EQ,ALPHA,Alpha Industries Ltd,{d}, , ,{d}, , ,DIV - RS 2 PER SH" for d in dates]
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("bc08122025.csv", "\n".join([head, *rows]) + "\n")
+    return buf.getvalue()
+
+
+def test_corporate_action_dates_in_both_nse_formats():
+    from datetime import date
+
+    out = nse.parse_pr_corporate_actions(_pr_zip(["13/10/2025", "2025-12-11", " "]))
+    assert list(out["ex_date"]) == [date(2025, 10, 13), date(2025, 12, 11)]
+    assert nse.parse_pr_corporate_actions(_pr_zip([])).empty
+    with pytest.raises(ValueError, match="11-Dec-2025"):
+        nse.parse_pr_corporate_actions(_pr_zip(["11-Dec-2025"]))
+
+
+def test_unreadable_corporate_actions_fail_that_load_but_not_prices(tmp_path, mkt):
+    class Changed(FakeClient):
+        def pr_archive(self, d):
+            return _pr_zip(["11-Dec-2025"])
+
+    con = db.connect(tmp_path / "m.duckdb")
+    res = ingest.ingest_nse_equities(con, mkt.days[0], mkt.days[2], Changed(mkt))
+    status = dict(con.execute("SELECT source, status FROM load_log").fetchall())
+    assert status == {"nse_bhavcopy": "ok", "nse_corporate_actions": "failed"}
+    assert res.rows_new > 0 and "unreadable" in res.summary()

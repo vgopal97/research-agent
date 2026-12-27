@@ -35,6 +35,8 @@ def main(argv: list[str] | None = None) -> int:
     ld.add_argument("job", choices=["nse-equities", "nse-indices", "nifty500", "fx", "drivers", "all",
                                     "us-reference", "us-equities", "nasdaq100", "us-filings", "us-all"])
     ld.add_argument("--symbols", help="comma-separated tickers for us-filings (default: Nasdaq-100 members)")
+    ld.add_argument("--source", choices=["auto", "alpaca", "massive"], default="auto",
+                    help="us-equities: price vendor (auto: Alpaca if its keys are set, Massive as backup)")
     ld.add_argument("--active-only", action="store_true", help="us-reference: skip delisted tickers")
     ld.add_argument("--start", type=_date, default=date.today() - timedelta(days=7))
     ld.add_argument("--end", type=_date, default=date.today())
@@ -132,12 +134,21 @@ def main(argv: list[str] | None = None) -> int:
     lk.add_argument("--state-db", help="topic state database (default: $RA_STATE_DB or data/state.sqlite)")
 
     nw = sub.add_parser("news", help="news APIs: search by hand, run the daily sweep, or show usage")
-    nw.add_argument("action", choices=["search", "sweep", "status"])
+    nw.add_argument("action", choices=["search", "sweep", "status", "purge-worldnews"])
     nw.add_argument("what", nargs="?", default="", help="search: EXCHANGE:SYMBOL (e.g. NSE:HDFCBANK) or theme words")
     nw.add_argument("--company", default="", help="search: name to search for instead of the looked-up one")
     nw.add_argument("--start", default="", help="search: YYYY-MM-DD")
     nw.add_argument("--end", default="", help="search: YYYY-MM-DD")
     nw.add_argument("--state-db", help="topic state database (default: $RA_STATE_DB or data/state.sqlite)")
+
+    pr = sub.add_parser("prices", help="Upstox and Alpaca: test the keys, show live prices, check NSE history")
+    pr.add_argument("action", choices=["test", "live", "check"],
+                    help="test: try both sources; live: current prices; check: our NSE history against Upstox")
+    pr.add_argument("symbols", nargs="?", default="", help="comma-separated (check: default the Nifty 500)")
+    pr.add_argument("--exchange", default="NSE", choices=["NSE", "US"], help="live: which market")
+    pr.add_argument("--start", type=_date, default=date.today() - timedelta(days=365))
+    pr.add_argument("--end", type=_date, default=date.today())
+    pr.add_argument("--state-db", help="topic state database (default: $RA_STATE_DB or data/state.sqlite)")
 
     mt = sub.add_parser("metrics", help="cost, quality and cache report from traces and the state DB")
     mt.add_argument("--days", type=int, default=30)
@@ -183,6 +194,8 @@ def main(argv: list[str] | None = None) -> int:
         return _lookup(a)
     if a.cmd == "news":
         return _news(a)
+    if a.cmd == "prices":
+        return _prices(a)
 
     try:
         if a.cmd in ("init", "load", "check"):
@@ -209,7 +222,8 @@ def main(argv: list[str] | None = None) -> int:
                     "fx": lambda: ingest.ingest_fx(con),
                     "drivers": lambda: ingest.ingest_driver_series(con),
                     "us-reference": lambda: ingest.ingest_us_reference(con, include_delisted=not a.active_only),
-                    "us-equities": lambda: ingest.ingest_us_equities(con, a.start, a.end),
+                    "us-equities": lambda: {"auto": ingest.ingest_us_prices, "massive": ingest.ingest_us_equities,
+                                            "alpaca": ingest.ingest_us_equities_alpaca}[a.source](con, a.start, a.end),
                     "nasdaq100": lambda: ingest.ingest_nasdaq100(con),
                     "us-filings": lambda: ingest.ingest_us_filings(con, filings_symbols()),
                 }
@@ -367,6 +381,14 @@ def _news(a) -> int:
             rep = sweep.step(store, utcnow(), print, name_of=name_of)
             print(json.dumps(rep, indent=2, default=str))
             return 1 if rep["errors"] else 0
+        if a.action == "purge-worldnews":     # their terms: delete what was stored before we stopped storing
+            from research_agent.news import providers as NP
+            from research_agent.news.access import strip_world_news
+
+            n = N.purge_provider(store.eng, NP.WORLDNEWS, timedelta(0))
+            m = strip_world_news(store, older_than=timedelta(0))
+            print(f"deleted {n} saved World News articles; removed World News text from {m} evidence records")
+            return 0
         if a.action == "status":
             day = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
             rows = N.rows(store.eng, day - timedelta(days=6))
@@ -397,6 +419,48 @@ def _news(a) -> int:
         apis.flush()
         if con is not None:
             con.close()
+
+
+def _prices(a) -> int:
+    from research_agent.health import apis
+    from research_agent.market import live
+    from research_agent.state.store import DEFAULT_STATE_DB, Store, make_engine
+
+    # Opening the store makes the calls count and the switches on Health > APIs apply.
+    Store(make_engine(a.state_db or DEFAULT_STATE_DB))
+    try:
+        if a.action == "test":
+            rows = live.test_sources()
+            for r in rows:
+                print(f"{'ok  ' if r['ok'] else 'FAIL'} {r['source']}: {r['check']}: {r['detail']}")
+            return 0 if all(r["ok"] for r in rows) else 1
+        if not Path(a.db).exists():
+            print(f"no database at {a.db}; run `ra init` and `ra load` first", file=sys.stderr)
+            return 2
+        con = db.connect_readonly(a.db)
+        try:
+            symbols = [s.strip().upper() for s in a.symbols.split(",") if s.strip()]
+            if a.action == "live":
+                _print(live.live_price(con, symbols, a.exchange))
+                return 0
+            if not symbols:
+                symbols = [r[0] for r in con.execute(
+                    """SELECT arg_max(i.value, i.last_seen) FROM index_members m JOIN security_ids i
+                       ON i.security_id = m.security_id AND i.id_type = 'NSE' WHERE m.index_name = 'Nifty 500'
+                       AND m.known_on = (SELECT max(known_on) FROM index_members WHERE index_name = 'Nifty 500')
+                       GROUP BY m.security_id ORDER BY 1""").fetchall()]
+            if not symbols:
+                raise ToolError("give symbols, or run `ra load nifty500` first")
+            out = live.check_history(con, symbols, a.start, a.end)
+            _print(out)
+            return 0 if out["checked"] and not out["problems"] else 1
+        finally:
+            con.close()
+    except (ToolError, RuntimeError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    finally:
+        apis.flush()
 
 
 def _maintain(a) -> int:

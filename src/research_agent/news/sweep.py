@@ -1,6 +1,9 @@
 """Daily news sweep (scheduler step): news for every active topic's stocks, saved so research
 rounds start with it. The first sweep of a stock goes back 30 days; later ones pick up from the
-last. World News API points for sweeps are capped by GlobalSettings.news_sweep_points a day."""
+last. World News API points for sweeps are capped by GlobalSettings.news_sweep_points a day.
+
+World News API is swept only when news_store_worldnews is on (their terms forbid storing
+without written permission); otherwise it is only read live, inside research rounds."""
 
 from __future__ import annotations
 
@@ -9,11 +12,14 @@ from datetime import datetime, timedelta
 from research_agent.health import apis
 from research_agent.news import providers as P
 from research_agent.news import store as N
-from research_agent.news.access import points_left_reason
+from research_agent.news.access import points_left_reason, strip_world_news
 from research_agent.state import schema as S
 from research_agent.state.store import Store
 
 EVERY = timedelta(hours=20)
+STRIP_AFTER = timedelta(hours=2)    # longer than a research round runs
+# Rounds before this kept World News text; `ra news purge-worldnews` clears those once the admin agrees.
+STRIP_SINCE = datetime(2026, 12, 26)
 FIRST_DAYS = 30
 OVERLAP = timedelta(hours=2)
 PER_STOCK = 50
@@ -48,12 +54,17 @@ def stocks(store: Store) -> list[tuple[str, str, str]]:
 
 def step(store: Store, now: datetime, say, name_of=None) -> dict:
     gs = store.get_settings()
-    rep = {"stocks": 0, "articles": 0, "points": 0.0, "skipped": [], "errors": []}
-    if not (P.has_key(P.WORLDNEWS) or P.has_key(P.BENZINGA)):
+    rep = {"stocks": 0, "articles": 0, "points": 0.0, "skipped": [], "errors": [], "purged": 0}
+    if not gs.news_store_worldnews:      # their terms: no storing; clear what a crashed round left behind
+        rep["purged"] = strip_world_news(store, older_than=STRIP_AFTER, since=STRIP_SINCE)
+    use_wn = gs.news_store_worldnews and P.available(P.WORLDNEWS)
+    if not (use_wn or (P.has_key(P.BENZINGA) and P.available(P.BENZINGA))):
         return rep
     eng = store.eng
     day = now.replace(hour=0, minute=0, second=0, microsecond=0)
     for exchange, symbol, name in stocks(store):
+        if not use_wn and exchange != "US":
+            continue
         last = N.last_sweep(eng, exchange, symbol)
         if last is not None and now - last < EVERY:
             continue
@@ -61,10 +72,10 @@ def step(store: Store, now: datetime, say, name_of=None) -> dict:
         name = name or (name_of(exchange, symbol) if name_of else "")
         rep["stocks"] += 1
         got = 0
-        if exchange == "US" and P.available(P.BENZINGA):
+        if exchange == "US" and P.has_key(P.BENZINGA) and P.available(P.BENZINGA):
             got += _one(store, P.BENZINGA, exchange, symbol, rep,
                         lambda: P.benzinga_news([symbol], start=start.date(), end=now.date()))
-        if P.available(P.WORLDNEWS):
+        if use_wn:
             used = N.points_since(eng, day, kind="sweep")
             why = (f"sweep allowance ({gs.news_sweep_points:.0f} points) used" if used + 1.5 > gs.news_sweep_points
                    else points_left_reason(store, gs.news_daily_points))

@@ -69,7 +69,7 @@ def service_for(url: str) -> str:
     """Count calls to hosts we know under their service (sec.gov -> edgar); the rest is "web"."""
     host = urlparse(url).hostname or ""
     for suffix, svc in (("sec.gov", "edgar"), ("nseindia.com", "nse"), ("massive.com", "massive"),
-                        ("polygon.io", "massive"), ("stlouisfed.org", "fred"), ("nasdaq.com", "nasdaq")):
+                        ("polygon.io", "massive"), ("alpaca.markets", "alpaca"), ("upstox.com", "upstox"), ("stlouisfed.org", "fred"), ("nasdaq.com", "nasdaq")):
         if host == suffix or host.endswith("." + suffix):
             return svc
     return "web"

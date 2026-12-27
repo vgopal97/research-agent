@@ -153,7 +153,9 @@ def parse_pr_corporate_actions(data: bytes) -> pd.DataFrame:
     """Bc file from the daily PR zip -> symbol, ex_date, record_date, purpose.
 
     Each action is listed once per series (EQ, BE, ...) and for several days before
-    its ex-date; duplicates are dropped here and by the loader.
+    its ex-date; duplicates are dropped here and by the loader. Dates are DD/MM/YYYY in files
+    up to October 2025 and YYYY-MM-DD after. Raises ValueError when most ex-dates are in
+    neither format, so another change can't pass as a day without actions.
     """
     with zipfile.ZipFile(io.BytesIO(data)) as zf:
         names = [n for n in zf.namelist() if n.split("/")[-1].lower().startswith("bc") and n.lower().endswith(".csv")]
@@ -163,7 +165,9 @@ def parse_pr_corporate_actions(data: bytes) -> pd.DataFrame:
     raw.columns = [c.strip() for c in raw.columns]
 
     def dt(col):
-        return pd.to_datetime(raw[col].str.strip(), format="%d/%m/%Y", errors="coerce").dt.date
+        text = raw[col].str.strip()
+        old = pd.to_datetime(text, format="%d/%m/%Y", errors="coerce")
+        return old.fillna(pd.to_datetime(text, format="%Y-%m-%d", errors="coerce")).dt.date
 
     df = pd.DataFrame({
         "symbol": raw["SYMBOL"].str.strip(),
@@ -171,6 +175,11 @@ def parse_pr_corporate_actions(data: bytes) -> pd.DataFrame:
         "record_date": dt("RECORD_DT") if "RECORD_DT" in raw else None,
         "purpose": raw["PURPOSE"].str.strip(),
     })
+    given = raw["EX_DT"].str.strip() != ""
+    unread = raw.loc[given & df["ex_date"].isna(), "EX_DT"]
+    if len(unread) > given.sum() / 2:
+        raise ValueError(f"corporate-action file: {len(unread)} of {given.sum()} ex-dates unreadable, "
+                         f"e.g. {unread.iloc[0]!r}")
     df = df.dropna(subset=["ex_date"])
     df = df[df["symbol"] != ""]
     return df.drop_duplicates(["symbol", "ex_date", "purpose"]).reset_index(drop=True)

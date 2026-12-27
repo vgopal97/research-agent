@@ -79,6 +79,12 @@ def topic(**cfg):
                        {"exchange": "US", "symbol": "MSFT", "name": "Microsoft Corporation Common Stock"}]}
 
 
+def allow_storing(store, on=True):
+    gs = store.get_settings()
+    gs.news_store_worldnews = on
+    store.save_settings(gs)
+
+
 def test_company_query_drops_legal_words():
     assert P.company_query("Old Dominion Freight Line, Inc. Common Stock", "ODFL") == "Old Dominion Freight"
     assert P.company_query("HDFC Bank Limited", "HDFCBANK") == "HDFC Bank"
@@ -101,6 +107,7 @@ def test_clients_parse_both_apis(store, fake):
 
 
 def test_search_us_stock_uses_both_saves_and_caches(store, fake):
+    allow_storing(store)            # with World News API's written permission
     news = A.NewsAccess.for_round(store, topic(), None)
     out = news.search({"symbol": "msft", "exchange": "US"}, caller="worker H1")
     assert out["search_text"] == "Microsoft" and out["found"] == {"benzinga": 1, "worldnews": 57}
@@ -130,7 +137,7 @@ def test_daily_points_cap_and_providers_floor(store, fake):
     out = news.search({"symbol": "HDFCBANK", "exchange": "NSE"})
     assert not fake.wn and any("allowance" in n for n in out["notes"])
     news.daily_points = 400
-    fake.points_left = 30
+    fake.points_left = 12
     news.search({"symbol": "HDFCBANK", "exchange": "NSE", "start": str((NOW - timedelta(days=3)).date())})
     out = news.search({"symbol": "HDFCBANK", "exchange": "NSE", "company": "HDFC"})
     assert len(fake.wn) == 1 and any("points left" in n for n in out["notes"])
@@ -191,6 +198,8 @@ def test_toolbox_stores_news_as_unverified_evidence(store, fake):
 def test_sweep_first_30_days_then_daily(store, fake):
     from research_agent.state.store import StockRef
 
+    allow_storing(store)
+
     store.create_topic(title="Mixed", question="Q?", markets=["NSE", "US"], start=True,
                        stocks=[StockRef("NSE", "HDFCBANK", None, "HDFC Bank Limited"),
                                StockRef("US", "MSFT", None, "Microsoft Corp")])
@@ -213,7 +222,63 @@ def test_sweep_respects_its_allowance(store, fake):
     store.create_topic(title="Banks", question="Q?", markets=["NSE"], start=True,
                        stocks=[StockRef("NSE", "HDFCBANK", None, "HDFC Bank"), StockRef("NSE", "ICICIBANK", None, "ICICI Bank")])
     gs = store.get_settings()
-    gs.news_sweep_points = 1.6
+    gs.news_sweep_points, gs.news_store_worldnews = 1.6, True
     store.save_settings(gs)
     rep = sweep.step(store, NOW, lambda s: None)
     assert len(fake.wn) == 1 and rep["skipped"]
+
+
+def test_world_news_not_stored_by_default(store, fake):
+    """Their terms: no storing and no caching without written permission."""
+    from research_agent.state.store import StockRef
+
+    assert store.get_settings().news_store_worldnews is False
+    store.create_topic(title="Mixed", question="Q?", markets=["NSE", "US"], start=True,
+                       stocks=[StockRef("NSE", "HDFCBANK", None, "HDFC Bank"), StockRef("US", "MSFT", None, "Microsoft")])
+    rep = sweep.step(store, NOW, lambda s: None)
+    assert not fake.wn and len(fake.bz) == 1 and rep["stocks"] == 1            # Benzinga only, US only
+    news = A.NewsAccess.for_round(store, topic(), None)
+    out = news.search({"symbol": "HDFCBANK", "exchange": "NSE"})
+    assert out["articles_found"] == 2 and out["found"]["worldnews"] == 57
+    news.search({"symbol": "HDFCBANK", "exchange": "NSE"})
+    assert len(fake.wn) == 2                                                   # no cache: asked again
+    from sqlalchemy import select
+
+    from research_agent.state import schema as S
+    with store.eng.connect() as c:
+        assert c.execute(select(S.news_articles.c.provider)).scalars().all() == ["benzinga"]
+        assert all(r.article_ids is None for r in c.execute(select(S.news_log)).all() if r.provider == "worldnews")
+
+
+def test_round_end_strips_world_news_text(store, fake):
+    from research_agent.state.store import StockRef
+
+    tid = store.create_topic(title="Banks", question="Q?", markets=["NSE", "US"], start=True,
+                             stocks=[StockRef("NSE", "HDFCBANK", None, "HDFC Bank"), StockRef("US", "MSFT", None, "Microsoft")])
+    did = store.request_drop(tid)
+    tb = Toolbox(None, store, tid, did)
+    tb.news = A.NewsAccess.for_round(store, store.get_topic(tid), did)
+    _, e1, _ = tb.call("news_search", {"symbol": "HDFCBANK", "exchange": "NSE"}, caller="worker H1")
+    _, e2, _ = tb.call("news_search", {"symbol": "MSFT", "exchange": "US"}, caller="worker H1")
+    assert "record profit" in store.evidence(tid, ids=[e1])[0]["content"]      # usable during the round
+    assert A.strip_world_news(store, drop_id=did) == 2
+    o1 = json.loads(store.evidence(tid, ids=[e1])[0]["content"])
+    assert A.STRIPPED in o1["note"] and "record profit" not in json.dumps(o1) and "avg_sentiment" not in o1
+    assert all(set(a) <= {"published_utc", "provider", "source", "url"} for a in o1["articles"]) and o1["sources"]
+    o2 = json.loads(store.evidence(tid, ids=[e2])[0]["content"])
+    assert any(a.get("title") == "Microsoft wins cloud deal" for a in o2["articles"])   # Benzinga's stay
+    assert A.strip_world_news(store, drop_id=did) == 0                         # once
+
+
+def test_purge_command_deletes_saved_world_news(store, fake, tmp_path, monkeypatch):
+    from research_agent import cli
+
+    N.save(store.eng, [P._worldnews(wn_item(5, "HDFC Bank old"))], ("NSE", "HDFCBANK"))
+    N.save(store.eng, [P._benzinga(bz_item(5, "Microsoft old"))], ("US", "MSFT"))
+    path = store.eng.url.database
+    assert cli.main(["--db", str(tmp_path / "none.duckdb"), "news", "purge-worldnews", "--state-db", path]) == 0
+    from sqlalchemy import select
+
+    from research_agent.state import schema as S
+    with store.eng.connect() as c:
+        assert c.execute(select(S.news_articles.c.provider)).scalars().all() == ["benzinga"]
