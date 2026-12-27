@@ -1,4 +1,7 @@
-"""World News API and Benzinga clients. Both return articles in one shape (see `_article`).
+"""World News API, Benzinga and Alpaca news clients. All return articles in one shape (see `_article`).
+
+Alpaca's news is Benzinga's full feed for every US ticker, free with an Alpaca account; it is
+used for US stocks when its keys are set, in place of the Benzinga sandbox key (Dow 30 only).
 
 Calls go through health.apis, so each one is counted on the health page and refused when the
 admin switched the service off. Keys come from the environment: WORLD_NEWS_API_KEY,
@@ -18,7 +21,8 @@ import httpx
 
 from research_agent.health import apis
 
-WORLDNEWS, BENZINGA = "worldnews", "benzinga"
+WORLDNEWS, BENZINGA, ALPACA = "worldnews", "benzinga", "alpaca"
+ALPACA_PAGE, ALPACA_MAX_PAGES = 50, 4
 WORLDNEWS_URL = "https://api.worldnewsapi.com/search-news"
 BENZINGA_URL = "https://api.benzinga.com/api/v2/news"
 WORLDNEWS_ENV = ("WORLD_NEWS_API_KEY",)
@@ -45,7 +49,22 @@ def key(env: tuple[str, ...]) -> str:
 
 
 def has_key(provider: str) -> bool:
+    if provider == ALPACA:
+        from research_agent.adapters import alpaca
+
+        return alpaca.has_key()
     return bool(key(WORLDNEWS_ENV if provider == WORLDNEWS else BENZINGA_ENV))
+
+
+def us_provider() -> str | None:
+    """Ticker-tagged US news: Alpaca (full Benzinga feed) if set up, else the Benzinga key."""
+    return next((p for p in (ALPACA, BENZINGA) if has_key(p)), None)
+
+
+def us_news(provider: str, symbol: str, start: date, end: date, client=None) -> Page:
+    if provider == ALPACA:
+        return alpaca_news(symbol, start=start, end=end, client=client)
+    return benzinga_news([symbol], start=start, end=end, client=client)
 
 
 def available(provider: str) -> bool:
@@ -128,6 +147,44 @@ def _benzinga(a: dict) -> dict:
     tickers = [s.get("name") for s in a.get("stocks") or [] if isinstance(s, dict) and s.get("name")]
     return _article(BENZINGA, a.get("id"), when, a.get("title"), a.get("url"), a.get("teaser"), a.get("body"), None,
                     tickers, [a["author"]] if a.get("author") else [])
+
+
+# ---- Alpaca (Benzinga's feed) -----------------------------------------------------------------------
+def alpaca_news(symbol: str, *, start: date, end: date, max_pages: int = ALPACA_MAX_PAGES, client=None) -> Page:
+    """GET /v1beta1/news for one ticker, newest first, with article text. `client`: an AlpacaClient
+    (paced, counted as "alpaca" on the health page)."""
+    from research_agent.adapters import alpaca
+
+    try:
+        c = client or alpaca.AlpacaClient()
+    except alpaca.MissingKey as e:
+        raise NewsError(str(e)) from None
+    params = {"symbols": symbol.upper(), "start": f"{start:%Y-%m-%d}T00:00:00Z", "end": f"{end:%Y-%m-%d}T23:59:59Z",
+              "limit": ALPACA_PAGE, "include_content": "true", "sort": "desc"}
+    out, token = [], None
+    try:
+        for _ in range(max_pages):
+            data = c.get("/v1beta1/news", {**params, **({"page_token": token} if token else {})})
+            out += [_alpaca(a) for a in data.get("news") or []]
+            token = data.get("next_page_token")
+            if not token:
+                break
+    except apis.ServiceDisabled:
+        raise
+    except (RuntimeError, httpx.HTTPError) as e:
+        raise NewsError(f"Alpaca news: {e}"[:300]) from None
+    return Page(articles=out, available=len(out))
+
+
+def _alpaca(a: dict) -> dict:
+    try:
+        when = datetime.fromisoformat(str(a.get("created_at")).replace("Z", "+00:00")).astimezone(timezone.utc)
+        when = when.replace(tzinfo=None)
+    except (TypeError, ValueError):
+        when = None
+    return _article(ALPACA, a.get("id"), when, a.get("headline"), a.get("url"), a.get("summary"), a.get("content"),
+                    None, [s for s in a.get("symbols") or [] if isinstance(s, str)],
+                    [a["author"]] if a.get("author") else [])
 
 
 # ---- shared --------------------------------------------------------------------------------------
