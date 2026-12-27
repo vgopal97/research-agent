@@ -105,11 +105,12 @@ def last_points_left(eng: Engine, since: datetime) -> float | None:
                          .order_by(t.log_id.desc()).limit(1)).scalar()
 
 
-def calls_in_round(eng: Engine, drop_id: int) -> int:
+def calls_in_round(eng: Engine, drop_id: int | None, since: datetime | None = None) -> int:
     t = S.news_log.c
     with eng.connect() as c:
         return int(c.execute(select(func.count()).where(t.drop_id == drop_id, t.kind == "search",
-                                                        t.cached.is_(False))).scalar())
+                                                        t.cached.is_(False),
+                                                        *([t.at >= since] if since else []))).scalar())
 
 
 def last_sweep(eng: Engine, exchange: str, symbol: str) -> datetime | None:

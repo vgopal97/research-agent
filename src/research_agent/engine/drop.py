@@ -299,7 +299,9 @@ class DropRun:
                                           "hypothesis_id": r.hypothesis_id, "before": round(up.before, 4),
                                           "raw_move": round(up.raw_move, 4), "capped": up.capped,
                                           "counted": up.counted, "ignored": up.ignored,
-                                          "origins": [c["origin"] for c in up.counted], "kinds": sorted(kinds)})
+                                          "origins": [c["origin"] for c in up.counted], "kinds": sorted(kinds),
+                                          "result": f["result"], "summary": f["summary"],
+                                          "cited": f["evidence_ids"]})
             current[fid] = {**current[fid], "log_odds": up.after, "evidence_ids": ev_ids, "status": status}
             self.updates.append({"hypothesis_id": r.hypothesis_id, "finding_id": fid,
                                  "claim": current[fid].get("claim") or h["new_claim"],
@@ -530,7 +532,8 @@ class DropRun:
                   "Rules: every number must be copied from the evidence and cite its evidence ID in "
                   "evidence_ids. Percentages may be written from fractions (0.042 -> 4.2%). Don't restate "
                   "the ledger table (code renders it); explain what moved the view and why. Answer each "
-                  "critic objection. Answer backlog questions the material covers; never name who asked. "
+                  "critic objection. Answer backlog questions the material covers (complete: false when "
+                  "all you can say is that it isn't known yet); never name who asked. "
                   "ledger_changes cover everything since the last drop sent to them, including rounds that "
                   "were not sent; 'before' is the confidence they last saw. "
                   "If little changed, set no_material_change and keep it short. Use INR for NSE and USD "
@@ -553,9 +556,12 @@ class DropRun:
         used = {i for _, _, ids in self._texts(out) for i in ids}
         used |= {i for u in view if u.get("unverified") for i in u["evidence_ids"]}
         self.links = self.web_links(used | (cited - set(web_ev)), drop_ev)
-        answered = [a["item_id"] for a in out.get("backlog_answers", [])
-                    if a["item_id"] in {b["item_id"] for b in self.ctx["backlog"]}]
-        self.store.set_backlog_status(self.tid, answered, "answered")
+
+    def close_questions(self) -> None:
+        """Once the drop is going out: questions it really answers are done. The others stay owed."""
+        ours = {b["item_id"] for b in self.ctx["backlog"]}
+        self.store.set_backlog_status(self.tid, [a["item_id"] for a in self.composed.get("backlog_answers", [])
+                                                 if a["item_id"] in ours and a.get("complete", True)], "answered")
 
     @staticmethod
     def web_links(ids: set[int], evidence: list[dict]) -> list[dict]:
@@ -693,6 +699,7 @@ def run_drop(store: Store, llm: LLM, market_con, topic_id: int, drop_id: int, ou
             store.finish_drop(topic_id, drop_id, status="held", summary=f"held: {why}")
             _log_quality(store, run)
             return run
+        run.close_questions()
         html = render_html(run)
         if out_dir:
             out_dir.mkdir(parents=True, exist_ok=True)

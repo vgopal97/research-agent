@@ -97,7 +97,7 @@ class Toolbox:
     con: object                 # duckdb read-only connection
     store: Store
     topic_id: int
-    drop_id: int
+    drop_id: int | None         # None: a lookup outside a round (a stakeholder's question)
     as_of: object = None
     cache: dict = field(default_factory=dict)
     lock: threading.Lock = field(default_factory=threading.Lock)

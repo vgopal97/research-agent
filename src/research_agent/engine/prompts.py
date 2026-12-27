@@ -92,6 +92,8 @@ COMPOSE_SCHEMA = obj({
     "no_material_change": {"type": "boolean"},
     "sections": {"type": "array", "items": obj({"title": S, "items": {"type": "array", "items": ITEM}})},
     "backlog_answers": {"type": "array", "items": obj({"item_id": {"type": "integer"}, "answer": S,
+                                                       "complete": {"type": "boolean", "description":
+                                                                    "true only if this answers the question"},
                                                        "evidence_ids": INT_LIST})},
     "objection_answers": {"type": "array", "items": obj({"finding_id": {"type": "integer"},
                                                          "objection": S, "answer": S,

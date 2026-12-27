@@ -384,6 +384,17 @@ class Store:
                 continue
         return out
 
+    def question_attempts(self, topic_id: int, item_id: int) -> list[dict]:
+        """Lookups of a stakeholder's question so far, oldest first (from the audit log)."""
+        import json
+
+        with self.eng.connect() as c:
+            rows = c.execute(select(S.audit_log.c.at, S.audit_log.c.detail).where(
+                S.audit_log.c.topic_id == topic_id, S.audit_log.c.action == "question_attempt",
+                S.audit_log.c.detail.like(f'{{"item_id": {int(item_id)},%'))
+                .order_by(S.audit_log.c.entry_id)).all()
+        return [{"at": at, **json.loads(detail)} for at, detail in rows]
+
     def set_backlog_status(self, topic_id: int, item_ids, status: str, actor: str = "engine") -> None:
         if status not in ("open", "planned", "answered", "rejected"):
             raise StateError(f"bad backlog status {status!r}")

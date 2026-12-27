@@ -39,7 +39,7 @@ class RouterModel(FakeModel):
         if "weather" in msg:
             return {"category": "out_of_scope", "reply": "That's outside this topic.", "evidence_ids": [],
                     "backlog_question": "", "summary": "Off-topic question."}
-        return {"category": "gap", "reply": "We'll look at that next drop.", "evidence_ids": [],
+        return {"category": "gap", "reply": "", "evidence_ids": [],
                 "backlog_question": "Results-day reactions for ALPHA", "summary": "Asked about results."}
 
 
@@ -165,6 +165,187 @@ def test_reply_routing(store, market_db, setup):
     sess = store.session_for(tid, bl["Results-day reactions for ALPHA"]["stakeholder_id"])
     assert sess["summary"]
     assert store.spend()["today"] > 0                             # router spend counted
+
+
+def look_up_with(store, market_db, script):
+    """The real lookup loop with a scripted model; returns the per-topic factory poll() and follow_up() take."""
+    from research_agent.mail import answerer
+    from test_engine import resp
+
+    class Fake:
+        name, prompts = "fake", []
+
+        def complete(self, *, system, messages, tools=None, **kw):
+            assert system == answerer.SYSTEM
+            assert not {t["name"] for t in tools} & answerer.ROUND_TOOLS
+            self.prompts.append(messages[0]["content"])
+            return resp(script(messages), stop="tool_use")
+
+    fake = Fake()
+
+    def for_topic(tid):
+        def look_up(topic, sess, question):
+            con = db.connect_readonly(market_db)
+            try:
+                llm = LLM(UsageBudget(store, tid, GlobalSettings(), limit_usd=answerer.LIMIT_USD), models=FAKE_MODELS,
+                          providers={"fake": fake})
+                return answerer.look_up(llm, con, store, topic, sess, question)
+            finally:
+                con.close()
+        return look_up
+    return for_topic, fake
+
+
+def submit(status, answer="", still_open="", ids=()):
+    from test_engine import tool_use
+
+    return [tool_use(9, "submit_answer", {"status": status, "answer": answer, "still_open": still_open,
+                                          "evidence_ids": list(ids)})]
+
+
+def _ask(store, market_db, setup, look_up, body="Why did ALPHA move on results days?"):
+    tid, tr, fake = setup
+    did, sent = _done_drop(store, market_db, tid, tr, fake)
+    tr.deliver(inbound("asha@example.com", body, reply_to=sent["asha@example.com"]))
+    res = poll(store, tr, CFG, router_llm(store, fake), look_up)
+    item = next(b for b in store.backlog(tid) if b["question"] == "Results-day reactions for ALPHA")
+    return tid, tr, fake, res.handled[0], item
+
+
+def test_question_is_looked_up_when_it_arrives(store, market_db, setup, mkt):
+    from test_engine import tool_use
+
+    def script(messages):
+        last = messages[-1]["content"]
+        if isinstance(last, str):
+            return [tool_use(1, "price_stats", {"symbol": "ALPHA", "exchange": "NSE", "start": str(mkt.days[150]),
+                                                "end": str(mkt.days[-1])})]
+        eid = int(re.search(r"evidence_id: E(\d+)", str(messages)).group(1))
+        if len(messages) == 3:                         # a number no tool gave: refused, then corrected
+            return submit("answered", "ALPHA rose 77.7%.", ids=[eid])
+        assert "77.7%" in str(last) and last[0]["is_error"]
+        return submit("answered", "ALPHA moved with its results.", ids=[eid])
+
+    look_up, fake = look_up_with(store, market_db, script)
+    tid, tr, _, h, item = _ask(store, market_db, setup, look_up)
+    assert h["status"] == "answered" and item["status"] == "answered"
+    body = tr.sent[-1].get_content()
+    assert "ALPHA moved with its results." in body and "Our market database" in body
+    assert "next drop" not in body.split("How to reply")[0] and "look again" not in body
+    assert "Why did ALPHA move on results days?" in fake.prompts[0] and "H1 done" in fake.prompts[0]
+    assert store.question_attempts(tid, item["item_id"])[0]["sent"]
+
+
+def test_router_answer_is_looked_up_too(store, market_db, setup):
+    look_up, _ = look_up_with(store, market_db, lambda m: submit("answered", "Quite volatile."))
+    tid, tr, fake = setup
+    did, sent = _done_drop(store, market_db, tid, tr, fake)
+    tr.deliver(inbound("asha@example.com", "How volatile is ALPHA lately?", reply_to=sent["asha@example.com"]))
+    assert poll(store, tr, CFG, router_llm(store, fake), look_up).handled[0]["status"] == "answered"
+    assert "Quite volatile." in tr.sent[-1].get_content() and "Annualised" not in tr.sent[-1].get_content()
+
+
+def test_open_question_gets_a_follow_up_without_a_drop(store, market_db, setup):
+    from research_agent.mail.service import MAX_TRIES, follow_up
+
+    state = {"reply": submit("partial", "ALPHA tends to move on results.", "Which quarter mattered most.")}
+    look_up, _ = look_up_with(store, market_db, lambda m: state["reply"])
+    tid, tr, fake, h, item = _ask(store, market_db, setup, look_up)
+    first = tr.sent[-1]
+    assert h["status"] == "backlogged" and item["status"] == "open"
+    assert "Still open: Which quarter" in first.get_content() and "email you what we find" in first.get_content()
+
+    n = len(tr.sent)
+    assert follow_up(store, tr, CFG, look_up) == 0 and len(tr.sent) == n       # no new research: no second try
+
+    def held_round():
+        did = store.request_drop(tid, trigger="schedule", actor="scheduler")
+        store.start_drop(tid, did)
+        store.finish_drop(tid, did, status="held", summary="held: no material change")
+
+    held_round()
+    assert follow_up(store, tr, CFG, look_up) == 0                      # tried; the same partial isn't sent twice
+    assert len(store.question_attempts(tid, item["item_id"])) == 2
+    held_round()
+    state["reply"] = submit("answered", "The March quarter mattered most.")
+    assert follow_up(store, tr, CFG, look_up) == 1
+    m = tr.sent[-1]
+    assert m["To"] == "asha@example.com" and "March quarter" in m.get_content()
+    assert m["In-Reply-To"] == first["In-Reply-To"]                      # in the thread of the question
+    assert next(b for b in store.backlog(tid) if b["item_id"] == item["item_id"])["status"] == "answered"
+    held_round()
+    assert follow_up(store, tr, CFG, look_up) == 0
+
+    # never answered: the last try says so, once
+    state["reply"] = submit("not_found", still_open="No filing covers it.")
+    iid = store.add_backlog(tid, "Another", source="stakeholder", stakeholder_id=item["stakeholder_id"])
+    got = []
+    for _ in range(MAX_TRIES + 1):
+        got.append(follow_up(store, tr, CFG, look_up))
+        held_round()
+    assert got == [0] * (MAX_TRIES - 1) + [1, 0] and "last email about this question" in tr.sent[-1].get_content()
+    assert next(b for b in store.backlog(tid) if b["item_id"] == iid)["status"] == "open"
+
+
+def test_failed_lookup_still_replies_and_is_retried(store, market_db, setup):
+    from research_agent.mail.service import follow_up
+
+    def broken(tid):
+        def look_up(*a):
+            raise RuntimeError("boom")
+        return look_up
+    tid, tr, fake, h, item = _ask(store, market_db, setup, broken)
+    assert h["status"] == "backlogged" and "couldn't find a reliable one yet" in tr.sent[-1].get_content()
+    assert "boom" not in tr.sent[-1].get_content()
+
+    look_up, _ = look_up_with(store, market_db, lambda m: submit("answered", "It moved with its results."))
+    did = store.request_drop(tid, trigger="schedule", actor="scheduler")
+    store.start_drop(tid, did)
+    store.finish_drop(tid, did, status="held", summary="held")
+    assert follow_up(store, tr, CFG, look_up) == 1
+
+
+def test_untraceable_numbers_are_never_sent(store, market_db, setup):
+    look_up, _ = look_up_with(store, market_db, lambda m: submit("answered", "It rose 77.7%."))
+    tid, tr, fake, h, item = _ask(store, market_db, setup, look_up)
+    assert item["status"] == "open" and "77.7" not in tr.sent[-1].get_content()
+
+
+def test_evidence_is_picked_on_the_words_that_matter():
+    from research_agent.mail.router import passages, pick_evidence, question_words
+
+    topic = {"stocks": [{"symbol": "IREN", "name": "IREN Limited"}]}
+    q = "Also who are the current clients and the future prospective clients for IREN?"
+    assert question_words(q, topic) == {"current", "clients", "future", "prospective"}
+    filler = {"evidence_id": 2, "source_type": "filing", "source_ref": "x", "content": "who are the also for and iren " * 9}
+    hit = {"evidence_id": 1, "source_type": "filing", "source_ref": "x", "content": "a " * 4000 + "our clients include X"}
+    assert pick_evidence([hit, filler], q, topic)[0] is hit
+    assert "our clients include X" in passages(hit["content"], question_words(q, topic))
+
+
+def test_drop_closes_only_questions_it_answers_and_sends(store, market_db, mkt):
+    for complete, unsent, want in ((True, False, "answered"), (False, False, "planned"), (True, True, "planned")):
+        tid = make_topic(store, market_db)
+        iid = store.backlog(tid)[0]["item_id"]
+        fake = FakeModel(mkt)
+        compose, plan = fake.compose, fake.plan
+        fake.plan = lambda: {**plan(), "hypotheses": [{**h, "backlog_item_ids": [iid] if h["id"] == "H1" else []}
+                                                      for h in plan()["hypotheses"]]}
+
+        def script(prompt):
+            out = compose(prompt)
+            out["backlog_answers"] = [{"item_id": iid, "answer": "x", "complete": complete, "evidence_ids": []}]
+            if unsent:
+                out["summary"] = "It rose 77.7%."      # the quality check holds the drop
+            return out
+        fake.compose = script
+        did = store.request_drop(tid, trigger="schedule", actor="scheduler")
+        run(store, market_db, fake, tid, did)
+        if unsent:
+            assert store.get_drop(tid, did)["status"] in ("held", "done")
+            if store.get_drop(tid, did)["status"] == "done":
+                continue                              # a forced first drop goes out with the number marked
+        assert store.backlog(tid)[0]["status"] == want
 
 
 def test_loop_guards_and_subscriptions(store, market_db, setup):

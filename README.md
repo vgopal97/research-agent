@@ -580,9 +580,12 @@ uv run ra drop run-pending   # runs approved drops; plans with no reply proceed 
   `approval_timeout_hours`: it goes ahead.
 - **Replies**: matched to a session by In-Reply-To/References, then the `+s<token>` reply-to
   address. Quoted history is stripped. A small model (`RA_ROUTER_MODEL`, default the worker
-  model) sorts each one: answer from stored evidence (numbers checked against the evidence; an
-  untraced number turns it into a backlog item instead), a gap (added to the backlog for the
-  next drop), or out of scope (polite reply, listed in the backlog as rejected for the admin).
+  model) sorts each one: within the brief, or out of scope (polite reply, listed in the backlog as
+  rejected for the admin). A question within the brief is looked up right away (`mail/answerer.py`, model `RA_ANSWER_MODEL`, default the lead model) with
+  the research tools: prices, SQL, filings, news and web, at most $0.50 a try. The reply gives the
+  answer, or what was found and what is still open. An open question stays on the backlog for the
+  research rounds and is looked up again after each one, up to 4 tries; the answer is emailed in the
+  same thread whether or not a drop goes out, and the last try always gets an email.
   "unsubscribe" / "subscribe" are handled in code. Answers go only to the person who asked.
 - **Loop guards**: auto-replies, out-of-office, lists, bounces, no-reply senders, our own mail
   and unregistered senders are ignored; at most 5 answers per sender per hour and 20 per thread

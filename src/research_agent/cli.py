@@ -745,7 +745,15 @@ def _mail(a) -> int:
         else:  # poll
             models = models_from_env()
             gs = store.get_settings()
-            res = poll(store, tr, cfg, lambda tid: LLM(UsageBudget(store, tid, gs), models=models))
+            from research_agent.scheduler import question_look_up
+
+            con = db.connect_readonly(a.db) if Path(a.db).exists() else None
+            try:
+                res = poll(store, tr, cfg, lambda tid: LLM(UsageBudget(store, tid, gs), models=models),
+                           question_look_up(store, con, models) if con is not None else None)
+            finally:
+                if con is not None:
+                    con.close()
             for h in res.handled:
                 print(f"mail {h['mail_id']}: {h['status']}" + (f" ({h['detail']})" if h["detail"] else ""))
             print(f"{len(res.handled)} message(s) handled")

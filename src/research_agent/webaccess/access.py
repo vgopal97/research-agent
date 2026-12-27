@@ -64,12 +64,13 @@ class WebAccess:
     store: Store
     llm: object                       # the round's LLM: searches count against the drop's budget
     topic_id: int
-    drop_id: int
+    drop_id: int | None               # None: a stakeholder's question, outside a round (set `since`)
     searches: int                     # allowed this round (0: web search is off)
     fetches: int
     daily_usd: float
     allow: tuple[str, ...] = ()       # the admin's additions to the lists in policy.py
     block: tuple[str, ...] = ()
+    since: datetime | None = None     # count only what was used from here on
     seen: set[str] = field(default_factory=set)      # URLs a search or page returned this round
     reserved: Counter = field(default_factory=Counter)
     by_worker: Counter = field(default_factory=Counter)
@@ -81,7 +82,7 @@ class WebAccess:
             return self.key_locks.setdefault(key, threading.Lock())
 
     @classmethod
-    def for_round(cls, store: Store, llm, topic: dict, drop_id: int) -> "WebAccess":
+    def for_round(cls, store: Store, llm, topic: dict, drop_id: int | None) -> "WebAccess":
         gs, cfg = store.get_settings(), topic["config"]
         n = cfg["web_searches_per_round"]
         w = cls(store, llm, topic["topic_id"], drop_id, searches=n, fetches=gs.web_pages_per_round if n else 0,
@@ -99,7 +100,7 @@ class WebAccess:
     def _reserve(self, kind: str, limit: int, want: int = 1) -> int:
         """Take up to `want` units of this round's budget, so parallel workers can't overshoot it."""
         with self.lock:
-            left = limit - W.used_in_round(self.store.eng, self.drop_id, kind) - self.reserved[kind]
+            left = limit - W.used_in_round(self.store.eng, self.drop_id, kind, self.since) - self.reserved[kind]
             n = max(0, min(want, left))
             self.reserved[kind] += n
         if n == 0:

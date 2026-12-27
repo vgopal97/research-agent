@@ -48,19 +48,20 @@ NAMES = (TOOL["name"],)
 class NewsAccess:
     store: Store
     topic_id: int
-    drop_id: int
+    drop_id: int | None                        # None: a stakeholder's question, outside a round (set `since`)
     searches: int                              # live searches allowed this round (0: no news tool)
     daily_points: float
     as_of: datetime | None = None
     store_worldnews: bool = False              # World News API agreed in writing to longer storage
     name_of: Callable[[str, str], str] = lambda exchange, symbol: ""
+    since: datetime | None = None              # count only what was used from here on
     reserved: int = 0
     by_worker: Counter = field(default_factory=Counter)
     lock: threading.Lock = field(default_factory=threading.Lock)
     key_locks: dict = field(default_factory=dict)
 
     @classmethod
-    def for_round(cls, store: Store, topic: dict, drop_id: int, as_of=None,
+    def for_round(cls, store: Store, topic: dict, drop_id: int | None, as_of=None,
                   name_of: Callable[[str, str], str] | None = None) -> "NewsAccess":
         gs = store.get_settings()
         names = {(s["exchange"], s["symbol"].upper()): s.get("name") or "" for s in topic["stocks"]}
@@ -177,7 +178,7 @@ class NewsAccess:
     def _take(self, provider: str, caller: str) -> str | None:
         """Reserve one live call, or say why not."""
         with self.lock:
-            if N.calls_in_round(self.store.eng, self.drop_id) + self.reserved >= self.searches * 2:  # 2 providers
+            if N.calls_in_round(self.store.eng, self.drop_id, self.since) + self.reserved >= self.searches * 2:  # 2 providers
                 return f"this round's news searches are used up ({self.searches}); work with what you have"
             if caller.startswith("worker ") and self.by_worker[caller] >= PER_WORKER * 2:
                 return f"you have used your {PER_WORKER} news searches; work with what you have"
