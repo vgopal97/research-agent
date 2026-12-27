@@ -27,6 +27,8 @@
     <div><label>Of which the daily news sweep</label><input type="number" step="1" min="0" name="news_sweep_points" value="{{ gs.news_sweep_points }}"></div>
   </div>
   <div class="hint">The Reporter plan has 500 points a day (1 a search + 0.01 an article), reset at 05:30 IST. Benzinga calls cost no points.</div>
+  <label class="check"><input type="checkbox" name="news_store_worldnews" {{ "checked" if gs.news_store_worldnews }}> Keep World News API articles (only once World News API has agreed in writing)</label>
+  <div class="hint">Off: their terms allow a 1-hour cache, so their articles are deleted an hour after they arrive and the daily sweep skips World News API.</div>
   <h2 style="margin-top:20px">Web access</h2>
   <div class="row">
     <div><label>Search fees per day, all topics (USD)</label><input type="number" step="0.1" min="0" name="web_daily_usd" value="{{ gs.web_daily_usd }}"></div>
