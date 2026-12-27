@@ -15,7 +15,7 @@
     <div><label>&nbsp;</label><label class="check"><input type="checkbox" name="errors" value="1" {{ "checked" if f.errors }}> Failed only</label></div>
   </div>
   <p style="margin-bottom:0"><button class="btn primary">Show</button></p>
-  {% if of %}<p class="muted small" style="margin-bottom:0">Showing the model calls made for <a href="/topics/{{ of.topic_id }}">{{ of.title }}</a>. Price, filing and web requests are not recorded per topic; choose All to see them.</p>{% endif %}
+  {% if of %}<p class="muted small" style="margin-bottom:0">Showing the model calls and web searches made for <a href="/topics/{{ of.topic_id }}">{{ of.title }}</a>. Price and filing requests are not recorded per topic; choose All to see them.</p>{% endif %}
 </form>
 
 <div class="card">
