@@ -17,6 +17,8 @@
 </div>
 <p class="muted small" style="margin-top:-8px">Link counts leave out the {{ "{:,}".format(g.backbone_links) }} fixed ones. US companies still without a sector: {{ "{:,}".format(g.unclassified) }} (about 300 are placed each day). List refreshed {{ ist(g.seeded) }}.</p>
 
+{% include "_graph_map.html" %}
+
 <form method="get" action="/health/graph" class="card">
   <h2>Look something up</h2>
   <div class="actions"><input type="text" name="q" value="{{ q }}" aria-label="Name to look up" placeholder="US:IREN, NSE:HDFCBANK, Crude oil price" style="max-width:420px"><button class="btn primary">Look up</button></div>
@@ -66,6 +68,19 @@
   {% for r in research %}<tr><td>{{ r.text }}</td><td>{% if r.topic_id %}<a href="/topics/{{ r.topic_id }}">{{ titles.get(r.topic_id, r.topic_id) }}</a>{% else %}—{% endif %}</td><td style="white-space:nowrap">{{ ist(r.at, "%d %b %Y") }}</td></tr>{% endfor %}</table>
   {% else %}<p class="empty">None yet. The next research round adds the links its hypotheses test.</p>{% endif %}
 </div>
+{% if pool %}
+<div class="card">
+  <h2>Keywords from filings</h2>
+  <p class="small muted" style="margin-top:0">Terms from the companies' own reports that name something outside their control. They suggest links; research tests them. <a href="/settings">Settings</a> says whose filings are read.</p>
+  {% for co, rows in pool|groupby("company") %}{% set kept = rows|selectattr("status", "equalto", "kept")|list %}{% set rest = rows|rejectattr("status", "equalto", "kept")|list %}
+  <h3 class="small">{{ co }}</h3>
+  <table class="small"><tr><th>Term</th><th>Driver</th><th>Affects</th><th>From the filing</th></tr>
+  {% for t in kept %}<tr><td>{{ t.term }}<br><span class="muted">{{ t.mentions }} mentions</span></td><td>{{ t.driver }}</td><td>{{ t.affects }}</td><td>{{ t.quote }}</td></tr>{% endfor %}</table>
+  <details class="small" style="margin-top:8px"><summary>{{ rest|length }} terms left out, and why</summary>
+  <table class="small"><tr><th>Term</th><th>Why</th></tr>{% for t in rest %}<tr><td>{{ t.term }}</td><td>{{ t.why }}</td></tr>{% endfor %}</table></details>
+  {% endfor %}
+</div>
+{% endif %}
 <div class="card">
   <h2>Recent changes</h2>
   <table class="small"><tr><th>When</th><th>Who</th><th>What</th></tr>

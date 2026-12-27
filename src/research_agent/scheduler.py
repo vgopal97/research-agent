@@ -52,6 +52,7 @@ MOVE_MIN_ABS = 0.03                # ... and at least 3% (quiet stocks have tiny
 MOVE_WINDOW = 60                   # trading days of history for the std
 FRESH_DAYS = 5                     # only react to data this recent
 MAX_RETRIES = 2
+DRIVERS_EVERY = timedelta(hours=20)
 DROP_ROLES = ("lead", "worker", "reviewer", "critic")
 SERVICE_ALERT_AFTER = 3            # failures in a row before the admin gets an email
 SERVICE_ALERT_EVERY = timedelta(hours=24)
@@ -175,6 +176,23 @@ def run_loads(store: Store, market_db: Path, now_utc: datetime, rep: TickReport,
             summary = "; ".join(r.summary() for r in results)
             store.log(None, "scheduler", "data_load", f"{mkt} {start}..{end}: {summary}"[:2000])
             rep.add(f"loaded {mkt} {start}..{end}")
+    finally:
+        con.close()
+
+
+def load_drivers(store: Store, market_db: Path, now_utc: datetime, rep: TickReport, ingest_mod=None) -> None:
+    """Once a day: the daily FRED series behind the graph's drivers."""
+    from research_agent import db
+    from research_agent.market import ingest as default_ingest
+
+    last = store.last_log("data_load", "drivers ")
+    if not Path(market_db).exists() or apis.blocked("fred") or (last and now_utc - last < DRIVERS_EVERY):
+        return
+    con = db.connect(market_db)
+    try:
+        r = (ingest_mod or default_ingest).ingest_driver_series(con)
+        store.log(None, "scheduler", "data_load", f"drivers {r.summary()}"[:2000])
+        rep.add("loaded driver series")
     finally:
         con.close()
 
@@ -546,6 +564,7 @@ def tick(store: Store, market_db: Path, *, now_utc: datetime | None = None, mode
     store.log(None, "scheduler", "tick", f"tick at {now:%Y-%m-%d %H:%M} UTC")
     if load_data:
         _guard(store, rep, "data load", lambda: run_loads(store, market_db, now, rep, ingest_mod))
+        _guard(store, rep, "driver data", lambda: load_drivers(store, market_db, now, rep, ingest_mod))
     if Path(market_db).exists():
         _guard(store, rep, "data agent", lambda: data_step(store, market_db, now, models, providers, mcfg, tr, rep,
                                                            load_data=load_data, scout_fn=scout_fn))
@@ -555,6 +574,7 @@ def tick(store: Store, market_db: Path, *, now_utc: datetime | None = None, mode
             _guard(store, rep, "event triggers", lambda: find_triggers(store, con, now, rep))
             if load_data:
                 _guard(store, rep, "knowledge graph", lambda: graph_step(store, con, now, rep))
+                _guard(store, rep, "graph links", lambda: graph_links_step(store, con, now, models, providers, rep))
         if load_data:
             _guard(store, rep, "news sweep", lambda: news_step(store, con, now, rep))
         _guard(store, rep, "event drops", lambda: request_event_drops(store, now, rep))
@@ -597,6 +617,20 @@ def graph_step(store: Store, con, now: datetime, rep: TickReport) -> None:
     from research_agent.graph import upkeep
 
     upkeep.step(store, con, now, rep.add)
+
+
+def graph_links_step(store: Store, con, now: datetime, models, providers, rep: TickReport) -> None:
+    """Suggest driver links for the topics' stocks: from prices (code), and from filings (keyword pool)."""
+    from research_agent.engine.budget import UsageBudget
+    from research_agent.engine.llm import LLM
+    from research_agent.graph import pool, screen
+
+    screen.step(store, con, now, rep.add)
+    if models is None or llm_holds(models):
+        return
+    gs = store.get_settings()
+    pool.step(store, con, now, lambda tid: LLM(UsageBudget(store, tid, gs, limit_usd=pool.JOB_LIMIT_USD), models=models,
+                                               **({"providers": providers} if providers else {})), rep.add)
 
 
 def llm_holds(models: dict) -> list[str]:

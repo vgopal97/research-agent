@@ -33,8 +33,11 @@ LINKS_SCHEMA = {
     "description": "Knowledge graph links this hypothesis tests (0-3); empty if it tests none",
     "items": {"type": "object", "additionalProperties": False,
               "properties": {**_ENDS, "if_true": {"type": "string", "enum": ["supports", "contradicts"],
-                                                  "description": "what the hypothesis being true says about the link"}},
-              "required": [*_ENDS, "if_true"]},
+                                                  "description": "what the hypothesis being true says about the link"},
+                             "if_false": {"type": "string", "enum": ["supports", "contradicts", "nothing"], "description":
+                                          "what the hypothesis being false says about the link. nothing if it covers "
+                                          "less than the link does: one contract, one week, one cost threshold"}},
+              "required": [*_ENDS, "if_true", "if_false"]},
 }
 
 LOOKUP = {
@@ -104,23 +107,50 @@ def propose(store: Store, args: dict, *, topic_id: int, drop_id: int, actor: str
         return f"not added: {e}", True
 
 
-def record_plan(store: Store, plan: dict, *, topic_id: int, drop_id: int) -> dict[str, list[tuple[int, int]]]:
-    """Write the links an accepted plan tests. Returns hypothesis id -> [(edge, stance)]; bad ones are logged."""
-    out: dict[str, list[tuple[int, int]]] = {}
+def _same_link(x: dict) -> tuple:
+    return tuple(M.norm(str(x.get(k, ""))) for k in ("src", "rel", "dst"))
+
+
+def suggested_tested(plan: dict, graph_slice: dict) -> int:
+    """How many hypotheses test a link that code suggested."""
+    ideas = {_same_link(x) for x in graph_slice.get("suggested_links", [])}
+    return sum(any(_same_link(x) in ideas for x in h.get("links") or []) for h in plan.get("hypotheses", []))
+
+
+def narrow_links(plan: dict, hypothesis_ids, reviewed: dict | None = None) -> int:
+    """The reviewer found these hypotheses narrower than the links they declare: their failure says
+    nothing about the link. `reviewed` is the plan the reviewer saw, if it was revised since."""
+    said = {str(i) for i in hypothesis_ids}
+    links = {(h["id"], _same_link(x)) for h in (reviewed or plan).get("hypotheses", []) if h["id"] in said
+             for x in h.get("links") or []}
+    n = 0
+    for h in plan.get("hypotheses", []):
+        for x in h.get("links") or []:
+            if (h["id"], _same_link(x)) in links and x.get("if_false") != "nothing":
+                x["if_false"], n = "nothing", n + 1
+    return n
+
+
+def record_plan(store: Store, plan: dict, *, topic_id: int, drop_id: int) -> dict[str, list[tuple[int, int, bool]]]:
+    """Write the links an accepted plan tests. Returns hypothesis id -> [(edge, stance, one-sided)]; bad ones
+    are logged."""
+    out: dict[str, list[tuple[int, int, bool]]] = {}
     g = Graph(store)
     for h in plan.get("hypotheses", []):
         for x in (h.get("links") or [])[:3]:
+            both = {x.get("if_true"), x.get("if_false")} == {"supports", "contradicts"}
             try:
                 p = g.propose_link(**{k: x[k] for k in _ENDS}, note=h["statement"], topic_id=topic_id, drop_id=drop_id)
             except (GraphError, KeyError) as e:
                 store.log(topic_id, "engine", "graph_refused", f"drop {drop_id} {h['id']}: {x.get('src')} "
                                                                f"{x.get('rel')} {x.get('dst')}: {e}"[:1000])
                 continue
-            out.setdefault(h["id"], []).append((p.edge_id, p.flip * (1 if x.get("if_true") != "contradicts" else -1)))
+            out.setdefault(h["id"], []).append((p.edge_id, p.flip * (1 if x.get("if_true") != "contradicts" else -1),
+                                                not both))
     return out
 
 
-def record_results(store: Store, plan: dict, links: dict[str, list[tuple[int, int]]], *, topic_id: int,
+def record_results(store: Store, plan: dict, links: dict[str, list[tuple[int, int, bool]]], *, topic_id: int,
                    drop_id: int) -> list[dict]:
     """After the ledger update: tie links to the claims that test them, then recompute their status."""
     g = Graph(store)
@@ -128,8 +158,8 @@ def record_results(store: Store, plan: dict, links: dict[str, list[tuple[int, in
     for h in plan.get("hypotheses", []):
         if h.get("finding_id") is None:
             continue                            # blocked or stopped: nothing learned about the link yet
-        for eid, stance in links.get(h["id"], []):
-            g.attach(eid, h["finding_id"], stance)
+        for eid, stance, one_sided in links.get(h["id"], []):
+            g.attach(eid, h["finding_id"], stance, one_sided=one_sided)
             edges.add(eid)
     return g.refresh(edges, topic_id=topic_id, drop_id=drop_id) if edges else []
 

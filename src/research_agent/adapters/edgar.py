@@ -24,6 +24,7 @@ from research_agent.health import apis
 
 TICKERS_URL = "https://www.sec.gov/files/company_tickers_exchange.json"
 SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK{cik}.json"
+DOCUMENT_URL = "https://www.sec.gov/Archives/edgar/data/{cik}/{folder}/{doc}"
 ET = ZoneInfo("America/New_York")
 
 
@@ -41,7 +42,7 @@ class EdgarClient:
         self.min_interval = 1.0 / max_per_sec
         self._last = 0.0
 
-    def _get(self, url: str) -> dict | None:
+    def _fetch(self, url: str):
         for attempt in range(1, 4):
             wait = self.min_interval - (time.monotonic() - self._last)
             if wait > 0:
@@ -54,11 +55,20 @@ class EdgarClient:
                 time.sleep(10 * attempt)
                 continue
             r.raise_for_status()
-            return r.json()
+            return r
         return None
+
+    def _get(self, url: str) -> dict | None:
+        r = self._fetch(url)
+        return None if r is None else r.json()
 
     def tickers(self) -> dict | None:
         return self._get(TICKERS_URL)
+
+    def document(self, cik: str, accession: str, doc: str) -> str | None:
+        """A filing's main document, as HTML."""
+        r = self._fetch(DOCUMENT_URL.format(cik=int(cik), folder=accession.replace("-", ""), doc=doc))
+        return None if r is None else r.text
 
     def submissions(self, cik: str) -> dict | None:
         return self._get(SUBMISSIONS_URL.format(cik=str(cik).zfill(10)))

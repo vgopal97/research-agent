@@ -59,7 +59,7 @@ SERVICES: dict[str, Service] = {
                        "US ticker list, and the backup for daily prices. Free plan: 5 calls per minute "
                        "(paced in code, MASSIVE_CALLS_PER_MIN)."),
     "edgar": Service("SEC EDGAR", "market", ("SEC_USER_AGENT",), "US filings. SEC allows 10 requests per second."),
-    "fred": Service("FRED (USD/INR)", "market", (), "Exchange rates. No key."),
+    "fred": Service("FRED", "market", (), "USD/INR and the daily series behind the graph's drivers. No key."),
     "nasdaq": Service("Nasdaq-100 list", "market", (), "api.nasdaq.com. No key."),
     "mail_send": Service("Email sending (SMTP)", "mail", ("RA_MAIL_PASSWORD",),
                          "Gmail allows about 500 recipients a day. Emails not sent while this is off are not resent.",

@@ -111,6 +111,19 @@ ENTRIES = [
         "markets": "NSE, US",
     },
     {
+        "dataset": "driver_series",
+        "description": "Daily macro and market series behind the knowledge graph's drivers. series_id: DGS10 and "
+                       "DGS2 (US Treasury yields, %), T10YIE (US 10-year breakeven inflation, %), BAMLH0A0HYM2 "
+                       "(US high-yield spread, %), DCOILBRENTEU and DCOILWTICO (Brent, WTI, USD a barrel), DHHNGSP "
+                       "(Henry Hub gas, USD per MMBtu), DTWEXBGS (broad US dollar index), VIXCLS (VIX), CBBTCUSD "
+                       "(bitcoin in USD, every calendar day). Use the view driver_series_latest.",
+        "synonyms": "interest rates treasury yield credit spread oil gas dollar vix volatility bitcoin btc macro driver",
+        "columns": "series_id, obs_date, value, source, known_on",
+        "grain": "one row per series per day per version",
+        "source": "FRED",
+        "markets": "NSE, US",
+    },
+    {
         "dataset": "linked_listings",
         "description": "Dual listings such as Indian stocks with US ADRs, with the share ratio.",
         "synonyms": "adr dual listing cross listing gdr depositary receipt",

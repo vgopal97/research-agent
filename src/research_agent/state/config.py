@@ -87,3 +87,5 @@ class GlobalSettings(BaseModel):
     graph_links_per_round: int = Field(8, ge=0, le=50)
     graph_open_links_per_topic: int = Field(60, ge=1, le=500)
     graph_proposal_days: int = Field(75, ge=60, le=90)
+    # Whose filings the keyword pool reads: "US:IREN, US:MARA", or "all" for every US topic stock
+    graph_pool_stocks: str = "US:IREN"

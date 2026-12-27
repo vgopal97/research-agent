@@ -133,6 +133,16 @@ CREATE TABLE IF NOT EXISTS fx_rates (
     PRIMARY KEY (pair, rate_date, known_on)
 );
 
+-- Daily series behind the knowledge graph's drivers (FRED ids: yields, oil, gas, dollar, VIX, bitcoin).
+CREATE TABLE IF NOT EXISTS driver_series (
+    series_id  VARCHAR NOT NULL,
+    obs_date   DATE NOT NULL,
+    value      DOUBLE NOT NULL,
+    source     VARCHAR NOT NULL,
+    known_on   TIMESTAMP NOT NULL,
+    PRIMARY KEY (series_id, obs_date, known_on)
+);
+
 -- US reference list from the price vendor: maps tickers to FIGI, CIK, type, venue.
 CREATE TABLE IF NOT EXISTS us_tickers (
     ticker            VARCHAR NOT NULL,
@@ -210,6 +220,11 @@ CREATE OR REPLACE VIEW fx_rates_latest AS
 SELECT * EXCLUDE (rn) FROM (
     SELECT *, row_number() OVER (PARTITION BY pair, rate_date ORDER BY known_on DESC) AS rn
     FROM fx_rates) WHERE rn = 1;
+
+CREATE OR REPLACE VIEW driver_series_latest AS
+SELECT * EXCLUDE (rn) FROM (
+    SELECT *, row_number() OVER (PARTITION BY series_id, obs_date ORDER BY known_on DESC) AS rn
+    FROM driver_series) WHERE rn = 1;
 """
 
 

@@ -13,6 +13,9 @@ What moves a research link up (`refresh`), using the findings ledger:
              rounds, two kinds of evidence) and one supporting result was a strong pattern test
              (30+ cases, held out of sample, as reported by the worker and checked by ledger rules)
   archived   the evidence puts it at 15% or below
+A claim narrower than its link only counts when it holds (kg_one_sided). An archived link may be tested
+again but stays archived until a result that wasn't counted before supports it and its confidence is
+above 30%; proposing it again changes nothing.
 There is no backtest engine yet, so basis is recorded as "ledger" on every such link.
 """
 
@@ -31,12 +34,15 @@ from research_agent.state import schema as S
 from research_agent.state.store import Store, utcnow
 
 N, A, E, F, LOG = S.kg_nodes, S.kg_aliases, S.kg_edges, S.kg_edge_findings, S.kg_log
+ONE = S.kg_one_sided
 
 HALF_LIFE_DAYS = 90
 CONFIRM_AT, CONFIRM_FLOOR, REJECT_AT = 0.85, 0.70, 0.15
+REOPEN_AT = 0.30              # well above REJECT_AT, so a link doesn't flip back and forth
 MAX_LOG_ODDS = 3.0
 SLICE_HOPS = 2
 SLICE_LINKS = 60
+SLICE_ARCHIVED = 15
 KNOWN_IDEAS = 80
 _LOCK = threading.Lock()          # workers of a round write from several threads
 
@@ -183,8 +189,9 @@ class Graph:
     # ---- links from research ----------------------------------------------------------------
     def propose_link(self, *, src_type: str, src: str, rel: str, dst_type: str, dst: str, direction: str = "unclear",
                      strength: str = "medium", note: str = "", topic_id: int | None = None,
-                     drop_id: int | None = None, actor: str = "research") -> Proposed:
-        """A link research thinks may hold. Starts as proposed; raises GraphError if it isn't valid."""
+                     drop_id: int | None = None, actor: str = "research", origin: str = "research") -> Proposed:
+        """A link research, or a price or filing screen, thinks may hold. Starts as proposed; raises
+        GraphError if it isn't valid."""
         if rel not in M.RESEARCH_RELS:
             raise GraphError(f"unknown link type {rel!r}; use one of {', '.join(M.RESEARCH_RELS)}")
         if direction not in M.DIRECTIONS:
@@ -192,37 +199,39 @@ class Graph:
         strength = strength if strength in M.STRENGTHS else None
         gs = self.store.get_settings()
         with _LOCK, self.eng.begin() as c:
-            kw = dict(creatable=M.RESEARCH_TYPES, origin="research", actor=actor, topic_id=topic_id, drop_id=drop_id)
+            kw = dict(creatable=M.RESEARCH_TYPES, origin=origin, actor=actor, topic_id=topic_id, drop_id=drop_id)
             a = self._node_for(c, src_type, src, **kw)
             b = self._node_for(c, dst_type, dst, **kw)
             a, rel, b = self._canonical(a, rel, b)
+            if rel == "exposed_to" and a["type"] == "company" and b["type"] in M.IDEAS:
+                a, rel, b = b, "drives", a         # the same idea said from the company's side
             d = M.DIRECTIONS[direction] if rel in ("drives", "exposed_to", "measures") else 0
             old = c.execute(select(E).where(E.c.src == a["node_id"], E.c.rel == rel,
                                             E.c.dst == b["node_id"])).mappings().first()
+            if old is None and rel == "drives":    # a filing's revenue share, or a link from before this rule
+                old = c.execute(select(E).where(E.c.src == b["node_id"], E.c.rel == "exposed_to",
+                                                E.c.dst == a["node_id"])).mappings().first()
             text = f"{label(a)} {rel} {label(b)}"
-            if old and old["status"] != "archived":
-                if old["direction"] == 0 and d:
+            if old:
+                shut = old["status"] == "archived"
+                if old["direction"] == 0 and d and not shut:
                     c.execute(update(E).where(E.c.edge_id == old["edge_id"]).values(direction=d, updated_at=utcnow()))
                     log_change(c, actor, "link_edit", edge_id=old["edge_id"], topic_id=topic_id, drop_id=drop_id,
                                detail=f"direction {direction}")
                 flip = -1 if d and old["direction"] and d != old["direction"] else 1
-                return Proposed(old["edge_id"], False, flip, f"already in the graph ({old['status']}): {text}"
+                told = (f"stays archived ({old['archived_why']}) until a new result supports it: {text}" if shut else
+                        f"already in the graph ({old['status']}): {text}")
+                return Proposed(old["edge_id"], False, flip, told
                                 + ("; the graph has the opposite direction" if flip < 0 else ""))
-            if topic_id is not None:             # new or reopened links count against the caps
+            if topic_id is not None:             # new links count against the caps
                 self._check_caps(c, gs, topic_id, drop_id)
             now = utcnow()
             vals = dict(direction=d, strength=strength, status="proposed", basis=None, confidence=0.5,
                         evidence_at=None, archived_why=None, note=note.strip()[:500], topic_id=topic_id,
                         created_at=now, updated_at=now)
-            if old:
-                eid = old["edge_id"]
-                c.execute(update(E).where(E.c.edge_id == eid).values(**vals))
-                # evidence that got it archived still counts if the claim is tested again
-                text += f" (was archived: {old['archived_why']})"
-            else:
-                eid = c.execute(insert(E).values(src=a["node_id"], rel=rel, dst=b["node_id"], backbone=False,
-                                                 origin="research", sources=[], **vals)).inserted_primary_key[0]
-            log_change(c, actor, "link_reopen" if old else "link_add", edge_id=eid, topic_id=topic_id,
+            eid = c.execute(insert(E).values(src=a["node_id"], rel=rel, dst=b["node_id"], backbone=False,
+                                             origin=origin, sources=[], **vals)).inserted_primary_key[0]
+            log_change(c, actor, "link_add", edge_id=eid, topic_id=topic_id,
                        drop_id=drop_id, detail=text + (f" [{direction}]" if d else ""))
         return Proposed(eid, True, 1, f"proposed: {text}")
 
@@ -244,7 +253,7 @@ class Graph:
     def _check_caps(c, gs, topic_id: int, drop_id: int | None) -> None:
         if drop_id is not None:
             n = c.execute(select(func.count()).select_from(LOG).where(
-                LOG.c.drop_id == drop_id, LOG.c.action.in_(("link_add", "link_reopen")))).scalar()
+                LOG.c.drop_id == drop_id, LOG.c.action == "link_add")).scalar()
             if n >= gs.graph_links_per_round:
                 raise GraphError(f"this round already added {n} links (limit {gs.graph_links_per_round})")
         n = c.execute(select(func.count()).select_from(E).where(
@@ -253,26 +262,57 @@ class Graph:
             raise GraphError(f"this topic has {n} untested links waiting (limit {gs.graph_open_links_per_topic}); "
                              "test some of them first")
 
-    def attach(self, edge_id: int, finding_id: int, stance: int) -> None:
-        """This ledger claim tests this link."""
+    def attach(self, edge_id: int, finding_id: int, stance: int, *, one_sided: bool = False) -> None:
+        """This ledger claim tests this link. one_sided: the claim failing says nothing about the link."""
         with _LOCK, self.eng.begin() as c:
             c.execute(delete(F).where(F.c.edge_id == edge_id, F.c.finding_id == finding_id))
             c.execute(insert(F).values(edge_id=edge_id, finding_id=finding_id, stance=1 if stance >= 0 else -1))
+            # once narrow, always narrow: a later plan can't turn the claim's old failures against the link
+            if one_sided and not c.execute(select(ONE).where(ONE.c.edge_id == edge_id,
+                                                             ONE.c.finding_id == finding_id)).first():
+                c.execute(insert(ONE).values(edge_id=edge_id, finding_id=finding_id))
+
+    def restore(self, edge_id: int, why: str, actor: str = "admin") -> str:
+        """The admin says an archived link was judged on claims narrower than it: back to proposed, and
+        those claims count from now on only if they hold."""
+        with _LOCK, self.eng.begin() as c:
+            e = c.execute(select(E).where(E.c.edge_id == edge_id)).mappings().first()
+            if e is None or e["status"] != "archived" or e["backbone"]:
+                raise GraphError(f"link {edge_id} is not an archived research link")
+            have = set(c.execute(select(ONE.c.finding_id).where(ONE.c.edge_id == edge_id)).scalars())
+            for fid in set(c.execute(select(F.c.finding_id).where(F.c.edge_id == edge_id)).scalars()) - have:
+                c.execute(insert(ONE).values(edge_id=edge_id, finding_id=fid))
+            now = utcnow()
+            c.execute(update(E).where(E.c.edge_id == edge_id).values(
+                status="proposed", basis=None, confidence=0.5, evidence_at=None, archived_why=None, created_at=now,
+                updated_at=now))
+            nodes = self._nodes(c, (e["src"], e["dst"]))
+            for n in nodes.values():
+                if n["status"] == "archived" and not n["merged_into"]:
+                    c.execute(update(N).where(N.c.node_id == n["node_id"]).values(status="proposed", updated_at=now))
+            text = f"{label(nodes[e['src']])} {e['rel']} {label(nodes[e['dst']])}"
+            log_change(c, actor, "link_restore", edge_id=edge_id, topic_id=e["topic_id"], detail=f"{text}: {why}")
+        return text
 
     # ---- promotion on ledger evidence ---------------------------------------------------------
     def refresh(self, edge_ids=None, *, now: datetime | None = None, topic_id=None, drop_id=None) -> list[dict]:
-        """Recompute status and confidence of research links from the ledger. Returns the changes."""
+        """Recompute status and confidence of research links from the ledger. Returns the changes.
+        Archived links are only looked at when named in edge_ids (a round has just tested them)."""
         now = now or utcnow()
         with self.eng.connect() as c:
-            q = select(E).where(E.c.backbone.is_(False), or_(E.c.basis.is_(None), E.c.basis == "ledger"),
-                                E.c.status != "archived")
-            if edge_ids is not None:
-                q = q.where(E.c.edge_id.in_(list(edge_ids)))
+            q = select(E).where(E.c.backbone.is_(False), or_(E.c.basis.is_(None), E.c.basis == "ledger"))
+            q = q.where(E.c.status != "archived") if edge_ids is None else q.where(E.c.edge_id.in_(list(edge_ids)))
             edges = [dict(r) for r in c.execute(q).mappings()]
             links = [dict(r) for r in c.execute(
                 select(F.c.edge_id, F.c.stance, S.findings.c.finding_id, S.findings.c.topic_id, S.findings.c.log_odds,
                        S.findings.c.status).join(S.findings, S.findings.c.finding_id == F.c.finding_id)
                 .where(F.c.edge_id.in_([e["edge_id"] for e in edges]))).mappings()]
+            one = {tuple(r) for r in c.execute(select(ONE.c.edge_id, ONE.c.finding_id))}
+            shut = dict(c.execute(select(LOG.c.edge_id, func.max(LOG.c.at)).where(
+                LOG.c.action == "link_archived", LOG.c.edge_id.in_([e["edge_id"] for e in edges]))
+                .group_by(LOG.c.edge_id)).all())
+        for x in links:
+            x["one_sided"] = (x["edge_id"], x["finding_id"]) in one
         history = {}
         for t in {x["topic_id"] for x in links}:
             for h in self.store.ledger_history(t):
@@ -280,7 +320,17 @@ class Graph:
         changes = []
         with _LOCK, self.eng.begin() as c:
             for e in edges:
-                new = self._judge(e, [x for x in links if x["edge_id"] == e["edge_id"]], history, now)
+                mine = [x for x in links if x["edge_id"] == e["edge_id"]]
+                new = self._judge(e, mine, history, now)
+                if e["status"] == "archived":
+                    since = shut.get(e["edge_id"], e["updated_at"])
+                    if new["basis"]:
+                        c.execute(update(E).where(E.c.edge_id == e["edge_id"]).values(
+                            confidence=new["confidence"], evidence_at=new["evidence_at"], basis="ledger"))
+                    if new["confidence"] <= REOPEN_AT or not self._new_support(mine, history, since):
+                        log_change(c, "code", "link_kept_shut", edge_id=e["edge_id"], topic_id=topic_id, drop_id=drop_id,
+                                   detail=f"tested again, stays archived at {new['confidence']:.0%}")
+                        continue
                 if all(e[k] == v for k, v in new.items()):
                     continue
                 c.execute(update(E).where(E.c.edge_id == e["edge_id"]).values(updated_at=now, **new))
@@ -297,6 +347,8 @@ class Graph:
     def _judge(e: dict, links: list[dict], history: dict, now: datetime) -> dict:
         lo, at, strong, settled = 0.0, None, False, False
         for x in links:
+            if x["one_sided"] and x["log_odds"] <= 0:
+                continue                               # the narrow claim doesn't hold: no news about the link
             for h in history.get(x["finding_id"], []):
                 for ev in h.get("counted") or []:
                     if not ev.get("step"):
@@ -314,6 +366,15 @@ class Graph:
         elif conf >= CONFIRM_AT and strong and settled and decayed(conf, at, now) >= CONFIRM_FLOOR:
             st = "confirmed"
         return {"status": st, "confidence": conf, "basis": "ledger", "evidence_at": at, "archived_why": why}
+
+    @staticmethod
+    def _new_support(links: list[dict], history: dict, since: datetime) -> bool:
+        """A result since then that speaks for the link and whose origin hadn't been counted for it before,
+        under any wording of the claim."""
+        counted = [(h["at"], ev.get("origin"), ev["step"] * x["stance"]) for x in links
+                   for h in history.get(x["finding_id"], []) for ev in h.get("counted") or [] if ev.get("step")]
+        old = {o for at, o, _ in counted if at <= since}
+        return any(at > since and move > 0 and (o is None or o not in old) for at, o, move in counted)
 
     @staticmethod
     def _sync_nodes(c, node_ids, now: datetime) -> None:
@@ -485,12 +546,24 @@ class Graph:
             nodes = self._nodes(c, {x for _, e in seen.values() for x in (e["src"], e["dst"])})
             order = sorted(seen.values(), key=lambda x: (x[0], x[1]["backbone"], -M.RANK[x[1]["status"]],
                                                          -x[1]["edge_id"]))[:max_links]
+            stocks = {n["node_id"] for n in self.topic_companies(c, topic)}
+            shut = [dict(r) for r in c.execute(select(E).where(
+                E.c.status == "archived", E.c.backbone.is_(False), E.c.archived_why.not_like("duplicate of%"),
+                E.c.archived_why.not_like("no longer%"),
+                or_(E.c.topic_id == topic["topic_id"], E.c.src.in_(stocks), E.c.dst.in_(stocks)))
+                .order_by(E.c.updated_at.desc()).limit(SLICE_ARCHIVED)).mappings()]
+            nodes |= self._nodes(c, {x for e in shut for x in (e["src"], e["dst"])} - set(nodes))
             ideas = c.execute(select(N.c.name).where(N.c.type.in_(M.IDEAS), N.c.status != "archived")
                               .order_by(N.c.backbone.desc(), N.c.updated_at.desc()).limit(KNOWN_IDEAS)).scalars().all()
         shown = {x for _, e in order for x in (e["src"], e["dst"])}
         gaps = [nodes[i]["name"] for i in shown if nodes[i]["type"] == "indicator"
                 and not (nodes[i]["attrs"] or {}).get("series")]
-        return {"links": [self.describe(e, nodes, now) for _, e in order], "known_themes_and_drivers": list(ideas),
+        ideas_waiting = [{"src": nodes[e["src"]]["name"], "rel": e["rel"],
+                          "dst": nodes[e["dst"]]["attrs"].get("ticker") or nodes[e["dst"]]["name"],
+                          "direction": M.direction_word(e["direction"]), "found_in": e["origin"], "why": e["note"]}
+                         for _, e in seen.values() if e["origin"] in M.SCREENS and e["status"] == "proposed"]
+        return {"suggested_links": ideas_waiting, "links": [self.describe(e, nodes, now) for _, e in order], "known_themes_and_drivers": list(ideas),
+                "archived_links": [f"{self.describe(e, nodes, now)}: {e['archived_why']}" for e in shut],
                 "indicators_without_data": sorted(gaps)}
 
     def lookup(self, ref: str, *, now: datetime | None = None, limit: int = 40) -> dict:
@@ -568,6 +641,8 @@ class Graph:
             if f["finding_id"] not in have:
                 c.execute(insert(F).values(edge_id=twin["edge_id"], finding_id=f["finding_id"],
                                            stance=f["stance"] * flip))
+                if c.execute(select(ONE).where(ONE.c.edge_id == e["edge_id"], ONE.c.finding_id == f["finding_id"])).first():
+                    c.execute(insert(ONE).values(edge_id=twin["edge_id"], finding_id=f["finding_id"]))
         refs = {s["ref"] for s in twin["sources"]}
         vals = {"sources": twin["sources"] + [s for s in e["sources"] if s["ref"] not in refs]}
         if not twin["backbone"] and M.RANK[e["status"]] > M.RANK[twin["status"]] and flip > 0:
@@ -575,6 +650,30 @@ class Graph:
         c.execute(update(E).where(E.c.edge_id == twin["edge_id"]).values(updated_at=now, **vals))
         c.execute(update(E).where(E.c.edge_id == e["edge_id"]).values(
             status="archived", archived_why=f"duplicate of link {twin['edge_id']}", updated_at=now))
+
+    def one_way(self) -> int:
+        """Research links stored as "company exposed_to driver" become "driver drives company", or are
+        folded into that link if it exists too."""
+        n = 0
+        with _LOCK, self.eng.begin() as c:
+            now = utcnow()
+            for e in [dict(r) for r in c.execute(select(E).where(
+                    E.c.rel == "exposed_to", E.c.backbone.is_(False), E.c.share.is_(None), E.c.status != "archived",
+                    or_(E.c.basis.is_(None), E.c.basis == "ledger"))).mappings()]:
+                a, b = self._node(c, e["src"]), self._node(c, e["dst"])
+                if a["type"] != "company" or b["type"] not in M.IDEAS:
+                    continue
+                twin = c.execute(select(E).where(E.c.src == e["dst"], E.c.rel == "drives", E.c.dst == e["src"])).mappings().first()
+                if twin:
+                    self._fold_edge(c, e, dict(twin), now)
+                else:
+                    c.execute(update(E).where(E.c.edge_id == e["edge_id"]).values(src=e["dst"], rel="drives", dst=e["src"],
+                                                                                  updated_at=now))
+                log_change(c, "code", "link_edit", edge_id=e["edge_id"], topic_id=e["topic_id"],
+                           detail=f"{label(b)} drives {label(a)}: the same link said from the company's side"
+                                  + (f", folded into link {twin['edge_id']}" if twin else ""))
+                n += 1
+        return n
 
     def keep_apart(self, a_id: int, b_id: int, actor: str = "admin") -> None:
         """The admin says two similar names are different things; they aren't listed again."""
@@ -607,6 +706,70 @@ class Graph:
                     out.append((round(s, 2), dup, keep))
         return sorted(out, key=lambda x: -x[0])
 
+    # ---- the map on the dashboard ----------------------------------------------------------------------
+    def around(self, ref: str, *, archived: bool = False, per_side: int = 14, now: datetime | None = None) -> dict:
+        """One node in the middle and what it is linked to: what points at it, and what it points at."""
+        now = now or utcnow()
+        with self.eng.connect() as c:
+            mid = None
+            if ref.isdigit():
+                r = c.execute(select(N).where(N.c.node_id == int(ref))).mappings().first()
+                mid = dict(r) if r else None
+            for t in () if mid else M.NODE_TYPES:
+                try:
+                    mid = mid or self._find(c, ref, t)
+                except GraphError as e:
+                    return {"error": str(e)}
+            if mid is None:
+                return {"error": f"nothing called {ref!r}", "similar": [
+                    {"id": n["node_id"], "name": label(n)} for n in self.search(ref, 8)]}
+            if mid["merged_into"]:
+                mid = self._node(c, mid["merged_into"])
+            i = mid["node_id"]
+            sides, more = [], {}
+            for side, mine in (("in", E.c.dst), ("out", E.c.src)):
+                q = select(E).where(mine == i)
+                if not archived:
+                    q = q.where(E.c.status != "archived")
+                n = c.execute(select(func.count()).select_from(q.subquery())).scalar()
+                # what research says first, then the fixed links
+                rows = c.execute(q.order_by(E.c.backbone, E.c.status == "archived", E.c.confidence.desc(), E.c.edge_id)
+                                 .limit(per_side)).mappings()
+                sides += [(side, dict(r)) for r in rows]
+                more[side] = max(0, n - per_side)
+            nodes = self._nodes(c, {x for _, e in sides for x in (e["src"], e["dst"])} | {i})
+        def node(n):
+            return {"id": n["node_id"], "name": n["name"], "type": n["type"], "ticker": (n["attrs"] or {}).get("ticker"),
+                    "status": n["status"]}
+        links = []
+        for side, e in sides:
+            conf = None if e["backbone"] or e["status"] == "proposed" else round(decayed(
+                e["confidence"], e["evidence_at"] if e["basis"] == "ledger" else None, now), 2)
+            links.append({"id": e["edge_id"], "side": side, "rel": e["rel"], "direction": e["direction"], "status": e["status"],
+                          "confidence": conf, "fixed": bool(e["backbone"]), "text": self.describe(e, nodes, now),
+                          "node": node(nodes[e["src"] if side == "in" else e["dst"]])})
+        return {"center": node(mid), "links": links, "more": more}
+
+    def link_detail(self, edge_id: int, now: datetime | None = None) -> dict | None:
+        """One link: why it is there, the claims that test it, and how its status and confidence changed."""
+        now = now or utcnow()
+        with self.eng.connect() as c:
+            e = c.execute(select(E).where(E.c.edge_id == edge_id)).mappings().first()
+            if e is None:
+                return None
+            e = dict(e)
+            nodes = self._nodes(c, (e["src"], e["dst"]))
+            one = set(c.execute(select(ONE.c.finding_id).where(ONE.c.edge_id == edge_id)).scalars())
+            claims = [{"claim": f["claim"], "topic_id": f["topic_id"], "confidence": round(prob(f["log_odds"]), 2),
+                       "for": f["stance"] > 0, "only_if_true": f["finding_id"] in one, "status": f["status"]}
+                      for f in c.execute(select(F.c.stance, S.findings).join(S.findings, S.findings.c.finding_id == F.c.finding_id)
+                                         .where(F.c.edge_id == edge_id).order_by(S.findings.c.finding_id)).mappings()]
+            log = [{"at": r["at"], "what": r["action"].removeprefix("link_").replace("_", " "), "detail": r["detail"] or ""}
+                   for r in c.execute(select(LOG).where(LOG.c.edge_id == edge_id).order_by(LOG.c.log_id)).mappings()]
+        return {"id": edge_id, "text": self.describe(e, nodes, now), "note": e["note"] or "", "origin": e["origin"],
+                "fixed": bool(e["backbone"]), "archived_why": e["archived_why"], "topic_id": e["topic_id"],
+                "sources": [s.get("ref") for s in e["sources"] or []], "claims": claims, "history": log}
+
     # ---- numbers for the dashboard -------------------------------------------------------------------
     def counts(self) -> dict:
         with self.eng.connect() as c:
@@ -632,6 +795,15 @@ class Graph:
                                                .order_by(E.c.edge_id.desc()).limit(limit)).mappings()]
             nodes = self._nodes(c, {x for e in rows for x in (e["src"], e["dst"])})
         return [{"text": self.describe(e, nodes, now), "topic_id": e["topic_id"], "at": e["created_at"]} for e in rows]
+
+    def archived_links(self, limit: int = 100) -> list[dict]:
+        """Archived research links, latest first, described."""
+        now = utcnow()
+        with self.eng.connect() as c:
+            rows = [dict(r) for r in c.execute(select(E).where(E.c.backbone.is_(False), E.c.status == "archived")
+                                               .order_by(E.c.updated_at.desc()).limit(limit)).mappings()]
+            nodes = self._nodes(c, {x for e in rows for x in (e["src"], e["dst"])})
+        return [{"edge_id": e["edge_id"], "text": self.describe(e, nodes, now), "why": e["archived_why"]} for e in rows]
 
     def changes(self, limit: int = 40, actions=None) -> list[dict]:
         q = select(LOG).order_by(LOG.c.log_id.desc()).limit(limit)

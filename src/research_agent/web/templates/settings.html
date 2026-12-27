@@ -19,6 +19,7 @@
     <div><label>Graph: new links per round</label><input type="number" min="0" max="50" name="graph_links_per_round" value="{{ gs.graph_links_per_round }}"></div>
     <div><label>Graph: untested links per topic</label><input type="number" min="1" max="500" name="graph_open_links_per_topic" value="{{ gs.graph_open_links_per_topic }}"></div>
     <div><label>Graph: archive untested after (days)</label><input type="number" min="60" max="90" name="graph_proposal_days" value="{{ gs.graph_proposal_days }}"></div>
+    <div><label>Graph: read keywords from filings of</label><input type="text" name="graph_pool_stocks" value="{{ gs.graph_pool_stocks }}" placeholder="US:IREN, US:MARA or all"></div>
     <div><label>Drop time limit (min)</label><input type="number" min="1" name="drop_time_limit_min" value="{{ gs.drop_time_limit_min }}"></div>
   </div>
   <h2 style="margin-top:20px">News</h2>

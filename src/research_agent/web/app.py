@@ -381,6 +381,7 @@ def create_app(store: Store, password: str, market_db: str | Path | None = None)
                 "graph_links_per_round": _num(form, "graph_links_per_round", 8),
                 "graph_open_links_per_topic": form.get("graph_open_links_per_topic") or 60,
                 "graph_proposal_days": form.get("graph_proposal_days") or 75,
+                "graph_pool_stocks": str(form.get("graph_pool_stocks", "US:IREN")).strip(),
                 "web_pages_per_round": _num(form, "web_pages_per_round", 20),
                 "web_daily_usd": _num(form, "web_daily_usd", 1.0),
                 "news_daily_points": _num(form, "news_daily_points", 480.0),
@@ -517,17 +518,38 @@ def create_app(store: Store, password: str, market_db: str | Path | None = None)
         raise HTTPException(400, "unknown action")
 
     @app.get("/health/graph", response_class=HTMLResponse)
-    def health_graph(request: Request, q: str = "", _=Depends(admin)):
-        from research_agent.graph import seed, upkeep
+    def health_graph(request: Request, q: str = "", at: str = "", _=Depends(admin)):
+        from research_agent.graph import pool, seed, upkeep
         from research_agent.graph.core import Graph
 
         g = Graph(store)
         rep = upkeep.last_report(store)
         ov = {**g.overview(), "unclassified": len(seed.unclassified_us(g)), "seeded": upkeep.last_run(g, "seed")}
-        return render(request, "health_graph.html", g=ov, q=q, found=g.lookup(q) if q.strip() else None, rep=rep,
+        stocks = [f"{s['exchange']}:{s['symbol']}" for t in store.list_topics() if t["status"] == "active" for s in t["stocks"]]
+        found_id = g.around(q).get("center", {}).get("id") if q.strip() else None
+        return render(request, "health_graph.html", at=at or found_id or next(iter(stocks), "Crude oil price"),
+                      stocks=list(dict.fromkeys(stocks))[:8], pool=pool.terms(store), g=ov, q=q, found=g.lookup(q) if q.strip() else None, rep=rep,
                       rep_at=datetime.fromisoformat(rep["at"]) if rep else None, dups=g.duplicates()[:20],
                       research=g.research_links(), log=g.changes(30),
                       titles={t["topic_id"]: t["title"] for t in store.list_topics(include_archived=True)})
+
+    @app.get("/health/graph/map")
+    def health_graph_map(at: str, archived: int = 0, _=Depends(admin)):
+        from research_agent.graph.core import Graph
+
+        return Graph(store).around(at.strip()[:300], archived=bool(archived))
+
+    @app.get("/health/graph/link/{edge_id}")
+    def health_graph_link(edge_id: int, _=Depends(admin)):
+        from research_agent.graph.core import Graph
+
+        d = Graph(store).link_detail(edge_id)
+        if d is None:
+            raise HTTPException(404)
+        titles = {t["topic_id"]: t["title"] for t in store.list_topics(include_archived=True)}
+        for x in (d, *d["claims"]):
+            x["topic"] = titles.get(x["topic_id"])
+        return {**d, "history": [{**h, "at": ist(h["at"], "%d %b %Y, %H:%M")} for h in d["history"]]}
 
     @app.post("/health/graph/{action}")
     async def health_graph_action(request: Request, action: str, _=Depends(admin)):

@@ -32,6 +32,12 @@ Principles:
   find angles: links that are proposed or low in confidence, and stocks with no driver yet. It is
   not evidence. When a hypothesis tests such a relationship, declare it in `links`; reuse the names
   the graph already has, and name a new theme or driver as a short noun phrase ("Crude oil price").
+  Say in if_false what the hypothesis failing would mean for the link: usually nothing, unless it tests
+  the relationship itself. archived_links were tested and rejected, or went stale. Don't plan one again
+  unless you have evidence that wasn't used before; it stays archived until such a result supports it.
+- suggested_links are drivers code found for a stock, in its prices or its filings, and nobody has tested.
+  When there are any, plan exactly one hypothesis that tests one of them and declare that link in `links`.
+  One found in prices needs evidence other than the same price history: filings, peers, or later dates.
 - Workers may have news_search (dated news articles with sentiment for a stock or theme, from World
   News API and Benzinga). News is unverified reporting: pair it with a price or filing check.
 - Workers may also have web_search and fetch_page (a few searches per round, shared). Plan them only
@@ -59,9 +65,14 @@ REVIEW_SYSTEM = """You review a research plan before workers start. Check that e
 testable with the listed database tools (price_stats, event_study, filings, sql, catalog_search
 over daily prices, corporate actions, index levels and members, FX and US filings; plus a few
 unverified web searches and page reads per round, for events the database can't hold), has a clear
-disproof, fits the brief, and that the plan isn't padded or duplicated. Be brief."""
+disproof, fits the brief, and that the plan isn't padded or duplicated. Be brief.
 
-REVIEW_SCHEMA = obj({"ok": {"type": "boolean"}, "issues": {"type": "array", "items": S}})
+In narrow_links, list the ids of hypotheses with a knowledge graph link whose if_false isn't "nothing"
+although the hypothesis covers less than the link: a single contract, filing window, period or cost
+threshold failing doesn't show that the relationship is absent. This alone is not an issue with the plan."""
+
+REVIEW_SCHEMA = obj({"ok": {"type": "boolean"}, "issues": {"type": "array", "items": S},
+                     "narrow_links": {"type": "array", "items": S}})
 
 CRITIC_SYSTEM = """You are the critic. Argue against the strongest findings of this research drop:
 look for confounders, small samples, survivorship, look-ahead, wrong baselines, cherry-picked

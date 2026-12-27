@@ -17,6 +17,7 @@ from research_agent.graph import sectors as SEC
 from research_agent.graph import seed as SEED
 from research_agent.graph import upkeep as UP
 from research_agent.graph.core import A, E, Graph, GraphError, N, decayed
+from research_agent.state import schema as S
 from research_agent.state.config import GlobalSettings, TopicConfig
 from research_agent.state.store import StockRef, Store, make_engine, utcnow
 from research_agent.web.app import create_app
@@ -113,9 +114,10 @@ def link(g, tid=None, src="Bitcoin price", dst="US:IREN", direction="same", **kw
                                     direction=direction, topic_id=tid), **kw})
 
 
-def evidence(store, tid, fid, lo, bucket="moderate_strong", step=0.9, status="open"):
+def evidence(store, tid, fid, lo, bucket="moderate_strong", step=0.9, status="open", origin=None):
     store.update_finding(tid, fid, log_odds=lo, evidence_ids=[], status=status,
-                         detail={"counted": [{"bucket": bucket, "step": step, "kind": "quant"}]})
+                         detail={"counted": [{"bucket": bucket, "step": step, "kind": "quant",
+                                               **({"origin": origin} if origin else {})}]})
 
 
 # ---------------------------------------------------------------- names
@@ -212,6 +214,33 @@ def test_refused_link_leaves_no_new_node(g, tid):
     assert g.search("some new driver") == []
 
 
+def test_exposed_to_a_driver_is_the_same_link(g, tid):
+    p = link(g, tid)
+    q = g.propose_link(src_type="company", src="US:IREN", rel="exposed_to", dst_type="driver", dst="Bitcoin price",
+                       direction="same", topic_id=tid)
+    assert q.edge_id == p.edge_id and not q.created
+
+
+def test_links_from_before_that_rule_are_folded(store, g, tid):
+    def old_style(p):
+        with g.eng.begin() as c:
+            e = dict(c.execute(select(E).where(E.c.edge_id == p.edge_id)).mappings().one())
+            c.execute(update(E).where(E.c.edge_id == p.edge_id).values(src=e["dst"], rel="exposed_to", dst=e["src"]))
+    a, b = link(g, tid), link(g, tid, src="Hash rate")
+    old_style(a), old_style(b)
+    assert link(g, tid).edge_id == a.edge_id                                  # found, not doubled
+    with g.eng.begin() as c:
+        e = edge(g, a.edge_id)
+        twin = c.execute(E.insert().values(**{**{k: v for k, v in e.items() if k != "edge_id"}, "src": e["dst"],
+                                              "rel": "drives", "dst": e["src"]})).inserted_primary_key[0]
+    fid = store.add_finding(tid, "c")
+    g.attach(a.edge_id, fid, 1, one_sided=True)
+    evidence(store, tid, fid, 0.9)
+    assert g.one_way() == 2 and g.one_way() == 0
+    assert edge(g, a.edge_id)["status"] == "archived" and edge(g, b.edge_id)["rel"] == "drives"
+    assert [x["edge_id"] for x in g.refresh()] == [twin]                      # its evidence moved along
+
+
 def test_caps(store, g, tid):
     store.save_settings(GlobalSettings(graph_links_per_round=2, graph_open_links_per_topic=3))
     did = store.request_drop(tid)
@@ -245,15 +274,55 @@ def test_links_move_on_ledger_evidence(store, g, tid):
     assert g.refresh(now=utcnow() + timedelta(days=150))[0]["to"] == "tested"
 
 
-def test_contradicted_link_is_archived_and_can_come_back(store, g, tid):
+def test_archived_link_needs_new_support_to_come_back(store, g, tid):
     p = link(g, tid)
-    fid = store.add_finding(tid, "IREN ignores bitcoin")
-    g.attach(p.edge_id, fid, -1)
-    evidence(store, tid, fid, 2.0)
+    old = store.add_finding(tid, "IREN follows bitcoin")
+    g.attach(p.edge_id, old, 1)
+    evidence(store, tid, old, -2.0, step=-0.9, origin="prices")
     assert g.refresh([p.edge_id])[0]["to"] == "archived"
-    assert "contradicts" in edge(g, p.edge_id)["archived_why"]
-    back = link(g, tid)
-    assert back.created and back.edge_id == p.edge_id and "was archived" in back.text
+    again = link(g, tid)                                                      # proposing it changes nothing
+    assert not again.created and again.edge_id == p.edge_id and "stays archived (the evidence contradicts" in again.text
+    topic = store.get_topic(tid)
+    assert "the evidence contradicts it" in g.slice(topic)["archived_links"][0] and not any(
+        "Bitcoin price" in x for x in g.slice(topic)["links"])
+    assert g.refresh([p.edge_id]) == []                                       # the old result again
+    # the same evidence under a reworded claim, even when read the other way
+    new = store.add_finding(tid, "Bitcoin moves IREN")
+    g.attach(p.edge_id, new, 1)
+    evidence(store, tid, new, 3.0, origin="prices")
+    assert g.refresh([p.edge_id]) == []
+    # new support, but the evidence as a whole is still against it (18%)
+    store.update_finding(tid, new, log_odds=0.5, evidence_ids=[], status="open",
+                         detail={"counted": [{"bucket": "moderate", "step": 0.5, "kind": "quant", "origin": "filing"}]})
+    assert g.refresh([p.edge_id]) == [] and edge(g, p.edge_id)["confidence"] == pytest.approx(0.18, abs=0.01)
+    evidence(store, tid, new, 1.6, origin="another filing")
+    assert g.refresh([p.edge_id])[0]["to"] == "tested"
+    assert [x["action"] for x in g.changes(4)][0] == "link_tested"
+
+
+def test_narrow_claim_counts_only_when_it_holds(store, g, tid):
+    p = link(g, tid)
+    fid = store.add_finding(tid, "IREN signed a new contract this week")
+    g.attach(p.edge_id, fid, 1, one_sided=True)
+    evidence(store, tid, fid, -2.0, step=-0.9)
+    assert g.refresh([p.edge_id]) == [] and edge(g, p.edge_id)["status"] == "proposed"
+    g.attach(p.edge_id, fid, 1)                                               # a later plan can't widen it
+    assert g.refresh([p.edge_id]) == []
+    evidence(store, tid, fid, 0.9, origin="x")
+    assert g.refresh([p.edge_id])[0]["to"] == "tested"
+
+
+def test_restore_puts_a_misjudged_link_back(store, g, tid):
+    p = link(g, tid)
+    fid = store.add_finding(tid, "narrow")
+    g.attach(p.edge_id, fid, 1)
+    evidence(store, tid, fid, -3.0, step=-0.9)
+    g.refresh()
+    assert g.archived_links()[0]["edge_id"] == p.edge_id
+    assert "Bitcoin price drives" in g.restore(p.edge_id, "claims were narrower")
+    assert g.refresh() == [] and edge(g, p.edge_id)["status"] == "proposed" and g.archived_links() == []
+    with pytest.raises(GraphError, match="not an archived"):
+        g.restore(p.edge_id, "again")
 
 
 def test_purged_topic_keeps_the_link_without_its_evidence(store, g, tid):
@@ -355,7 +424,7 @@ def test_prune_archives_merges_and_reports(store, g, tid):
     assert rep["archived_nodes"] == ["driver Hash rate"] and len(rep["merged"]) == 1
     assert edge(g, new.edge_id)["status"] == "proposed" and g.overview()["backbone_links"] == backbone
     assert UP.last_report(store)["summary"] == rep["summary"]
-    assert link(g, tid, src="hash rates").created                              # comes back when proposed again
+    assert link(g, tid, src="hash rates").text.startswith("stays archived")    # until a result supports it
 
 
 def test_step_seeds_then_waits_a_week(store, mdb, monkeypatch):
@@ -388,7 +457,7 @@ def test_round_declares_tests_and_promotes_links(store, market_db):  # noqa: F81
         def plan(self):
             p = super().plan()
             ln = dict(src_type="driver", src="Results surprises", rel="drives", dst_type="company", dst="NSE:ALPHA",
-                      direction="same", strength="medium", if_true="supports")
+                      direction="same", strength="medium", if_true="supports", if_false="contradicts")
             p["hypotheses"][0]["links"] = [ln]
             p["hypotheses"][1]["links"] = [{**ln, "src": "Low volatility", "dst": "NSE:BETA"}, {**ln, "dst": "NSE:NOPE"}]
             p["hypotheses"][2]["links"] = [{**ln, "src": "Promoter selling", "dst": "NSE:BETA", "direction": "opposite"}]
@@ -415,14 +484,19 @@ def test_round_declares_tests_and_promotes_links(store, market_db):  # noqa: F81
     from test_engine import make_topic
     t = make_topic(store, market_db)
     fake = Fake(build_market())
+    fake.narrow_links = ["H2"]                                                # the reviewer overrules the plan here
     _, r = run(store, market_db, fake, t)
     assert "graph" in fake.log
     links = {x["text"].split(" [")[0]: x["text"] for x in Graph(store).research_links()}
     assert "tested" in links["driver Results surprises drives company Alpha Industries Ltd (NSE:ALPHA)"], links
-    assert "tested" in links["driver Low volatility drives company Beta Textiles Ltd (NSE:BETA)"]
+    assert "proposed" in links["driver Low volatility drives company Beta Textiles Ltd (NSE:BETA)"]        # its narrow claim failed
     assert "proposed" in links["driver Promoter selling drives company Beta Textiles Ltd (NSE:BETA)"]      # blocked: no evidence
     assert "proposed" in links["driver Rural demand drives company Alpha Industries Ltd (NSE:ALPHA)"]
     assert len(links) == 4
+    with store.eng.connect() as c:
+        one = {r.edge_id for r in c.execute(select(S.kg_one_sided))}
+        ends = {r.edge_id: r.name for r in c.execute(select(E.c.edge_id, N.c.name).join(N, N.c.node_id == E.c.src))}
+    assert [ends[i] for i in one] == ["Low volatility"]
     assert any("NOPE" in e["detail"] for e in store.activity(t) if e["action"] == "graph_refused")
     assert not any(e["action"] == "graph_error" for e in store.activity(t))
     assert KG.topic_slice(store, store.get_topic(t))["links"]
