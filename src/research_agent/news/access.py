@@ -26,7 +26,8 @@ WN_CACHE = timedelta(minutes=45)   # only with news_store_worldnews (their writt
 TOOL = {
     "name": "news_search",
     "description": "News articles about a stock, or on a theme, from licensed news APIs (World News API: Indian "
-                   "business press and world news, with sentiment; Benzinga: ticker-tagged US market news). "
+                   "business press and world news, with sentiment; Benzinga via Alpaca: ticker-tagged US market "
+                   "news). "
                    "Give symbol + exchange for a stock (the company name is looked up), or query for a theme or "
                    "event ('RBI repo rate', 'Nvidia export curbs'). Returns dated headlines, short summaries, "
                    "sentiment (-1..1) and counts. News is UNVERIFIED reporting: use it for what happened and "
@@ -75,7 +76,7 @@ class NewsAccess:
 
     @staticmethod
     def has_provider() -> bool:
-        return P.has_key(P.WORLDNEWS) or P.has_key(P.BENZINGA)
+        return P.has_key(P.WORLDNEWS) or P.us_provider() is not None
 
     @property
     def enabled(self) -> bool:
@@ -122,11 +123,11 @@ class NewsAccess:
         link = (exchange, symbol) if symbol else None
         ttl = PAST_TTL if end < utcnow().date() - timedelta(days=1) else FRESH_TTL
         arts: list[dict] = []
-        if symbol and exchange == "US" and P.has_key(P.BENZINGA):
-            key = f"bz {symbol} {start} {end}"
-            arts += self._fetch(P.BENZINGA, key, ttl, link, caller, out,
-                                lambda: P.benzinga_news([symbol], start=start, end=end))
-            if not out["found"].get(P.BENZINGA):
+        us = P.us_provider() if symbol and exchange == "US" else None
+        if us:
+            key = f"{'al' if us == P.ALPACA else 'bz'} {symbol} {start} {end}"
+            arts += self._fetch(us, key, ttl, link, caller, out, lambda: P.us_news(us, symbol, start, end))
+            if us == P.BENZINGA and not out["found"].get(P.BENZINGA):
                 out["notes"].append("Benzinga had nothing for this stock (the current key covers Dow 30 stocks only)")
         if P.has_key(P.WORLDNEWS) and len(text) >= 3:
             country = {"NSE": "in", "US": "us"}.get(exchange or "")

@@ -261,8 +261,11 @@ is looked up) or a theme (`query`), from two APIs:
   article). Indian business press (ET, Mint, Business Standard, BusinessLine, FE) and world news,
   with full text and sentiment. Stocks are matched by company name in the headline, with the
   source country set to India or the US; themes search headline and text.
-- **Benzinga** (`BENZINGA_API_KEY`). Ticker-tagged US news. The current key is a sandbox that only
-  covers the 30 Dow stocks; other US stocks fall back to World News API.
+- **Benzinga via Alpaca** (`ALPACA_API_KEY_ID`, `ALPACA_API_SECRET_KEY`, free plan). Benzinga's
+  full ticker-tagged US feed with article text, for every US stock; counted under Alpaca on
+  Health > APIs and paced with its price calls. Without Alpaca keys, `BENZINGA_API_KEY` is used
+  (the current one is a sandbox: Dow 30 only). Alpaca doesn't allow redistributing its data, so
+  drops describe news in their own words and link to it.
 
 **World News API's terms forbid storing or caching** its data without their written permission
 (and require deleting it when you stop using the API). So by default its articles are used live,

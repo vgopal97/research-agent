@@ -58,7 +58,9 @@ def step(store: Store, now: datetime, say, name_of=None) -> dict:
     if not gs.news_store_worldnews:      # their terms: no storing; clear what a crashed round left behind
         rep["purged"] = strip_world_news(store, older_than=STRIP_AFTER, since=STRIP_SINCE)
     use_wn = gs.news_store_worldnews and P.available(P.WORLDNEWS)
-    if not (use_wn or (P.has_key(P.BENZINGA) and P.available(P.BENZINGA))):
+    us = P.us_provider()
+    us = us if us and P.available(us) else None
+    if not (use_wn or us):
         return rep
     eng = store.eng
     day = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -72,9 +74,8 @@ def step(store: Store, now: datetime, say, name_of=None) -> dict:
         name = name or (name_of(exchange, symbol) if name_of else "")
         rep["stocks"] += 1
         got = 0
-        if exchange == "US" and P.has_key(P.BENZINGA) and P.available(P.BENZINGA):
-            got += _one(store, P.BENZINGA, exchange, symbol, rep,
-                        lambda: P.benzinga_news([symbol], start=start.date(), end=now.date()))
+        if exchange == "US" and us:
+            got += _one(store, us, exchange, symbol, rep, lambda: P.us_news(us, symbol, start.date(), now.date()))
         if use_wn:
             used = N.points_since(eng, day, kind="sweep")
             why = (f"sweep allowance ({gs.news_sweep_points:.0f} points) used" if used + 1.5 > gs.news_sweep_points

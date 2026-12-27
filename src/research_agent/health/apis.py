@@ -52,9 +52,10 @@ SERVICES: dict[str, Service] = {
     "upstox": Service("Upstox (NSE live prices)", "market", ("UPSTOX_ANALYTICS_TOKEN",),
                       "Live NSE prices, and a check of our price history. The read-only token lasts one year.",
                       "live NSE prices for research"),
-    "alpaca": Service("Alpaca (US prices)", "market", ("ALPACA_API_KEY_ID", "APCA_API_KEY_ID"),
-                      "Daily US prices, splits and dividends, and live prices from the IEX exchange. When it is off or "
-                      "fails, Massive loads the daily prices.", "live US prices; daily prices move to Massive"),
+    "alpaca": Service("Alpaca (US prices, news)", "market", ("ALPACA_API_KEY_ID", "APCA_API_KEY_ID"),
+                      "Daily US prices, splits and dividends, live prices from the IEX exchange, and Benzinga's US news "
+                      "for news_search. When it is off or fails, Massive loads the daily prices.",
+                      "live US prices and US news; daily prices move to Massive"),
     "massive": Service("Massive (US prices)", "market", ("MASSIVE_API_KEY", "POLYGON_API_KEY"),
                        "US ticker list, and the backup for daily prices. Free plan: 5 calls per minute "
                        "(paced in code, MASSIVE_CALLS_PER_MIN)."),

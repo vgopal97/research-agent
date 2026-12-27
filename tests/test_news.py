@@ -33,11 +33,17 @@ def bz_item(i, title, when=None):
             "url": f"https://www.benzinga.com/n{i}", "stocks": [{"name": "MSFT"}], "channels": [{"name": "News"}]}
 
 
+def al_item(i, title):
+    return {"id": 5000 + i, "headline": title, "author": "Benzinga Insights", "summary": "Short",
+            "content": "<p>Full article</p>", "url": f"https://www.benzinga.com/a{i}", "symbols": ["ODFL"],
+            "source": "benzinga", "created_at": f"{NOW:%Y-%m-%dT%H:%M:%S}Z"}
+
+
 class Fake:
     """Both APIs, counting requests."""
 
     def __init__(self):
-        self.wn, self.bz, self.points_left = [], [], 450.0
+        self.wn, self.bz, self.al, self.points_left = [], [], [], 450.0
         self.wn_items = [wn_item(1, "HDFC Bank posts record profit"), wn_item(2, "HDFC Bank shares rise")]
         self.bz_items = [bz_item(1, "Microsoft wins cloud deal")]
 
@@ -50,6 +56,14 @@ class Fake:
             return httpx.Response(200, json={"offset": 0, "number": n, "available": 57, "news": self.wn_items},
                                   headers={"X-API-Quota-Request": f"{1 + 0.01 * n}",
                                            "X-API-Quota-Left": f"{self.points_left}"})
+        if req.url.host == "data.alpaca.markets":
+            assert req.headers["APCA-API-KEY-ID"] == "al-key" and req.url.path == "/v1beta1/news"
+            self.al.append(dict(req.url.params))
+            if "page_token" in req.url.params:
+                return httpx.Response(200, json={"news": [al_item(3, "Old Dominion beats estimates")],
+                                                 "next_page_token": None})
+            return httpx.Response(200, json={"news": [al_item(1, "Old Dominion cuts guidance"),
+                                                      al_item(2, "Old Dominion shares slide")], "next_page_token": "p2"})
         assert req.url.host == "api.benzinga.com" and req.url.params["token"] == "bz-key"
         self.bz.append(dict(req.url.params))
         return httpx.Response(200, json=self.bz_items if req.url.params["page"] == "0" else [])
@@ -282,3 +296,23 @@ def test_purge_command_deletes_saved_world_news(store, fake, tmp_path, monkeypat
     from research_agent.state import schema as S
     with store.eng.connect() as c:
         assert c.execute(select(S.news_articles.c.provider)).scalars().all() == ["benzinga"]
+
+
+def test_alpaca_replaces_the_benzinga_sandbox_for_us(store, fake, monkeypatch):
+    monkeypatch.setenv("ALPACA_API_KEY_ID", "al-key")
+    monkeypatch.setenv("ALPACA_API_SECRET_KEY", "al-secret")
+    from research_agent.adapters import alpaca
+
+    real = alpaca.apis.client
+    monkeypatch.setattr(alpaca.apis, "client", lambda svc, inner=None, **kw: real(svc, httpx.MockTransport(fake), **kw))
+    monkeypatch.setattr(alpaca.time, "sleep", lambda s: None)
+    assert P.us_provider() == P.ALPACA
+    t = topic()
+    t["stocks"].append({"exchange": "US", "symbol": "ODFL", "name": "Old Dominion Freight Line Inc"})
+    out = A.NewsAccess.for_round(store, t, None).search({"symbol": "ODFL", "exchange": "US"})
+    assert not fake.bz and len(fake.al) == 2 and fake.al[0]["include_content"] == "true"
+    assert out["found"]["alpaca"] == 3 and {a["provider"] for a in out["articles"]} >= {"alpaca"}
+    saved = N.for_stock(store.eng, "US", "ODFL", NOW - timedelta(days=1), NOW + timedelta(days=1))
+    assert {a["body"] for a in saved} == {"Full article"}
+    apis.flush()
+    assert apis.usage("alpaca", apis.day_key()) == 2
