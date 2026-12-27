@@ -98,7 +98,7 @@ class DropRun:
     booked: list[str] = field(default_factory=list)       # wake-up booking results
     view: list[dict] = field(default_factory=list)        # every claim change since the last sent drop
     market_con: object = None
-    graph_links: dict = field(default_factory=dict)       # hypothesis id -> [(graph link, stance)]
+    graph_links: dict = field(default_factory=dict)       # hypothesis id -> [(graph link, stance, one-sided)]
     links: list[dict] = field(default_factory=list)       # web pages and filings the drop cites
 
     @property
@@ -142,6 +142,7 @@ class DropRun:
         review = self.llm.json(role="reviewer", system=P.REVIEW_SYSTEM, schema=P.REVIEW_SCHEMA, effort="low",
                                prompt=f"Brief:\n{self.ctx['question']}\n\nPlan:\n{json.dumps(plan, indent=1)}",
                                max_tokens=4000)
+        reviewed = plan
         issues += [f"reviewer: {i}" for i in review.get("issues", []) if not review.get("ok")]
         if issues:
             self.checkpoint("plan revision")
@@ -149,6 +150,7 @@ class DropRun:
                                  prompt=prompt + "\n\nYour first plan:\n" + json.dumps(plan, indent=1)
                                  + "\n\nFix these issues:\n- " + "\n- ".join(issues))
             issues = self.code_check_plan(plan)
+        KG.narrow_links(plan, review.get("narrow_links") or [], reviewed)
         self.plan, self.plan_issues = plan, issues
         hyps = self.plan["hypotheses"]
         self.store.add_evidence(self.tid, self.drop_id, "plan", f"drop {self.drop_id} plan", json.dumps(plan))

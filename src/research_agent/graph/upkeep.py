@@ -6,7 +6,7 @@
   2. archives links nobody tested within the proposal window (75 days by default), and tested links
      whose evidence went stale; then ideas left with no live link
   3. merges duplicates whose names hold the same words. Merely similar names are listed for the admin
-Archived rows stay in the database and come back if research proposes them again. The backbone is
+Archived rows stay in the database; one comes back only when a new result supports it. The backbone is
 never touched. The result is the pruning report on the health dashboard (Health > Graph).
 """
 

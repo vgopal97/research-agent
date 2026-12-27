@@ -371,6 +371,14 @@ kg_edge_findings = Table(
     Column("stance", Integer, nullable=False),
 )
 
+# Claims that can only help their link: narrower than the link (one contract, one week), so the claim
+# failing says nothing about it. The plan declares this (if_false) and the plan reviewer can add to it.
+kg_one_sided = Table(
+    "kg_one_sided", metadata,
+    Column("edge_id", Integer, ForeignKey("kg_edges.edge_id", ondelete="CASCADE"), primary_key=True),
+    Column("finding_id", Integer, ForeignKey("findings.finding_id", ondelete="CASCADE"), primary_key=True),
+)
+
 # Every change to the graph. Bulk seeding writes one line per run with counts.
 kg_log = Table(
     "kg_log", metadata,

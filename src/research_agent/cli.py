@@ -117,8 +117,9 @@ def main(argv: list[str] | None = None) -> int:
     da.add_argument("--state-db", help="topic state database (default: $RA_STATE_DB or data/state.sqlite)")
 
     kg = sub.add_parser("graph", help="knowledge graph: refresh the backbone, place US companies, prune, look up")
-    kg.add_argument("action", choices=["seed", "classify", "prune", "show"])
-    kg.add_argument("arg", nargs="?", help="show: a name, or a company as EXCHANGE:SYMBOL")
+    kg.add_argument("action", choices=["seed", "classify", "prune", "show", "archived", "restore"])
+    kg.add_argument("arg", nargs="?", help="show: a name, or a company as EXCHANGE:SYMBOL; restore: a link number")
+    kg.add_argument("--why", default="judged on claims narrower than the link", help="restore: the reason, for the log")
     kg.add_argument("--limit", type=int, default=300, help="classify: how many companies to read from SEC EDGAR")
     kg.add_argument("--offline", action="store_true", help="seed: use only what the market database holds")
     kg.add_argument("--state-db", help="topic state database (default: $RA_STATE_DB or data/state.sqlite)")
@@ -527,6 +528,11 @@ def _graph(a) -> int:
             con.close()
     elif a.action == "classify":
         _print(seed.classify_us(store, limit=a.limit))
+    elif a.action == "archived":
+        for e in Graph(store).archived_links():
+            print(f"{e['edge_id']}  {e['text']}: {e['why']}")
+    elif a.action == "restore":
+        print("proposed again: " + Graph(store).restore(int(a.arg), a.why))
     elif a.action == "prune":
         _print(upkeep.prune(store))
     else:

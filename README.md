@@ -495,12 +495,16 @@ state database); `src/research_agent/graph/` is the only code that writes them.
 - **Code decides status** from the findings ledger. *Tested*: evidence that counted exists for a claim
   that tests the link. *Confirmed*: 85% or more, the claim is settled, and one supporting result was a
   strong pattern test (30+ cases, out of sample, as the worker reported it). 15% or less archives the
-  link. There is no backtest engine yet, so these links carry `basis = ledger`.
+  link. A claim narrower than its link (one contract, one week) counts only if it holds: the plan says so
+  and the plan reviewer can overrule it. An archived link can be tested again, and the planner sees why it
+  was archived, but it returns only when a result not counted before supports it and lifts it above 30%.
+  There is no backtest engine yet, so these links carry `basis = ledger`.
 - **Pruning** (weekly): confidence halves its distance to 50% every 90 days, which can take a link
   back to tested; links untested after 75 days are archived, not deleted; duplicates with the same
   words are merged. Limits (8 new links per round, 60 untested per topic, 75 days) are on Settings.
 
-`ra graph seed | classify --limit N | prune | show US:IREN` runs the same steps by hand.
+`ra graph seed | classify --limit N | prune | show US:IREN` runs the same steps by hand. `ra graph archived`
+lists archived links, and `ra graph restore LINK --why "..."` puts one back that was judged on narrower claims.
 
 ## Email
 

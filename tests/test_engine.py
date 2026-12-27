@@ -88,6 +88,7 @@ class FakeModel:
         self.compose_calls = 0
         self.seen_models: set[str] = set()
         self.wakeups: list[dict] = []
+        self.narrow_links: list[str] = []
 
     def complete(self, *, model, system, messages, tools=None, schema=None, effort=None, max_tokens=16000):
         self.n += 1
@@ -98,7 +99,7 @@ class FakeModel:
             return resp([text(json.dumps(self.plan()))])
         if sysmsg == P.REVIEW_SYSTEM:
             self.log.append("review")
-            return resp([text(json.dumps({"ok": True, "issues": []}))])
+            return resp([text(json.dumps({"ok": True, "issues": [], "narrow_links": self.narrow_links}))])
         if sysmsg == P.CRITIC_SYSTEM:
             self.log.append("critic")
             prompt = messages[0]["content"]
