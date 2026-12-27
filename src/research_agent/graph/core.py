@@ -651,6 +651,30 @@ class Graph:
         c.execute(update(E).where(E.c.edge_id == e["edge_id"]).values(
             status="archived", archived_why=f"duplicate of link {twin['edge_id']}", updated_at=now))
 
+    def one_way(self) -> int:
+        """Research links stored as "company exposed_to driver" become "driver drives company", or are
+        folded into that link if it exists too."""
+        n = 0
+        with _LOCK, self.eng.begin() as c:
+            now = utcnow()
+            for e in [dict(r) for r in c.execute(select(E).where(
+                    E.c.rel == "exposed_to", E.c.backbone.is_(False), E.c.share.is_(None), E.c.status != "archived",
+                    or_(E.c.basis.is_(None), E.c.basis == "ledger"))).mappings()]:
+                a, b = self._node(c, e["src"]), self._node(c, e["dst"])
+                if a["type"] != "company" or b["type"] not in M.IDEAS:
+                    continue
+                twin = c.execute(select(E).where(E.c.src == e["dst"], E.c.rel == "drives", E.c.dst == e["src"])).mappings().first()
+                if twin:
+                    self._fold_edge(c, e, dict(twin), now)
+                else:
+                    c.execute(update(E).where(E.c.edge_id == e["edge_id"]).values(src=e["dst"], rel="drives", dst=e["src"],
+                                                                                  updated_at=now))
+                log_change(c, "code", "link_edit", edge_id=e["edge_id"], topic_id=e["topic_id"],
+                           detail=f"{label(b)} drives {label(a)}: the same link said from the company's side"
+                                  + (f", folded into link {twin['edge_id']}" if twin else ""))
+                n += 1
+        return n
+
     def keep_apart(self, a_id: int, b_id: int, actor: str = "admin") -> None:
         """The admin says two similar names are different things; they aren't listed again."""
         with _LOCK, self.eng.begin() as c:

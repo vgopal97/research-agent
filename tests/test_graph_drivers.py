@@ -161,6 +161,13 @@ class Judge:
 
     def json(self, *, prompt, **kw):
         p, out = json.loads(prompt), []
+        if "entries" in p:                          # the second pass
+            assert all(e["quotes"] for e in p["entries"])
+            names = {"Bitcoin network hash rate": ("Bitcoin network hash rate", "opposite", True),
+                     "Electricity price": ("Power price", "opposite", True), "Weather": ("Weather", "unclear", False)}
+            return {"groups": [dict(entries=[e["n"], 99], name=names[e["driver"]][0], direction=names[e["driver"]][1],
+                                    keep=names[e["driver"]][2], if_it_rises="Costs go up.", importance=1)
+                               for e in p["entries"]]}
         for t in p["terms"]:
             self.seen.append(t["term"])
             text = " ".join(x["text"] for x in t["passages"])
@@ -172,6 +179,8 @@ class Judge:
             elif t["term"] == "electricity costs":
                 out.append({**base, "driver": "Electricity price", "affects": "costs",
                             "quote": "Higher electricity costs at Childress increase our cost of revenue"})
+            elif t["term"] == "childress":
+                out.append({**base, "driver": "Weather", "quote": "Higher electricity costs at Childress increase our cost of revenue"})
             elif t["term"] == "gpu supply":
                 out.append({**base, "driver": "GPU supply", "quote": "GPU supply is the largest risk we have ever seen"})
             else:
@@ -216,13 +225,14 @@ def test_pool_filters_terms_and_suggests_links(pooled):
     why = {x["term"]: x["why"] for x in r["rejected"]}
     assert why["sweetwater campus"] == "in only one report"
     assert why["market conditions"].startswith("not distinctive")
+    assert why.get("childress", "a passing detail: Costs go up.") == "a passing detail: Costs go up."
     assert why["gpu supply"] == "the quote isn't in the filings"
     assert "market conditions" not in llm.seen and "hash rate" not in why        # part of the longer term
     assert not any("iren" in t for t in llm.seen)
     gr = Graph(store)
     links = {x["src"]: x for x in gr.slice(store.get_topic(tid))["suggested_links"]}
-    assert set(links) == {"Bitcoin network hash rate", "Electricity price"}
-    assert links["Electricity price"]["direction"] == "opposite" and "10-" in links["Electricity price"]["why"]
+    assert set(links) == {"Bitcoin network hash rate", "Power price"}
+    assert links["Power price"]["direction"] == "opposite" and links["Power price"]["why"].startswith("If it rises: Costs go up. 10-")
     from fastapi.testclient import TestClient
     from research_agent.web.app import create_app
     c = TestClient(create_app(store, "a-long-password"))

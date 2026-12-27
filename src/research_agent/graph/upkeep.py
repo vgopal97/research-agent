@@ -40,6 +40,7 @@ def prune(store: Store, now: datetime | None = None) -> dict:
     days = store.get_settings().graph_proposal_days
     cutoff = now - timedelta(days=days)
     rep = {"at": now.isoformat(), "days": days, "archived_links": [], "archived_nodes": [], "merged": []}
+    g.one_way()
     changes = g.refresh(now=now)
     for score, dup, keep in g.duplicates():
         if score < 1.0 or dup["backbone"]:

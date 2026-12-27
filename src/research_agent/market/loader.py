@@ -326,8 +326,11 @@ def _load_series(con, df, table: str, cols: tuple[str, str, str], key: str, sour
             known_on = now
             res.rows_changed += 1
         rows.append((key, r.rate_date, float(r.rate), source, known_on))
-    if rows:
-        run_many(con, f"INSERT INTO {table} VALUES (?, ?, ?, ?, ?)", rows)
+    if rows:                                       # as one frame: row by row, years of history take minutes on the Pi
+        new = pd.DataFrame(rows, columns=["k", "d", "v", "s", "t"])
+        con.register("_new_series", new)
+        run(con, f"INSERT INTO {table} SELECT k, d, v, s, t FROM _new_series")
+        con.unregister("_new_series")
 
 
 def load_index_members(con, df: pd.DataFrame, index_name: str, exchange: str, res: LoadResult) -> None:

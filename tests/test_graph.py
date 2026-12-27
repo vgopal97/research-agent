@@ -221,6 +221,26 @@ def test_exposed_to_a_driver_is_the_same_link(g, tid):
     assert q.edge_id == p.edge_id and not q.created
 
 
+def test_links_from_before_that_rule_are_folded(store, g, tid):
+    def old_style(p):
+        with g.eng.begin() as c:
+            e = dict(c.execute(select(E).where(E.c.edge_id == p.edge_id)).mappings().one())
+            c.execute(update(E).where(E.c.edge_id == p.edge_id).values(src=e["dst"], rel="exposed_to", dst=e["src"]))
+    a, b = link(g, tid), link(g, tid, src="Hash rate")
+    old_style(a), old_style(b)
+    assert link(g, tid).edge_id == a.edge_id                                  # found, not doubled
+    with g.eng.begin() as c:
+        e = edge(g, a.edge_id)
+        twin = c.execute(E.insert().values(**{**{k: v for k, v in e.items() if k != "edge_id"}, "src": e["dst"],
+                                              "rel": "drives", "dst": e["src"]})).inserted_primary_key[0]
+    fid = store.add_finding(tid, "c")
+    g.attach(a.edge_id, fid, 1, one_sided=True)
+    evidence(store, tid, fid, 0.9)
+    assert g.one_way() == 2 and g.one_way() == 0
+    assert edge(g, a.edge_id)["status"] == "archived" and edge(g, b.edge_id)["rel"] == "drives"
+    assert [x["edge_id"] for x in g.refresh()] == [twin]                      # its evidence moved along
+
+
 def test_caps(store, g, tid):
     store.save_settings(GlobalSettings(graph_links_per_round=2, graph_open_links_per_topic=3))
     did = store.request_drop(tid)
