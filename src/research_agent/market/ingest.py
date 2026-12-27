@@ -6,7 +6,8 @@ These are the scheduled loads (no LLM). Each is safe to re-run over the same dat
 from __future__ import annotations
 
 import logging
-from datetime import date, datetime
+import os
+from datetime import date, datetime, timedelta
 
 import pandas as pd
 
@@ -104,7 +105,7 @@ def ingest_fx(con, pair: str = "USDINR") -> loader.LoadResult:
     return res
 
 
-# ---------------------------------------------------------------------------- US (Massive + EDGAR)
+# ---------------------------------------------------------------------------- US (Alpaca, Massive, EDGAR)
 
 def _us_reference(con):
     import pandas as pd
@@ -154,9 +155,12 @@ def ingest_us_equities(con, start: date, end: date, client=None) -> loader.LoadR
             if data is None:
                 log.info("no US data for %s (holiday?)", d)
                 continue
-            df = massive.parse_grouped_daily(data, d, ref)
-            loader.load_equity_eod(con, df, massive.EXCHANGE, res, massive.publish_time)
+            df = loader.drop_rows_from_other_vendors(con, massive.parse_grouped_daily(data, d, ref), massive.EXCHANGE,
+                                                     "massive")
             days += 1
+            if df.empty:
+                continue
+            loader.load_equity_eod(con, df, massive.EXCHANGE, res, massive.publish_time)
             log.info("%s: %d US securities", d, len(df))
         res.messages.append(f"{days} trading days")
         ca.load_parsed_actions(con, massive.parse_splits(client.splits(start, end)), massive.EXCHANGE,
@@ -166,6 +170,90 @@ def ingest_us_equities(con, start: date, end: date, client=None) -> loader.LoadR
         if getattr(ca_res, "ca_unknown_symbols", 0):
             ca_res.messages.append(f"{ca_res.ca_unknown_symbols} actions for tickers not in price history skipped")
         ca.derive_adjustments(con, massive.EXCHANGE, start, end, res, massive.publish_time)
+        if getattr(res, "unconfirmed_actions", 0):
+            res.messages.append(f"{res.unconfirmed_actions} listed splits not applied: no matching price gap")
+        loader.finish_load(con, ca_res)
+        loader.finish_load(con, res)
+    except Exception as e:
+        res.messages.append(f"failed: {e}")
+        loader.finish_load(con, res, status="failed")
+        loader.finish_load(con, ca_res, status="failed")
+        raise
+    res.messages.append(ca_res.summary())
+    return res
+
+
+def us_price_vendors() -> list[str]:
+    """Usable US price vendors, preferred first: Alpaca, then Massive as the backup."""
+    from research_agent.adapters import alpaca
+    from research_agent.health import apis
+
+    have = [("alpaca", alpaca.has_key()),
+            ("massive", bool(os.environ.get("MASSIVE_API_KEY") or os.environ.get("POLYGON_API_KEY")))]
+    return [v for v, ok in have if ok and not apis.blocked(v)]
+
+
+def ingest_us_prices(con, start: date, end: date) -> loader.LoadResult:
+    """US days from the preferred vendor; the next one takes over if it fails."""
+    jobs = {"alpaca": ingest_us_equities_alpaca, "massive": ingest_us_equities}
+    vendors = us_price_vendors()
+    if not vendors:
+        raise RuntimeError("no US price source: set ALPACA_API_KEY_ID and ALPACA_API_SECRET_KEY (or MASSIVE_API_KEY), "
+                           "or switch one on under Health > APIs")
+    failed = []
+    for i, v in enumerate(vendors):
+        try:
+            res = jobs[v](con, start, end)
+            res.messages += failed
+            return res
+        except Exception as e:  # noqa: BLE001 - any failure hands over to the backup
+            if i == len(vendors) - 1:
+                raise
+            log.warning("US prices from %s failed, trying %s: %s", v, vendors[i + 1], e)
+            failed.append(f"{v} failed first: {str(e)[:200]}")
+    raise AssertionError("unreachable")
+
+
+def ingest_us_equities_alpaca(con, start: date, end: date, client=None, now: datetime | None = None,
+                              window_days: int = 31) -> loader.LoadResult:
+    """Alpaca daily bars in month-sized windows, then splits and dividends, then factors.
+    Only finished days are loaded; days Massive already filled are kept as they are."""
+    from research_agent.adapters import alpaca
+    from research_agent.markets import publish_time_utc
+
+    client = client or alpaca.AlpacaClient()
+    ref = _us_reference(con)
+    start, end = max(start, alpaca.FIRST_DAY), min(end, alpaca.last_complete_day(now))
+    res = loader.start_load(con, "alpaca_daily", {"start": start, "end": end})
+    ca_res = loader.start_load(con, "alpaca_corporate_actions", {"start": start, "end": end})
+
+    def publish_time(d):
+        return publish_time_utc("US", d, hours_after_close=4)
+
+    days: set[date] = set()
+    try:
+        lo = start
+        while lo <= end:
+            hi = min(end, lo + timedelta(days=window_days - 1))
+            frames = [alpaca.parse_daily_bars(client.daily_bars(list(g["ticker"]), lo, hi, asof), g, hi)
+                      for asof, g in alpaca.listings(ref, lo, hi) if len(g)]
+            df = alpaca.one_row_per_day(frames)
+            if not df.empty:
+                days |= set(df["trade_date"])
+                df = loader.drop_rows_from_other_vendors(con, df, "US", "alpaca")
+            if not df.empty:
+                loader.load_equity_eod(con, df, "US", res, publish_time)
+            log.info("%s to %s: %d US rows", lo, hi, len(df))
+            lo = hi + timedelta(days=1)
+        res.messages.append(f"{len(days)} trading days")
+        if start <= end:
+            # A split can be listed a few days late: look back a little on every load.
+            since = start - timedelta(days=10)
+            ca.load_parsed_actions(con, alpaca.parse_corporate_actions(client.corporate_actions(since, end)), "US",
+                                   ca_res, publish_time)
+            ca.derive_adjustments(con, "US", since, end, res, publish_time)
+        if getattr(ca_res, "ca_unknown_symbols", 0):
+            ca_res.messages.append(f"{ca_res.ca_unknown_symbols} actions for tickers not in price history skipped")
         if getattr(res, "unconfirmed_actions", 0):
             res.messages.append(f"{res.unconfirmed_actions} listed splits not applied: no matching price gap")
         loader.finish_load(con, ca_res)

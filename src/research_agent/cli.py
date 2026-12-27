@@ -35,6 +35,8 @@ def main(argv: list[str] | None = None) -> int:
     ld.add_argument("job", choices=["nse-equities", "nse-indices", "nifty500", "fx", "all",
                                     "us-reference", "us-equities", "nasdaq100", "us-filings", "us-all"])
     ld.add_argument("--symbols", help="comma-separated tickers for us-filings (default: Nasdaq-100 members)")
+    ld.add_argument("--source", choices=["auto", "alpaca", "massive"], default="auto",
+                    help="us-equities: price vendor (auto: Alpaca if its keys are set, Massive as backup)")
     ld.add_argument("--active-only", action="store_true", help="us-reference: skip delisted tickers")
     ld.add_argument("--start", type=_date, default=date.today() - timedelta(days=7))
     ld.add_argument("--end", type=_date, default=date.today())
@@ -136,6 +138,15 @@ def main(argv: list[str] | None = None) -> int:
     nw.add_argument("--end", default="", help="search: YYYY-MM-DD")
     nw.add_argument("--state-db", help="topic state database (default: $RA_STATE_DB or data/state.sqlite)")
 
+    pr = sub.add_parser("prices", help="Upstox and Alpaca: test the keys, show live prices, check NSE history")
+    pr.add_argument("action", choices=["test", "live", "check"],
+                    help="test: try both sources; live: current prices; check: our NSE history against Upstox")
+    pr.add_argument("symbols", nargs="?", default="", help="comma-separated (check: default the Nifty 500)")
+    pr.add_argument("--exchange", default="NSE", choices=["NSE", "US"], help="live: which market")
+    pr.add_argument("--start", type=_date, default=date.today() - timedelta(days=365))
+    pr.add_argument("--end", type=_date, default=date.today())
+    pr.add_argument("--state-db", help="topic state database (default: $RA_STATE_DB or data/state.sqlite)")
+
     mt = sub.add_parser("metrics", help="cost, quality and cache report from traces and the state DB")
     mt.add_argument("--days", type=int, default=30)
     mt.add_argument("--state-db", help="topic state database (default: $RA_STATE_DB or data/state.sqlite)")
@@ -180,6 +191,8 @@ def main(argv: list[str] | None = None) -> int:
         return _lookup(a)
     if a.cmd == "news":
         return _news(a)
+    if a.cmd == "prices":
+        return _prices(a)
 
     try:
         if a.cmd in ("init", "load", "check"):
@@ -205,7 +218,8 @@ def main(argv: list[str] | None = None) -> int:
                     "nifty500": lambda: ingest.ingest_nifty500(con),
                     "fx": lambda: ingest.ingest_fx(con),
                     "us-reference": lambda: ingest.ingest_us_reference(con, include_delisted=not a.active_only),
-                    "us-equities": lambda: ingest.ingest_us_equities(con, a.start, a.end),
+                    "us-equities": lambda: {"auto": ingest.ingest_us_prices, "massive": ingest.ingest_us_equities,
+                                            "alpaca": ingest.ingest_us_equities_alpaca}[a.source](con, a.start, a.end),
                     "nasdaq100": lambda: ingest.ingest_nasdaq100(con),
                     "us-filings": lambda: ingest.ingest_us_filings(con, filings_symbols()),
                 }
@@ -393,6 +407,48 @@ def _news(a) -> int:
         apis.flush()
         if con is not None:
             con.close()
+
+
+def _prices(a) -> int:
+    from research_agent.health import apis
+    from research_agent.market import live
+    from research_agent.state.store import DEFAULT_STATE_DB, Store, make_engine
+
+    # Opening the store makes the calls count and the switches on Health > APIs apply.
+    Store(make_engine(a.state_db or DEFAULT_STATE_DB))
+    try:
+        if a.action == "test":
+            rows = live.test_sources()
+            for r in rows:
+                print(f"{'ok  ' if r['ok'] else 'FAIL'} {r['source']}: {r['check']}: {r['detail']}")
+            return 0 if all(r["ok"] for r in rows) else 1
+        if not Path(a.db).exists():
+            print(f"no database at {a.db}; run `ra init` and `ra load` first", file=sys.stderr)
+            return 2
+        con = db.connect_readonly(a.db)
+        try:
+            symbols = [s.strip().upper() for s in a.symbols.split(",") if s.strip()]
+            if a.action == "live":
+                _print(live.live_price(con, symbols, a.exchange))
+                return 0
+            if not symbols:
+                symbols = [r[0] for r in con.execute(
+                    """SELECT arg_max(i.value, i.last_seen) FROM index_members m JOIN security_ids i
+                       ON i.security_id = m.security_id AND i.id_type = 'NSE' WHERE m.index_name = 'Nifty 500'
+                       AND m.known_on = (SELECT max(known_on) FROM index_members WHERE index_name = 'Nifty 500')
+                       GROUP BY m.security_id ORDER BY 1""").fetchall()]
+            if not symbols:
+                raise ToolError("give symbols, or run `ra load nifty500` first")
+            out = live.check_history(con, symbols, a.start, a.end)
+            _print(out)
+            return 0 if out["checked"] and not out["problems"] else 1
+        finally:
+            con.close()
+    except (ToolError, RuntimeError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    finally:
+        apis.flush()
 
 
 def _maintain(a) -> int:

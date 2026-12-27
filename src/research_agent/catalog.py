@@ -152,7 +152,7 @@ for _e in ENTRIES:
     if _e["dataset"] in ("prices_daily", "price_adjustments", "corporate_actions", "trading_days", "index_members"):
         _e["markets"] = "NSE, US"
         if _e["dataset"] == "prices_daily":
-            _e["source"] = "NSE CM bhavcopy; US: Massive daily market summary (unadjusted, USD)"
+            _e["source"] = "NSE CM bhavcopy; US: Alpaca daily bars, Massive as backup (unadjusted, USD)"
             _e["synonyms"] += " nasdaq nyse us stocks etf qqq spy"
         if _e["dataset"] == "index_members":
             _e["description"] += " Also Nasdaq-100 membership for US."

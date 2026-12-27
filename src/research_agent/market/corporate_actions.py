@@ -112,6 +112,13 @@ def load_corporate_actions(con, df: pd.DataFrame, exchange: str, res, known_on: 
     res.ca_unknown_symbols = getattr(res, "ca_unknown_symbols", 0) + unknown
 
 
+def _group(action_type: str, factor, amount) -> str:
+    """What makes two vendors' entries for one stock and ex-date the same action."""
+    if factor is not None and not pd.isna(factor):
+        return "factor"
+    return f"{action_type} {amount:.4f}" if amount is not None and not pd.isna(amount) else action_type
+
+
 def load_parsed_actions(con, df: pd.DataFrame, exchange: str, res, publish_time) -> None:
     """Actions an adapter already classified (symbol, ex_date, record_date, purpose,
     action_type, factor, amount, optional declared). known_on: the declaration date when
@@ -122,6 +129,11 @@ def load_parsed_actions(con, df: pd.DataFrame, exchange: str, res, publish_time)
         "SELECT value, security_id, first_seen, last_seen FROM security_ids WHERE id_type = ?", [exchange]).df()
     existing = {(int(a), pd.Timestamp(b).date(), c) for a, b, c in con.execute(
         "SELECT security_id, ex_date, purpose FROM corporate_actions WHERE exchange = ?", [exchange]).fetchall()}
+    # Vendors word the same action differently. One already stored from an earlier load counts once:
+    # a second split on the same ex-date would be applied twice.
+    stored = {(int(a), pd.Timestamp(b).date(), _group(t, f, m)) for a, b, t, f, m in con.execute(
+        "SELECT security_id, ex_date, action_type, factor, amount FROM corporate_actions WHERE exchange = ? AND load_id <> ?",
+        [exchange, res.load_id]).fetchall()}
     rows, unknown = [], 0
     for r in df.itertuples(index=False):
         cands = sym[sym["value"] == r.symbol]
@@ -132,7 +144,7 @@ def load_parsed_actions(con, df: pd.DataFrame, exchange: str, res, publish_time)
         cover = cands[(cands["first_seen"] <= pd.Timestamp(r.ex_date)) & (cands["last_seen"] >= pd.Timestamp(r.ex_date) - pd.Timedelta(days=10))]
         sid = int((cover if len(cover) else cands).sort_values("last_seen").iloc[-1]["security_id"])
         key = (sid, r.ex_date, r.purpose)
-        if key in existing:
+        if key in existing or (sid, r.ex_date, _group(r.action_type, r.factor, r.amount)) in stored:
             continue
         existing.add(key)
         declared = getattr(r, "declared", None)
