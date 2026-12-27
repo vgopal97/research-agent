@@ -538,8 +538,9 @@ state database); `src/research_agent/graph/` is the only code that writes them.
   - *From filings* (`graph/pool.py`, US stocks, after each new report): a keyword pool. A term must be in two of the
     company's 10-K/10-Q/20-F reports and at least 4 times as frequent there as in annual reports from every sector;
     then a model decides whether it names an outside driver and quotes the filing, and code checks the quote.
-    Up to 3 links per run and 5 untested suggestions per stock. `graph_pool_stocks` on Settings names the stocks it
-    reads (`US:IREN` at first, `all` for every US topic stock). Rejected terms are kept with the filter that stopped them.
+    The filings are read three times: a term needs two of the readings, and a link needs all three to agree on the
+    driver and its direction. Up to 3 links per run and 5 untested suggestions per stock. `graph_pool_stocks` on
+    Settings can limit the stocks it reads (`all`, the default, is every US stock of an active topic). Rejected terms are kept with the filter that stopped them.
 - **Health > Graph** draws a map around one stock or driver: colour is direction, thickness is confidence, dashed
   lines are untested. Selecting a line shows the claims that test it and its history. It also lists the keyword pool.
 - **Pruning** (weekly): confidence halves its distance to 50% every 90 days, which can take a link
