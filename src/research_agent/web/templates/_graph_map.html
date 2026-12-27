@@ -1,0 +1,137 @@
+<style>
+.gmap { --up:#2a78d6; --down:#e34948; --flat:#8a8a84; }
+@media (prefers-color-scheme: dark) { .gmap { --up:#3987e5; --down:#e66767; --flat:#8d8c86; } }
+.gmap .bar { display:flex; gap:8px 14px; flex-wrap:wrap; align-items:center; margin-bottom:8px; }
+.gmap .bar label { margin:0; margin-left:auto; }
+.gmap .canvas { overflow-x:auto; } .gmap svg { display:block; width:100%; }
+.gmap .legend { flex-wrap:wrap; } .gmap .legend svg { display:inline-block; width:26px; height:10px; margin-right:5px; vertical-align:0; }
+.gmap .node { cursor:pointer; } .gmap .node rect { fill:var(--card); stroke:var(--line); }
+.gmap .node:hover rect, .gmap .node:focus-visible rect { stroke:var(--accent); stroke-width:2; }
+.gmap .node:focus, .gmap .link:focus { outline:none; }
+.gmap .node text { fill:var(--ink); font-size:13px; } .gmap .node .t { fill:var(--muted); font-size:11px; }
+.gmap .node.mid { cursor:default; } .gmap .node.mid rect { stroke:var(--ink); stroke-width:1.5; } .gmap .node.mid text:not(.t) { font-weight:600; }
+.gmap .link { cursor:pointer; } .gmap .link .hit { stroke:transparent; stroke-width:18; fill:none; } .gmap .link .line { fill:none; }
+.gmap .link.shut { opacity:.45; } .gmap .link .halo { fill:none; stroke:var(--chip); stroke-width:0; }
+.gmap .link:hover .halo, .gmap .link:focus-visible .halo, .gmap .link.on .halo { stroke-width:16; }
+.gmap .link .mark { fill:var(--card); } .gmap .link text { fill:var(--ink); font-size:12px; text-anchor:middle; }
+.gmap .detail { border-top:1px solid var(--line); margin-top:10px; padding-top:12px; } .gmap .detail p { margin:0 0 8px; overflow-wrap:anywhere; }
+.gmap .detail h3 { font-size:13px; margin:12px 0 4px; } .gmap .detail ul { margin:0; padding-left:18px; }
+</style>
+<div class="card gmap" id="gmap" data-at="{{ at }}">
+  <h2>Map</h2>
+  <div class="bar small">
+    <a href="#" id="gm-back" hidden>&larr; Back</a>
+    {% for s in stocks %}<a href="/health/graph?at={{ s|urlencode }}" data-go="{{ s }}">{{ s }}</a>{% endfor %}
+    <label class="check"><input type="checkbox" id="gm-arch"> Show archived links</label>
+  </div>
+  <div class="canvas" id="gm-canvas"><p class="empty">Loading the map…</p></div>
+  <div class="legend" id="gm-legend" hidden>
+    <span><svg><line x1="0" x2="26" y1="5" y2="5" stroke="var(--up)" stroke-width="3"/></svg>+ rises with it</span>
+    <span><svg><line x1="0" x2="26" y1="5" y2="5" stroke="var(--down)" stroke-width="3"/></svg>&minus; falls when it rises</span>
+    <span><svg><line x1="0" x2="26" y1="5" y2="5" stroke="var(--flat)" stroke-width="3"/></svg>no direction</span>
+    <span><svg><line x1="0" x2="26" y1="5" y2="5" stroke="var(--flat)" stroke-width="2" stroke-dasharray="5 4"/></svg>not tested yet</span>
+    <span>Thicker: more confidence</span>
+  </div>
+  <p class="muted small" style="margin:6px 0 0">Select a box to move the map there, or a line to see what is behind it.</p>
+  <div class="detail" id="gm-detail" aria-live="polite" hidden></div>
+</div>
+<script>
+(() => {
+  const root = document.getElementById("gmap"), canvas = document.getElementById("gm-canvas"), detail = document.getElementById("gm-detail");
+  const arch = document.getElementById("gm-arch"), backLink = document.getElementById("gm-back"), trail = [];
+  let at = root.dataset.at, asked = 0;
+  const svgEl = (n, a = {}, text) => { const e = document.createElementNS("http://www.w3.org/2000/svg", n);
+    for (const k in a) e.setAttribute(k, a[k]); if (text !== undefined) e.textContent = text; return e; };
+  const el = (n, text, cls) => { const e = document.createElement(n); if (text !== undefined) e.textContent = text; if (cls) e.className = cls; return e; };
+  const REL = {drives:"drives", measures:"measures", exposed_to:"exposed to", supplier_of:"supplies", competitor_of:"competes with", evidenced_by:"data from", part_of:"part of"};
+  const get = async url => { const r = await fetch(url); if (!r.ok) throw new Error("The server answered " + r.status); return r.json(); };
+  function wrap(s, n) {
+    const out = [""];
+    for (const w of s.split(" ")) { const l = out[out.length - 1]; if (l && (l + " " + w).length > n) out.push(w); else out[out.length - 1] = (l + " " + w).trim(); }
+    if (out.length > 2) out[1] = (out[1] + " " + out.slice(2).join(" ")).slice(0, n - 1).trimEnd() + "…";
+    return out.slice(0, 2).map(l => l.length > n ? l.slice(0, n - 1) + "…" : l);
+  }
+  const press = (g, fn) => { g.addEventListener("click", fn); g.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fn(); } }); };
+  function box(svg, n, x, y, w, h, mid) {
+    const g = svgEl("g", mid ? {class:"node mid"} : {class:"node", tabindex:0, role:"button", "aria-label":"Move the map to " + n.name});
+    g.append(svgEl("title", {}, n.name + (n.ticker ? " (" + n.ticker + ")" : "")), svgEl("rect", {x, y, width:w, height:h, rx:8}));
+    const lines = wrap(n.name, 25), top = y + (lines.length > 1 ? 17 : 21);
+    lines.forEach((l, i) => g.append(svgEl("text", {x:x + 10, y:top + i * 15}, l)));
+    g.append(svgEl("text", {x:x + 10, y:y + h - 7, class:"t"}, [n.type, n.ticker, n.status === "archived" ? "archived" : ""].filter(Boolean).join(" · ")));
+    if (!mid) press(g, () => go(String(n.id)));
+    svg.append(g);
+  }
+  function draw(d) {
+    canvas.replaceChildren();
+    document.getElementById("gm-legend").hidden = !!d.error;
+    if (d.error) {
+      const p = el("p", d.error[0].toUpperCase() + d.error.slice(1) + ".", "empty"); canvas.append(p);
+      (d.similar || []).forEach(s => { const a = el("a", s.name); a.href = "#"; a.style.marginRight = "14px"; a.onclick = e => { e.preventDefault(); go(String(s.id)); }; canvas.append(a); });
+      return;
+    }
+    const side = {in:d.links.filter(l => l.side === "in"), out:d.links.filter(l => l.side === "out")}, BH = 54, GAP = 16;
+    const tall = canvas.clientWidth < 700;      // phones: one column, the centre on top
+    const W = tall ? Math.max(320, canvas.clientWidth) : 1100, BW = tall ? Math.min(230, W - 130) : 214;
+    const rows = tall ? d.links.length : Math.max(side.in.length, side.out.length, 1), foot = d.more.in || d.more.out ? 22 : 0;
+    const body = tall ? (rows + 1) * (BH + GAP) : Math.max(140, rows * (BH + GAP)), H = body + foot + 4;
+    const svg = svgEl("svg", {viewBox:`0 0 ${W} ${H}`, role:"group", "aria-label":"Links of " + d.center.name});
+    const cx = tall ? 2 : (W - BW) / 2, cy = tall ? BH / 2 + 2 : body / 2, lines = svgEl("g"), marks = svgEl("g"); svg.append(lines);
+    if (tall && rows) lines.append(svgEl("path", {d:`M14 ${BH} V${2 + rows * (BH + GAP) + BH / 2}`, stroke:"var(--line)", "stroke-width":2, fill:"none"}));
+    for (const s of ["in", "out"]) {
+      const list = side[s], y0 = (body - list.length * (BH + GAP) + GAP) / 2;
+      list.forEach((l, i) => {
+        const nth = i + (s === "out" ? side.in.length : 0), y = tall ? 2 + (nth + 1) * (BH + GAP) : y0 + i * (BH + GAP), ym = y + BH / 2, bx = tall || s === "out" ? W - BW - 2 : 2;
+        const a = s === "in" ? bx + BW : cx + BW, b = s === "in" ? cx : bx, spread = (i - (list.length - 1) / 2) * Math.min(8, 40 / Math.max(1, list.length));
+        const ya = s === "in" ? ym : cy + spread, yb = s === "in" ? cy + spread : ym, m = (a + b) / 2, path = tall ? `M14 ${ym} H${bx}` : `M${a} ${ya} C${m} ${ya} ${m} ${yb} ${b} ${yb}`;
+        const color = l.direction > 0 ? "var(--up)" : l.direction < 0 ? "var(--down)" : "var(--flat)";
+        const g = svgEl("g", {class:"link" + (l.status === "archived" ? " shut" : ""), tabindex:0, role:"button", "aria-label":"Details: " + l.text, "data-id":l.id});
+        g.append(svgEl("title", {}, l.text), svgEl("path", {class:"halo", d:path}),
+          svgEl("path", {class:"line", d:path, stroke:color, "stroke-width":l.fixed ? 1.5 : l.confidence === null ? 2 : 1.5 + 5 * l.confidence, ...(l.status === "proposed" ? {"stroke-dasharray":"6 5"} : {})}),
+          svgEl("path", {class:"hit", d:path}));
+        const sign = l.direction > 0 ? "+ " : l.direction < 0 ? "\u2212 " : "", label = sign + (REL[l.rel] || l.rel) + (l.confidence === null ? "" : " " + Math.round(l.confidence * 100) + "%");
+        const mx = tall ? (14 + bx) / 2 : s === "in" ? a + (b - a) * .32 : a + (b - a) * .68, t = s === "in" ? .32 : .68, u = 1 - t;
+        const my = tall ? ym - 13 : u*u*u*ya + 3*u*u*t*ya + 3*u*t*t*yb + t*t*t*yb, w = label.length * 6.6 + 10;
+        g.append(svgEl("rect", {class:"mark", x:mx - w / 2, y:my - 9, width:w, height:18, rx:4}), svgEl("text", {x:mx, y:my + 4}, label));
+        press(g, () => show(l.id, g)); lines.append(g);
+        box(marks, l.node, bx, y, BW, BH);
+      });
+      if (d.more[s] && !(tall && s === "in" && d.more.out)) marks.append(svgEl("text", {x:s === "in" ? 2 : W - 2, y:H - 6, "text-anchor":s === "in" ? "start" : "end", fill:"var(--muted)", "font-size":12}, `and ${d.more[s].toLocaleString()} more`));
+    }
+    svg.append(marks); box(svg, d.center, cx, cy - BH / 2, BW, BH, true);
+    canvas.append(svg);
+    if (!d.links.length) canvas.append(el("p", "No links yet.", "empty"));
+  }
+  async function load() {
+    const n = ++asked; detail.hidden = true; backLink.hidden = !trail.length;
+    try { const d = await get("/health/graph/map?at=" + encodeURIComponent(at) + "&archived=" + (arch.checked ? 1 : 0)); if (n === asked) draw(d); }
+    catch (e) { if (n === asked) canvas.replaceChildren(el("p", "Could not load the map. " + e.message + ".", "empty")); }
+  }
+  function go(to) { trail.push(at); at = to; load(); }
+  async function show(id, g) {
+    canvas.querySelectorAll(".link.on").forEach(x => x.classList.remove("on")); g.classList.add("on");
+    const n = asked; let d;
+    try { d = await get("/health/graph/link/" + id); } catch (e) { detail.replaceChildren(el("p", "Could not load this link. " + e.message + ".")); detail.hidden = false; return; }
+    if (n !== asked || !g.classList.contains("on")) return;
+    const FOUND = {seed:"Fixed link from an official list", research:"Proposed by research", prices:"Found in price moves", filings:"Found in the company's filings", "data agent":"Recorded by the data agent"};
+    const p = el("p"); p.append(el("b", d.text)); detail.replaceChildren(p);
+    detail.append(el("p", (FOUND[d.origin] || d.origin) + (d.topic ? " for " + d.topic : "") + (d.archived_why ? ". Archived: " + d.archived_why : "") + ".", "muted small"));
+    if (d.note) detail.append(el("p", d.note, "small"));
+    if (d.sources.length) detail.append(el("p", "Sources: " + d.sources.join(", "), "small"));
+    if (!d.fixed) {
+      detail.append(el("h3", "Claims that test it"));
+      if (d.claims.length) { const ul = el("ul", undefined, "small"); d.claims.forEach(c => ul.append(el("li", `${c.claim} Now at ${Math.round(c.confidence * 100)}%; ${c.for ? "speaks for" : "speaks against"} the link if true` + (c.only_if_true ? ", and says nothing if false." : ".")))); detail.append(ul); }
+      else detail.append(el("p", "None yet. It waits for a research round to test it.", "small muted"));
+      detail.append(el("h3", "History"));
+      const ul = el("ul", undefined, "small"); d.history.forEach(h => ul.append(el("li", h.at + ": " + (h.what === "add" ? "added" : h.what) + (h.detail ? ". " + h.detail : ""))));
+      detail.append(d.history.length ? ul : el("p", "No changes recorded.", "small muted"));
+    }
+    detail.hidden = false; detail.scrollIntoView({block:"nearest"});
+  }
+  arch.addEventListener("change", load);
+  let wide = canvas.clientWidth >= 700;
+  addEventListener("resize", () => { if (wide !== canvas.clientWidth >= 700) { wide = !wide; load(); } });
+  backLink.addEventListener("click", e => { e.preventDefault(); if (trail.length) { at = trail.pop(); load(); } });
+  root.querySelectorAll("[data-go]").forEach(a => a.addEventListener("click", e => { e.preventDefault(); go(a.dataset.go); }));
+  load();
+})();
+</script>

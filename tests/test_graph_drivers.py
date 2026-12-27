@@ -223,6 +223,12 @@ def test_pool_filters_terms_and_suggests_links(pooled):
     links = {x["src"]: x for x in gr.slice(store.get_topic(tid))["suggested_links"]}
     assert set(links) == {"Bitcoin network hash rate", "Electricity price"}
     assert links["Electricity price"]["direction"] == "opposite" and "10-" in links["Electricity price"]["why"]
+    from fastapi.testclient import TestClient
+    from research_agent.web.app import create_app
+    c = TestClient(create_app(store, "a-long-password"))
+    c.auth = ("admin", "a-long-password")
+    page = c.get("/health/graph").text
+    assert "Keywords from filings" in page and "in only one report" in page and "reduces the bitcoin we earn" in page
     # again: nothing is fetched or added twice, and terms keep their first date
     n = edgar.docs
     again = P.build(store, con, Judge(), "IREN", topic_id=tid, client=edgar, now=NOW + timedelta(days=100))
@@ -257,3 +263,35 @@ def test_step_reads_only_the_named_stocks(pooled, monkeypatch):
     P.step(store, con, utcnow(), lambda t: Judge(), said.append)                  # no new report
     assert said == []
     assert P.allowed("IREN, us:mara") == {"US:IREN", "US:MARA"} and P.allowed("all") is None and P.allowed("") == set()
+
+
+# ---------------------------------------------------------------- the map
+
+def test_map_and_link_details(store, g, tid):  # noqa: F811
+    from fastapi.testclient import TestClient
+    from research_agent.web.app import create_app
+    from test_graph import evidence
+
+    p, shut = link(g, tid, note="<b>why</b>"), link(g, tid, src="Hash rate")
+    fid = store.add_finding(tid, "IREN follows bitcoin")
+    g.attach(p.edge_id, fid, 1, one_sided=True)
+    evidence(store, tid, fid, 0.9)
+    bad = store.add_finding(tid, "Hash rate matters")
+    g.attach(shut.edge_id, bad, 1)
+    evidence(store, tid, bad, -3.0, step=-0.9)
+    g.refresh()
+    c = TestClient(create_app(store, "a-long-password"))
+    assert c.get("/health/graph/map?at=US:IREN").status_code == 401
+    c.auth = ("admin", "a-long-password")
+    d = c.get("/health/graph/map?at=US:IREN").json()
+    assert d["center"]["ticker"] == "US:IREN" and [x["node"]["name"] for x in d["links"]] == ["Bitcoin price"]
+    assert d["links"][0]["confidence"] == 0.71 and d["links"][0]["side"] == "in" and d["links"][0]["direction"] == 1
+    assert len(c.get("/health/graph/map?at=US:IREN&archived=1").json()["links"]) == 2
+    back = c.get(f"/health/graph/map?at={d['links'][0]['node']['id']}").json()
+    assert {x["node"]["name"] for x in back["links"]} == {"IREN Limited", "Bitcoin in US dollars"}
+    assert "similar" in c.get("/health/graph/map?at=bitcoinz").json()
+    x = c.get(f"/health/graph/link/{p.edge_id}").json()
+    assert x["claims"][0]["only_if_true"] and x["claims"][0]["confidence"] == 0.71 and x["topic"] == "IREN"
+    assert [h["what"] for h in x["history"]] == ["add", "tested"] and c.get("/health/graph/link/999999").status_code == 404
+    page = c.get("/health/graph")
+    assert page.status_code == 200 and 'data-at="US:IREN"' in page.text and "&lt;b&gt;" not in page.text.split("gm-canvas")[0]

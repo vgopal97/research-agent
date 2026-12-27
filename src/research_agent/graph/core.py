@@ -682,6 +682,70 @@ class Graph:
                     out.append((round(s, 2), dup, keep))
         return sorted(out, key=lambda x: -x[0])
 
+    # ---- the map on the dashboard ----------------------------------------------------------------------
+    def around(self, ref: str, *, archived: bool = False, per_side: int = 14, now: datetime | None = None) -> dict:
+        """One node in the middle and what it is linked to: what points at it, and what it points at."""
+        now = now or utcnow()
+        with self.eng.connect() as c:
+            mid = None
+            if ref.isdigit():
+                r = c.execute(select(N).where(N.c.node_id == int(ref))).mappings().first()
+                mid = dict(r) if r else None
+            for t in () if mid else M.NODE_TYPES:
+                try:
+                    mid = mid or self._find(c, ref, t)
+                except GraphError as e:
+                    return {"error": str(e)}
+            if mid is None:
+                return {"error": f"nothing called {ref!r}", "similar": [
+                    {"id": n["node_id"], "name": label(n)} for n in self.search(ref, 8)]}
+            if mid["merged_into"]:
+                mid = self._node(c, mid["merged_into"])
+            i = mid["node_id"]
+            sides, more = [], {}
+            for side, mine in (("in", E.c.dst), ("out", E.c.src)):
+                q = select(E).where(mine == i)
+                if not archived:
+                    q = q.where(E.c.status != "archived")
+                n = c.execute(select(func.count()).select_from(q.subquery())).scalar()
+                # what research says first, then the fixed links
+                rows = c.execute(q.order_by(E.c.backbone, E.c.status == "archived", E.c.confidence.desc(), E.c.edge_id)
+                                 .limit(per_side)).mappings()
+                sides += [(side, dict(r)) for r in rows]
+                more[side] = max(0, n - per_side)
+            nodes = self._nodes(c, {x for _, e in sides for x in (e["src"], e["dst"])} | {i})
+        def node(n):
+            return {"id": n["node_id"], "name": n["name"], "type": n["type"], "ticker": (n["attrs"] or {}).get("ticker"),
+                    "status": n["status"]}
+        links = []
+        for side, e in sides:
+            conf = None if e["backbone"] or e["status"] == "proposed" else round(decayed(
+                e["confidence"], e["evidence_at"] if e["basis"] == "ledger" else None, now), 2)
+            links.append({"id": e["edge_id"], "side": side, "rel": e["rel"], "direction": e["direction"], "status": e["status"],
+                          "confidence": conf, "fixed": bool(e["backbone"]), "text": self.describe(e, nodes, now),
+                          "node": node(nodes[e["src"] if side == "in" else e["dst"]])})
+        return {"center": node(mid), "links": links, "more": more}
+
+    def link_detail(self, edge_id: int, now: datetime | None = None) -> dict | None:
+        """One link: why it is there, the claims that test it, and how its status and confidence changed."""
+        now = now or utcnow()
+        with self.eng.connect() as c:
+            e = c.execute(select(E).where(E.c.edge_id == edge_id)).mappings().first()
+            if e is None:
+                return None
+            e = dict(e)
+            nodes = self._nodes(c, (e["src"], e["dst"]))
+            one = set(c.execute(select(ONE.c.finding_id).where(ONE.c.edge_id == edge_id)).scalars())
+            claims = [{"claim": f["claim"], "topic_id": f["topic_id"], "confidence": round(prob(f["log_odds"]), 2),
+                       "for": f["stance"] > 0, "only_if_true": f["finding_id"] in one, "status": f["status"]}
+                      for f in c.execute(select(F.c.stance, S.findings).join(S.findings, S.findings.c.finding_id == F.c.finding_id)
+                                         .where(F.c.edge_id == edge_id).order_by(S.findings.c.finding_id)).mappings()]
+            log = [{"at": r["at"], "what": r["action"].removeprefix("link_").replace("_", " "), "detail": r["detail"] or ""}
+                   for r in c.execute(select(LOG).where(LOG.c.edge_id == edge_id).order_by(LOG.c.log_id)).mappings()]
+        return {"id": edge_id, "text": self.describe(e, nodes, now), "note": e["note"] or "", "origin": e["origin"],
+                "fixed": bool(e["backbone"]), "archived_why": e["archived_why"], "topic_id": e["topic_id"],
+                "sources": [s.get("ref") for s in e["sources"] or []], "claims": claims, "history": log}
+
     # ---- numbers for the dashboard -------------------------------------------------------------------
     def counts(self) -> dict:
         with self.eng.connect() as c:
