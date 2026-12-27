@@ -518,17 +518,19 @@ def create_app(store: Store, password: str, market_db: str | Path | None = None)
         raise HTTPException(400, "unknown action")
 
     @app.get("/health/graph", response_class=HTMLResponse)
-    def health_graph(request: Request, q: str = "", at: str = "", _=Depends(admin)):
+    def health_graph(request: Request, q: str = "", at: str = "", topic: int = 0, _=Depends(admin)):
         from research_agent.graph import pool, seed, upkeep
         from research_agent.graph.core import Graph
 
         g = Graph(store)
         rep = upkeep.last_report(store)
         ov = {**g.overview(), "unclassified": len(seed.unclassified_us(g)), "seeded": upkeep.last_run(g, "seed")}
-        stocks = [f"{s['exchange']}:{s['symbol']}" for t in store.list_topics() if t["status"] == "active" for s in t["stocks"]]
+        of = topic_or_404(topic) if topic else None
+        stocks = [f"{s['exchange']}:{s['symbol']}" for t in ([of] if of else store.list_topics())
+                  if of or t["status"] == "active" for s in t["stocks"]]
         found_id = g.around(q).get("center", {}).get("id") if q.strip() else None
         return render(request, "health_graph.html", at=at or found_id or next(iter(stocks), "Crude oil price"),
-                      stocks=list(dict.fromkeys(stocks))[:8], pool=pool.terms(store), g=ov, q=q, found=g.lookup(q) if q.strip() else None, rep=rep,
+                      of=of, stocks=list(dict.fromkeys(stocks))[:8], pool=pool.terms(store), g=ov, q=q, found=g.lookup(q) if q.strip() else None, rep=rep,
                       rep_at=datetime.fromisoformat(rep["at"]) if rep else None, dups=g.duplicates()[:20],
                       research=g.research_links(), log=g.changes(30),
                       titles={t["topic_id"]: t["title"] for t in store.list_topics(include_archived=True)})
@@ -572,16 +574,18 @@ def create_app(store: Store, password: str, market_db: str | Path | None = None)
 
     @app.get("/health/telemetry", response_class=HTMLResponse)
     def health_telemetry(request: Request, service: str = "", errors: int = 0, q: str = "", hours: int = 24,
-                         _=Depends(admin)):
+                         topic: int = 0, _=Depends(admin)):
         hours = hours if hours in (1, 6, 24, 168, 720) else 24
+        of = topic_or_404(topic) if topic else None
         apis.flush()
         since = utcnow() - timedelta(hours=hours)
-        stats = apis.call_stats(store.eng, since=since)
-        rows = apis.calls(store.eng, since=since, service=service, errors_only=bool(errors), q=q.strip(), limit=300)
+        stats = apis.call_stats(store.eng, since=since, topic=topic or None)
+        rows = apis.calls(store.eng, since=since, service=service, errors_only=bool(errors), q=q.strip(),
+                          topic=topic or None, limit=300)
         sel = [st for st in stats if not service or st["service"] == service]
         buckets = _hour_buckets(since, hours, sel)
-        return render(request, "health_telemetry.html", stats=stats, calls=rows, buckets=buckets,
-                      f=dict(service=service, errors=errors, q=q, hours=hours), label=apis.label,
+        return render(request, "health_telemetry.html", stats=stats, calls=rows, buckets=buckets, of=of,
+                      topics=store.list_topics(include_archived=True), f=dict(topic=topic, service=service, errors=errors, q=q, hours=hours), label=apis.label,
                       services=sorted({st["service"] for st in stats} | ({service} if service else set())))
 
     @app.get("/health/logs", response_class=HTMLResponse)

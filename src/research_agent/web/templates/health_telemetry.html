@@ -8,11 +8,14 @@
   <div class="row">
     <div><label>Service</label><select name="service"><option value="">All</option>
       {% for s in services %}<option value="{{ s }}" {{ "selected" if s == f.service }}>{{ label(s) }}</option>{% endfor %}</select></div>
+    <div><label>Topic</label><select name="topic"><option value="0">All</option>
+      {% for t in topics %}<option value="{{ t.topic_id }}" {{ "selected" if t.topic_id == f.topic }}>{{ t.title }}</option>{% endfor %}</select></div>
     <div><label>Period</label><select name="hours">{% for h, t in ((1, "Last hour"), (6, "Last 6 hours"), (24, "Last 24 hours"), (168, "Last 7 days"), (720, "Last 30 days")) %}<option value="{{ h }}" {{ "selected" if h == f.hours }}>{{ t }}</option>{% endfor %}</select></div>
     <div><label>Endpoint or error contains</label><input type="text" name="q" value="{{ f.q }}"></div>
     <div><label>&nbsp;</label><label class="check"><input type="checkbox" name="errors" value="1" {{ "checked" if f.errors }}> Failed only</label></div>
   </div>
   <p style="margin-bottom:0"><button class="btn primary">Show</button></p>
+  {% if of %}<p class="muted small" style="margin-bottom:0">Showing the model calls made for <a href="/topics/{{ of.topic_id }}">{{ of.title }}</a>. Price, filing and web requests are not recorded per topic; choose All to see them.</p>{% endif %}
 </form>
 
 <div class="card">
@@ -34,7 +37,7 @@
   {% if stats %}
   <table class="small"><tr><th>Service</th><th class="num">Requests</th><th class="num">Failed</th><th class="num">Error rate</th><th class="num">Limited (402/429)</th><th class="num">p50</th><th class="num">p95</th><th class="num">Received</th><th class="num">Tokens</th><th class="num">Model cost</th></tr>
   {% for st in stats %}<tr>
-    <td><a href="/health/telemetry?service={{ st.service|urlencode }}&hours={{ f.hours }}">{{ label(st.service) }}</a></td>
+    <td><a href="/health/telemetry?service={{ st.service|urlencode }}&hours={{ f.hours }}{% if f.topic %}&topic={{ f.topic }}{% endif %}">{{ label(st.service) }}</a></td>
     <td class="num">{{ "{:,}".format(st.requests) }}</td><td class="num">{{ st.errors }}</td>
     <td class="num {{ 'lv-text-bad' if st.errors and st.errors / st.requests > 0.1 }}">{{ "%.1f"|format(100 * st.errors / st.requests) }}%</td>
     <td class="num">{{ st.limited }}</td>

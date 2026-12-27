@@ -18,10 +18,10 @@
 .gmap .detail h3 { font-size:13px; margin:12px 0 4px; } .gmap .detail ul { margin:0; padding-left:18px; }
 </style>
 <div class="card gmap" id="gmap" data-at="{{ at }}">
-  <h2>Map</h2>
+  <h2>Map{% if of %} · <a href="/topics/{{ of.topic_id }}">{{ of.title }}</a>{% endif %}</h2>
   <div class="bar small">
     <a href="#" id="gm-back" hidden>&larr; Back</a>
-    {% for s in stocks %}<a href="/health/graph?at={{ s|urlencode }}" data-go="{{ s }}">{{ s }}</a>{% endfor %}
+    {% for s in stocks %}<a href="/health/graph?at={{ s|urlencode }}{% if of %}&topic={{ of.topic_id }}{% endif %}" data-go="{{ s }}">{{ s }}</a>{% endfor %}
     <label class="check"><input type="checkbox" id="gm-arch"> Show archived links</label>
   </div>
   <div class="canvas" id="gm-canvas"><p class="empty">Loading the map…</p></div>
@@ -44,7 +44,7 @@
     for (const k in a) e.setAttribute(k, a[k]); if (text !== undefined) e.textContent = text; return e; };
   const el = (n, text, cls) => { const e = document.createElement(n); if (text !== undefined) e.textContent = text; if (cls) e.className = cls; return e; };
   const REL = {drives:"drives", measures:"measures", exposed_to:"exposed to", supplier_of:"supplies", competitor_of:"competes with", evidenced_by:"data from", part_of:"part of"};
-  const get = async url => { const r = await fetch(url); if (!r.ok) throw new Error("The server answered " + r.status); return r.json(); };
+  const get = async url => { const r = await fetch(location.origin + url); if (!r.ok) throw new Error("The server answered " + r.status); return r.json(); };
   function wrap(s, n) {
     const out = [""];
     for (const w of s.split(" ")) { const l = out[out.length - 1]; if (l && (l + " " + w).length > n) out.push(w); else out[out.length - 1] = (l + " " + w).trim(); }

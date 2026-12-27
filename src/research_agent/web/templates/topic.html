@@ -6,6 +6,7 @@
   <div>
     <h1>{{ t.title }} <span class="badge s-{{ t.status }}">{{ "deleted" if t.status == "archived" else t.status }}</span></h1>
     <div class="muted small">{{ t.markets|join(" + ") }} · created {{ ist(t.created_at) }} · status since {{ ist(t.status_changed_at) }}{% if t.closed_reason and t.status == "closed" %} · {{ t.closed_reason }}{% endif %}</div>
+    <p class="subnav small" style="margin:6px 0 0"><a href="/health/graph?topic={{ t.topic_id }}#gmap">Graph map</a><a href="/health/telemetry?topic={{ t.topic_id }}&hours=168">Telemetry</a><a href="/health/logs?source=traces&topic={{ t.topic_id }}">Traces</a></p>
   </div>
   <div class="actions">
     {% if t.status == "active" %}
@@ -32,7 +33,7 @@
 <div class="card">
   <h2><span class="dot lv-{{ health.level }}"></span>What's holding this topic up</h2>
   {% set blockers = health.blockers %}{% include "_blockers.html" with context %}
-  <p class="small" style="margin-bottom:0"><a href="/health">Health</a> · <a href="/health/logs?source=traces&topic={{ t.topic_id }}">traces</a></p>
+  <p class="small" style="margin-bottom:0"><a href="/health">Health</a></p>
 </div>
 
 <div class="grid">
@@ -40,7 +41,7 @@
   <h2>Brief</h2>
   <p style="white-space:pre-wrap; margin-top:0">{{ t.question }}</p>
   <table class="small">
-    <tr><th>Stocks</th><td>{% for s in t.stocks %}<span class="chip" title="{{ s.name or '' }}{{ '' if s.security_id else ' (not found in market data yet)' }}">{{ s.exchange }}:{{ s.symbol }}{{ '' if s.security_id else ' ?' }}</span>{% else %}<span class="muted">none named</span>{% endfor %}</td></tr>
+    <tr><th>Stocks</th><td>{% for s in t.stocks %}<a class="chip" href="/health/graph?topic={{ t.topic_id }}&at={{ (s.exchange ~ ':' ~ s.symbol)|urlencode }}#gmap" title="{{ s.name or s.symbol }}{{ '' if s.security_id else ' (not found in market data yet)' }}: open its graph map">{{ s.exchange }}:{{ s.symbol }}{{ '' if s.security_id else ' ?' }}</a>{% else %}<span class="muted">none named</span>{% endfor %}</td></tr>
     <tr><th>Horizon</th><td>{{ t.horizon or "—" }}</td></tr>
     <tr><th>Out of scope</th><td style="white-space:pre-wrap">{{ t.out_of_scope or "—" }}</td></tr>
   </table>
