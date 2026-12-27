@@ -35,12 +35,12 @@ class RouterModel(FakeModel):
             vol = json.loads(content.split("\n", 1)[-1] if content.startswith("evidence") else content)
             pct = f"{vol['annualised_volatility'] * 100:.1f}%" if "volatile" in msg else "99.9%"
             return {"category": "answer", "reply": f"Annualised volatility was {pct}.",
-                    "evidence_ids": [int(eid[1:])], "backlog_question": "", "summary": "Asked about volatility."}
+                    "evidence_ids": [int(eid[1:])], "backlog_question": "", "interests": []}
         if "weather" in msg:
             return {"category": "out_of_scope", "reply": "That's outside this topic.", "evidence_ids": [],
-                    "backlog_question": "", "summary": "Off-topic question."}
+                    "backlog_question": "", "interests": []}
         return {"category": "gap", "reply": "", "evidence_ids": [],
-                "backlog_question": "Results-day reactions for ALPHA", "summary": "Asked about results."}
+                "backlog_question": "Results-day reactions for ALPHA", "interests": []}
 
 
 def new_llm(store, tid, did, fake):
@@ -162,8 +162,6 @@ def test_reply_routing(store, market_db, setup):
     assert bl["Results-day reactions for ALPHA"]["status"] == "open"
     assert bl["Results-day reactions for ALPHA"]["email"] == "asha@example.com"
     assert any(b["status"] == "rejected" and "weather" in b["question"] for b in bl.values())
-    sess = store.session_for(tid, bl["Results-day reactions for ALPHA"]["stakeholder_id"])
-    assert sess["summary"]
     assert store.spend()["today"] > 0                             # router spend counted
 
 
@@ -184,12 +182,12 @@ def look_up_with(store, market_db, script):
     fake = Fake()
 
     def for_topic(tid):
-        def look_up(topic, sess, question):
+        def look_up(topic, question):
             con = db.connect_readonly(market_db)
             try:
                 llm = LLM(UsageBudget(store, tid, GlobalSettings(), limit_usd=answerer.LIMIT_USD), models=FAKE_MODELS,
                           providers={"fake": fake})
-                return answerer.look_up(llm, con, store, topic, sess, question)
+                return answerer.look_up(llm, con, store, topic, question)
             finally:
                 con.close()
         return look_up
@@ -285,6 +283,117 @@ def test_open_question_gets_a_follow_up_without_a_drop(store, market_db, setup):
         held_round()
     assert got == [0] * (MAX_TRIES - 1) + [1, 0] and "last email about this question" in tr.sent[-1].get_content()
     assert next(b for b in store.backlog(tid) if b["item_id"] == iid)["status"] == "open"
+
+
+class TalkRouter(RouterModel):
+    """Keeps what the router is shown; rewrites "the second one" from the conversation, like a model would."""
+    def __init__(self, mkt):
+        super().__init__(mkt)
+        self.seen = []
+
+    def router(self, prompt):
+        talk = json.loads(prompt[prompt.index("{"):prompt.index("\n\n<stakeholder_message>")])["conversation"]
+        msg = prompt[prompt.index("<stakeholder_message>"):]
+        self.seen.append(talk)
+        q = "Who are ALPHA's clients?"
+        if "second one" in msg:
+            said = next(m["text"] for m in talk["recent_messages"] if m.get("replied_to"))
+            q = f"What does ALPHA sell to {re.search(r'2[.] (\w+)', said).group(1)}?"
+        interests = talk["interests"] + (["wants the downside first"] if "downside" in msg else [])
+        return {"category": "out_of_scope" if "weather" in msg else "gap", "reply": "Outside this topic.",
+                "evidence_ids": [], "backlog_question": q, "interests": interests}
+
+
+def _held_round(store, tid):
+    did = store.request_drop(tid, trigger="schedule", actor="scheduler")
+    store.start_drop(tid, did)
+    store.finish_drop(tid, did, status="held", summary="held")
+
+
+def test_follow_up_question_is_read_with_the_conversation(store, market_db, setup, mkt):
+    from research_agent.mail.service import follow_up
+
+    tid, tr, _ = setup
+    fake = TalkRouter(mkt)
+    state = {"reply": submit("answered", "On its filings, two are named:\n1. Foo\n2. Bar")}
+    look_up, model = look_up_with(store, market_db, lambda m: state["reply"])
+    did, sent = _done_drop(store, market_db, tid, tr, fake)
+
+    def ask(who, body, to):
+        tr.deliver(inbound(who, body, reply_to=to))
+        assert poll(store, tr, CFG, router_llm(store, fake), look_up).handled[-1]["status"] != "ignored"
+        return tr.sent[-1]
+
+    first = ask("asha@example.com", "Who are the clients? I want the downside first.", sent["asha@example.com"])
+    assert fake.seen[0]["recent_messages"] == [] and fake.seen[0]["drop"]["replied_to"]
+    assert "Admin notes" not in fake.seen[0]["drop"]["text"] and len(fake.seen[0]["drop"]["text"]) > 200
+
+    # Ben's conversation is his own: nothing of Asha's, in either step
+    ask("ben@example.com", "Who are the clients?", sent["ben@example.com"])
+    ben = fake.seen[1]
+    assert ben["recent_messages"] == [] and ben["earlier_questions"] == [] and ben["interests"] == []
+    assert "downside" not in model.prompts[-1] and "two are named" not in model.prompts[-1]
+
+    state["reply"] = submit("partial", "Bar buys power.", "How much.")
+    ask("asha@example.com", "On the second one, what do they buy?", first)     # starts with "On": not a quote
+    talk = fake.seen[2]
+    assert [m["from"] for m in talk["recent_messages"]] == ["stakeholder", "you"]
+    assert talk["recent_messages"][1]["text"] == "On its filings, two are named:\n1. Foo\n2. Bar"   # no help, no footer
+    assert talk["recent_messages"][1]["replied_to"] and not talk["drop"]["replied_to"]
+    assert talk["earlier_questions"][0]["status"] == "answered" and "2. Bar" in talk["earlier_questions"][0]["you_said"]
+    assert talk["interests"] == ["wants the downside first"]
+    assert "<question_on_its_own>\nWhat does ALPHA sell to Bar?" in model.prompts[-1]
+    assert "On the second one, what do they buy?" in model.prompts[-1] and "2. Bar" in model.prompts[-1]
+
+    # She moves on; the retry still looks up Bar, with the conversation as it stood and what she was told
+    ask("asha@example.com", "Now something else: weather", first)
+    assert next(e for e in fake.seen[3]["earlier_questions"] if "Bar" in e["question"])["still_open"] == "How much."
+    _held_round(store, tid)
+    model.prompts.clear()
+    state["reply"] = submit("answered", "Bar buys most of it.")
+    assert follow_up(store, tr, CFG, look_up) == 1
+    p = next(x for x in model.prompts if "sell to Bar?" in x)
+    assert "already_told_about_this_question" in p and "Bar buys power." in p and "something else" not in p
+    asha = store.session_for(tid, next(x["stakeholder_id"] for x in store.get_topic(tid)["stakeholders"]
+                                       if x["email"] == "asha@example.com"))
+    assert [q["told_status"] for q in store.email_questions(tid, asha["stakeholder_id"])] == [
+        "answered", "answered", "out_of_scope"]
+
+
+def test_recent_messages_are_limited_but_keep_the_one_replied_to(store, market_db, setup, mkt):
+    from research_agent.mail.memory import RECENT
+
+    tid, tr, _ = setup
+    fake = TalkRouter(mkt)
+    look_up, _ = look_up_with(store, market_db, lambda m: submit("answered", f"Answer {len(fake.seen)}."))
+    did, sent = _done_drop(store, market_db, tid, tr, fake)
+    for i in range(4):
+        tr.deliver(inbound("asha@example.com", f"Question {i}", reply_to=sent["asha@example.com"]))
+        poll(store, tr, CFG, router_llm(store, fake), look_up)
+        first = tr.sent[-1] if i == 0 else first
+    tr.deliver(inbound("asha@example.com", "And this?", reply_to=first))
+    poll(store, tr, CFG, router_llm(store, fake), look_up)
+    msgs = fake.seen[-1]["recent_messages"]
+    assert len(msgs) == RECENT and msgs[0]["text"] == "Answer 1." and msgs[0]["replied_to"]
+    assert msgs[-1]["text"] == "Answer 4." and len(fake.seen[-1]["earlier_questions"]) == 4
+
+
+def test_state_from_before_conversations_were_kept(store, market_db, setup):
+    """The Pi's database has open questions with no memory row: opening it adds the tables, and the
+    first retry fills the row in from the stored emails."""
+    from research_agent.mail.service import follow_up
+
+    look_up, model = look_up_with(store, market_db, lambda m: submit("partial", "Some of it.", "The rest."))
+    tid, tr, fake, h, item = _ask(store, market_db, setup, look_up)
+    with store.eng.begin() as c:
+        S.email_questions.drop(c)
+        S.session_interests.drop(c)
+    S.metadata.create_all(store.eng)
+    _held_round(store, tid)
+    assert follow_up(store, tr, CFG, look_up) == 0            # a second partial isn't sent
+    row = store.email_questions(tid, item["stakeholder_id"])[0]
+    assert row["question"] == item["question"] and row["memory"]["drop"]["text"]
+    assert "Why did ALPHA move on results days?" in model.prompts[-1]
 
 
 def test_failed_lookup_still_replies_and_is_retried(store, market_db, setup):
@@ -416,6 +525,9 @@ def test_parse_and_strip():
            b"On Sat, 12 Dec 2026 at 10:00, Agent <agent@gmail.com> wrote:\r\n> old text\r\n")
     m = M.parse(raw)
     assert m.body_text == "What about HDFC?\nThanks" and m.thread_ids == ["<0@y>"]
+    assert M.strip_quotes("On the second one, who?\n\nOn Sat, 12 Dec 2026 at 10:00, Agent\n<agent@gmail.com> wrote:\n> x"
+                          ) == "On the second one, who?"
+    assert M.strip_quotes("On margins:\nwhat changed?\nOn Sat, Agent wrote:\n> x") == "On margins:\nwhat changed?"
     assert m.to_addrs == ["agent+sabc@gmail.com"] and m.from_addr == "a@x.com"
     assert M.approval_command("LGTM, ship it") == ("approve", "ship it")
     assert M.approval_command("Please add Axis")[0] == "comment"

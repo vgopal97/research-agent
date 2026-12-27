@@ -28,6 +28,7 @@ from research_agent.engine.render import DISCLAIMER, strip_admin
 from research_agent.mail import messages as M
 from research_agent.mail.answerer import Answer, source_lines
 from research_agent.mail.config import MailConfig
+from research_agent.mail.memory import Question, recall
 from research_agent.mail.router import route
 from research_agent.mail.transport import Transport, TransportError
 from research_agent.state.store import StateError, Store, utcnow
@@ -37,7 +38,7 @@ log = logging.getLogger(__name__)
 MAX_PER_SENDER_HOUR = 5
 MAX_PER_THREAD_DAY = 20
 MAX_TRIES = 4            # lookups per question: one when it arrives, then one after each research round
-LookUp = Callable[[dict, dict, str], Answer]      # (topic, session, question) -> Answer
+LookUp = Callable[[dict, Question], Answer]      # (topic, question) -> Answer
 SHORT_DISCLAIMER = "Educational research for a closed group, not investment advice."
 
 
@@ -358,19 +359,23 @@ def handle(store: Store, tr: Transport, cfg: MailConfig, raw: bytes, make_llm: C
         return done("ignored", "topic is not active")
 
     topic = store.get_topic(tid)
+    memory = recall(store, tid, sess, store.mail(m.message_id))
     try:
-        out = route(make_llm(tid), store, topic, sess, m.body_text)
+        out = route(make_llm(tid), store, topic, memory, m.body_text)
     except (BudgetStop, LLMError) as e:
         return done("error", f"router: {e}")
+    store.set_session_interests(sess["session_id"], out.get("interests", []))
     # Every question within the brief is looked up, also when the router (a small model, no tools) thinks
     # the stored evidence answers it: it has stated a claim the research doubts as if it were a finding.
     if out["category"] == "gap" or (look_up and out["category"] == "answer"):
-        iid = store.add_backlog(tid, out["backlog_question"].strip() or m.body_text[:500], source="stakeholder",
-                                stakeholder_id=sh["stakeholder_id"], actor="router")
-        store.update_session_summary(sess["session_id"], out.get("summary", ""))
-        a = _attempt(look_up, topic, sess, m.body_text) if look_up else Answer("error", error="no lookup available")
+        q = Question(m.body_text, out["backlog_question"].strip() or m.body_text[:500], memory)
+        iid = store.add_backlog(tid, q.standalone, source="stakeholder", stakeholder_id=sh["stakeholder_id"],
+                                actor="router")
+        store.add_email_question(iid, sess["session_id"], m.message_id, q.standalone, memory)
+        a = _attempt(look_up, topic, q) if look_up else Answer("error", error="no lookup available")
         _reply(store, tr, cfg, m, _answer_text(store, tid, a, final=False), kind="reply", topic_id=tid,
                session=sess, tag=f"s{sess['token']}")
+        store.record_told(iid, a.text or "No reliable answer yet.", a.status, a.still_open, a.evidence_ids)
         _log_attempt(store, tid, iid, a, sent=bool(a.text))
         note = f"untraced numbers: {out['untraced']}" if out.get("untraced") else ""
         return done("answered" if a.status == "answered" else "backlogged",
@@ -379,7 +384,8 @@ def handle(store: Store, tr: Transport, cfg: MailConfig, raw: bytes, make_llm: C
         iid = store.add_backlog(tid, m.body_text[:500], source="stakeholder", stakeholder_id=sh["stakeholder_id"],
                                 actor="router")
         store.set_backlog_status(tid, [iid], "rejected", actor="router")
-    store.update_session_summary(sess["session_id"], out.get("summary", ""))
+        store.add_email_question(iid, sess["session_id"], m.message_id, m.body_text[:500], memory)
+        store.record_told(iid, out["reply"], "out_of_scope")
     text = out["reply"]
     if out["evidence_ids"]:
         text += "\n\nSources: " + ", ".join(f"E{i}" for i in out["evidence_ids"]) + " (stored research outputs)"
@@ -390,9 +396,9 @@ def handle(store: Store, tr: Transport, cfg: MailConfig, raw: bytes, make_llm: C
 
 # ---- questions the first reply couldn't settle ---------------------------------------------
 
-def _attempt(look_up: LookUp, topic: dict, sess: dict, question: str) -> Answer:
+def _attempt(look_up: LookUp, topic: dict, question: Question) -> Answer:
     try:
-        return look_up(topic, sess, question)
+        return look_up(topic, question)
     except Exception as e:  # noqa: BLE001 - the person still gets a reply, and the question stays owed
         log.exception("question lookup failed")
         return Answer("error", error=f"{e.__class__.__name__}: {e}"[:300])
@@ -448,12 +454,21 @@ def follow_up(store: Store, tr: Transport, cfg: MailConfig, look_up: Callable[[i
             if tries and not any(r > tries[-1]["at"] for r in rounds):
                 continue
             sess = store.session_for(tid, b["stakeholder_id"])
+            rows = {q["item_id"]: q for q in store.email_questions(tid, b["stakeholder_id"])}
+            row = rows.get(b["item_id"])
             asked = [m for m in store.mails(session_id=sess["session_id"], direction="in", kind="reply")
-                     if m["created_at"] <= b["created_at"] and m["raw"]]
+                     if m["raw"] and (m["message_id"] == row["message_id"] if row
+                                      else m["created_at"] <= b["created_at"])]
             if not asked:
                 continue
+            if row is None:                                  # asked before conversations were kept
+                store.add_email_question(b["item_id"], sess["session_id"], asked[-1]["message_id"], b["question"],
+                                         recall(store, tid, sess, asked[-1]))
+                row = {q["item_id"]: q for q in store.email_questions(tid, b["stakeholder_id"])}[b["item_id"]]
             inbound = M.parse(asked[-1]["raw"].encode())     # the email that raised it, to reply in its thread
-            a = _attempt(look_up(tid), store.get_topic(tid), sess, inbound.body_text)
+            told = {k: row[k] for k in ("told", "still_open", "evidence_ids")} if row["told"] else None
+            a = _attempt(look_up(tid), store.get_topic(tid),
+                         Question(inbound.body_text, row["question"], row["memory"], told))
             if a.status == "error" and not a.cost:
                 say(f"topic {tid} question #{b['item_id']}: not looked up ({a.error})")
                 continue                                     # nothing was tried: a budget or provider stop
@@ -462,6 +477,8 @@ def follow_up(store: Store, tr: Transport, cfg: MailConfig, look_up: Callable[[i
             if send:
                 _reply(store, tr, cfg, inbound, _answer_text(store, tid, a, final=final), kind="followup",
                        topic_id=tid, session=sess, tag=f"s{sess['token']}")
+                store.record_told(b["item_id"], a.text or "No reliable answer after several rounds.", a.status,
+                                  a.still_open, a.evidence_ids)
                 n += 1
             _log_attempt(store, tid, b["item_id"], a, sent=send, final=final)
             say(f"topic {tid} question #{b['item_id']}: {a.status}" + (", emailed" if send else "")
@@ -480,7 +497,7 @@ def poll(store: Store, tr: Transport, cfg: MailConfig, make_llm: Callable[[int],
     for raw in raws:
         try:
             handle(store, tr, cfg, raw, make_llm, res,
-                   (lambda t, s, q: look_up(t["topic_id"])(t, s, q)) if look_up else None)
+                   (lambda t, q: look_up(t["topic_id"])(t, q)) if look_up else None)
         except TransportError as e:  # sending the answer failed; keep going
             log.error("send failed: %s", e)
             res.add(-1, "error", str(e))

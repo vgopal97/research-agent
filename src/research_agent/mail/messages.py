@@ -107,7 +107,7 @@ AUTO_SUBJECT = re.compile(r"^\s*(auto(matic)?[ -]?reply|out of (the )?office|ooo
                           r"delivery status notification|undeliverable|mail delivery failed|returned mail)", re.I)
 NO_REPLY_SENDER = re.compile(r"(^|[.+_-])(no-?reply|do-?not-?reply|mailer-daemon|postmaster|bounce[s]?)@", re.I)
 QUOTE_HEADER = re.compile(
-    r"^(On .{0,200}wrote:|On .{0,200}$|-----\s*Original Message\s*-----|From: .+|Sent from my \w+.*|"
+    r"^(On .{0,200}wrote:|-----\s*Original Message\s*-----|From: .+|Sent from my \w+.*|"
     r"_{10,}|-- ?$)", re.I)
 
 
@@ -143,17 +143,43 @@ def _body(msg) -> str:
     return html_to_text(content) if part.get_content_type() == "text/html" else content
 
 
+def _wrapped_quote_header(lines: list[str], i: int) -> bool:
+    """A long "On <date>, <name> wrote:" that the mail program broke over up to three lines. Any other
+    line that starts with "On" is the sender's own ("On the second one, who are they?")."""
+    if not lines[i].strip().startswith("On "):
+        return False
+    for line in lines[i + 1:i + 3]:
+        line = line.strip()
+        if not line or line.startswith(("On ", ">")):
+            return False
+        if line.endswith("wrote:"):
+            return True
+    return False
+
+
 def strip_quotes(text: str) -> str:
     """Keep only what the sender wrote this time."""
     out = []
-    for line in text.replace("\r\n", "\n").split("\n"):
+    lines = text.replace("\r\n", "\n").split("\n")
+    for i, line in enumerate(lines):
         s = line.strip()
+        if _wrapped_quote_header(lines, i):
+            break
         if s.startswith(">"):
             break
         if QUOTE_HEADER.match(s):
             break
         out.append(line)
     return "\n".join(out).strip()
+
+
+def sent_text(raw: str) -> str:
+    """What we wrote in an answer we sent, without the how-to-reply help and the disclaimer."""
+    text = _body(BytesParser(policy=policy.default).parsebytes(raw.encode()))
+    text = text.replace("\r\n", "\n")
+    for end in ("\n----\nHow to reply", "\n--\n"):
+        text = text.split(end)[0]
+    return text.strip()
 
 
 def parse(raw: bytes) -> Inbound:

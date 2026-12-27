@@ -142,13 +142,38 @@ email_sessions = Table(
     Column("topic_id", Integer, ForeignKey("topics.topic_id", ondelete="CASCADE"), nullable=False),
     Column("stakeholder_id", Integer, ForeignKey("stakeholders.stakeholder_id", ondelete="CASCADE"), nullable=False),
     Column("token", String(40), nullable=False, unique=True),
-    Column("summary", Text, nullable=False, default=""),   # short rolling summary of the conversation
+    Column("summary", Text, nullable=False, default=""),   # from before email_questions; read, no longer written
     Column("created_at", DateTime, nullable=False),
     Column("updated_at", DateTime, nullable=False),
     UniqueConstraint("topic_id", "stakeholder_id"),
 )
 
-# Every mail in and out, raw kept for audit (never put into prompts). direction: in | out.
+# A stakeholder's question by email: the long-term memory of what they asked and were told. `memory`
+# is the conversation as it stood when they asked, for the retries. The backlog row holds the status.
+email_questions = Table(
+    "email_questions", metadata,
+    Column("item_id", Integer, ForeignKey("backlog.item_id", ondelete="CASCADE"), primary_key=True),
+    Column("session_id", Integer, ForeignKey("email_sessions.session_id", ondelete="CASCADE"), nullable=False),
+    Column("message_id", String(300), nullable=False),   # the email that asked it
+    Column("question", Text, nullable=False),            # rewritten so it can be read on its own
+    Column("memory", JSON, nullable=False),
+    Column("told", Text),                                # the last answer emailed to them
+    Column("told_status", String(20)),                   # answered | partial | not_found | error | out_of_scope
+    Column("still_open", Text),
+    Column("evidence_ids", JSON),
+    Column("told_at", DateTime),
+)
+
+# What a stakeholder said they care about, across their questions on the topic.
+session_interests = Table(
+    "session_interests", metadata,
+    Column("session_id", Integer, ForeignKey("email_sessions.session_id", ondelete="CASCADE"), primary_key=True),
+    Column("interests", JSON, nullable=False),           # short phrases
+    Column("updated_at", DateTime, nullable=False),
+)
+
+# Every mail in and out, raw kept for audit. Prompts only ever get the new text of a person's own
+# mails and the text we wrote to them, in their own conversation (mail/memory.py). direction: in | out.
 # kind: drop | reply | plan | ack | other. status for inbound: received | ignored | answered |
 # backlogged | out_of_scope | subscription | approval | error.
 email_messages = Table(

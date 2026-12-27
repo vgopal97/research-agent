@@ -715,10 +715,10 @@ def question_look_up(store: Store, con, models: dict, providers=None):
     from research_agent.mail import answerer
 
     def for_topic(tid: int):
-        def look_up(topic, session, question):
+        def look_up(topic, question):
             llm = LLM(UsageBudget(store, tid, store.get_settings(), limit_usd=answerer.LIMIT_USD), models=models,
                       **({"providers": providers} if providers else {}))
-            return answerer.look_up(llm, con, store, topic, session, question)
+            return answerer.look_up(llm, con, store, topic, question)
         return look_up
     return for_topic
 
