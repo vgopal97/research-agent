@@ -445,7 +445,7 @@ def test_drop_closes_only_questions_it_answers_and_sends(store, market_db, mkt):
             out = compose(prompt)
             out["backlog_answers"] = [{"item_id": iid, "answer": "x", "complete": complete, "evidence_ids": []}]
             if unsent:
-                out["summary"] = "It rose 77.7%."      # the quality check holds the drop
+                out["answer"]["text"] = "It rose 77.7%."    # the quality check holds the drop
             return out
         fake.compose = script
         did = store.request_drop(tid, trigger="schedule", actor="scheduler")

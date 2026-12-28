@@ -16,10 +16,17 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from research_agent.engine.ledger import prob
+from research_agent.engine.ledger import UNVERIFIED_KIND, prob
 
 HIGH, LOW = 0.7, 0.3
 FORCED = ("admin", "max_silence", "first_drop_deadline")
+
+
+def standing(p: float, kinds=()) -> str:
+    """How far the write-up may take a claim. One that rests on web pages alone stays open."""
+    if set(kinds) == {UNVERIFIED_KIND}:
+        return "open"
+    return "proven" if p >= HIGH else "disproved" if p <= LOW else "open"
 
 
 @dataclass
