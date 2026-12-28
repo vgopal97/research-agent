@@ -91,7 +91,7 @@ COMPOSE_SCHEMA = obj({
     "answer": obj({"text": {"type": "string", "description": "2-4 sentences that answer the research question directly, "
                                                              "as far as the evidence allows"},
                    "evidence_ids": INT_LIST}),
-    "whats_new": {**ITEM, "description": "1-3 sentences on what changed since the last drop they read; "
+    "whats_new": {**ITEM, "description": "1-2 short sentences on what changed since the last drop they read; "
                                          "empty text on the first drop"},
     "no_material_change": {"type": "boolean"},
     "figures": {"type": "array", "description": "0-6 figures that carry the argument, for a small table", "items": obj({
@@ -137,12 +137,24 @@ The article
   or that it doesn't lean, and what decides it.
 - sections carry one line of argument from that answer: 3-5 sections of 1-3 connected paragraphs, about
   600-900 words in all. Each section makes one point that the next builds on. Order them by what matters
-  most to the answer, never by hypothesis. If little changed, set no_material_change and write 1-2 sections.
+  most to the answer, never by hypothesis. If little changed, set no_material_change; the article still
+  tells the whole story, because the reader may not remember the last one, in about 500 words.
+- Open the first section with the story so far: what the company or sector is and what has happened to it.
 - Explain what a figure means for the question when you give it. Use the few figures that carry the
-  argument, in rounded form where the evidence allows it, and leave the rest out. Explain a technical term
-  in passing the first time.
+  argument and leave the rest out. Explain a technical term in passing the first time.
+- Say each thing once. In particular, name a missing piece of information in one place and don't come
+  back to it. Say what is known and what it means before what isn't known.
 - Never write about hypotheses, claims, tests, confidence, ledgers, workers, evidence IDs, filing item
-  numbers or tool names in the text. IDs go in the ID fields only. Plain, connected prose: no bullets.
+  numbers or tool names in the text. IDs go in the ID fields only.
+
+The style: a good newspaper's business page, not a legal opinion
+- Short sentences, mostly under 20 words, one idea each. Everyday words. No bullets in the text.
+- Start each paragraph with its point, then the facts behind it. Link paragraphs so they read as one story.
+- Say who does what: "IREN has to pay for the equipment before customers pay it", not "the timing of
+  collections relative to obligations is unreconciled".
+- One caveat per point, in a few words. Don't stack qualifiers, and don't list what a figure excludes
+  unless leaving it out would mislead.
+- Round for a reader: "$3.5 billion", not "USD 3,522 million". Use $ and ₹.
 
 What you may say
 - research_so_far is everything researched on this topic, including earlier drops. standing says how far
@@ -162,7 +174,7 @@ What you may say
 
 Figures
 - Every number must be copied from the evidence and cite its evidence ID in evidence_ids. Percentages may
-  be written from fractions (0.042 -> 4.2%). Don't calculate. Give the date of a figure older than the
+  be written from fractions (0.042 -> 4.2%), and millions may be rounded to billions. Don't calculate. Give the date of a figure older than the
   latest data. Use INR for NSE and USD for US figures.
 - unverified_web is what web pages say: you may report such a claim in words, marked as unverified and
   citing its ID, but never its numbers.
@@ -171,7 +183,8 @@ Figures
 
 The rest
 - whats_new covers ledger_changes: everything since the last drop sent to them, including rounds that were
-  not sent; 'before' is the confidence they last saw. Say it in words, without confidence figures.
+  not sent; 'before' is the confidence they last saw. Say only what matters to the answer, in at most two
+  short sentences, without confidence figures.
 - Answer backlog questions the material covers (complete: false when all you can say is that it isn't known
   yet); never name who asked."""
 

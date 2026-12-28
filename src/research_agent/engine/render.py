@@ -76,7 +76,7 @@ TEMPLATE = """<!DOCTYPE html>
 <h3 style="font-size:14px;margin:18px 0 6px;color:#57534e;">How the view moved</h3>
 <table style="border-collapse:collapse;width:100%;font-size:12px;color:#57534e;">
 {% for u in updates %}
-<tr><td style="padding:5px 4px 5px 0;border-bottom:1px solid #f5f5f4;vertical-align:top;">{{ u.claim }}{% if u.status == 'settled' %} (settled){% endif %}{% if u.unverified %} <span style="color:#b45309;">(unverified web)</span>{% endif %}{{ cite(u.evidence_ids) }}</td>
+<tr><td style="padding:5px 4px 5px 0;border-bottom:1px solid #f5f5f4;vertical-align:top;">{{ u.claim }}{% if u.status == 'settled' %} (settled){% endif %}{% if u.unverified %} <span style="color:#b45309;">(unverified web)</span>{% endif %}</td>
 <td style="padding:5px 0 5px 8px;border-bottom:1px solid #f5f5f4;vertical-align:top;white-space:nowrap;">{{ pct(u.before) }} → <b>{{ pct(u.after) }}</b> sure</td></tr>
 {% endfor %}
 </table>
@@ -84,7 +84,7 @@ TEMPLATE = """<!DOCTYPE html>
 
 {% if refs %}
 <h3 style="font-size:14px;margin:18px 0 6px;color:#57534e;">Sources</h3>
-<ol style="padding-left:22px;margin:0;">{% for eid, w in refs.items() %}<li style="font-size:12px;line-height:1.55;color:#57534e;">{% for l in w.links %}<a href="{{ l.url }}">{{ l.title }}</a>{% if not loop.last %}, {% endif %}{% endfor %}{{ w.text }}{% if not w.official %} (unverified){% endif %} <span style="color:#a8a29e;">E{{ eid }}</span></li>{% endfor %}</ol>
+<ol style="padding-left:22px;margin:0;">{% for w in refs.values() %}<li style="font-size:12px;line-height:1.55;color:#57534e;">{% for l in w.links %}<a href="{{ l.url }}">{{ l.title }}</a>{% if not loop.last %}, {% endif %}{% endfor %}{{ w.text }}{% if not w.official %} (unverified){% endif %} <span style="color:#a8a29e;">{% for i in w.ids %}E{{ i }}{% if not loop.last %}, {% endif %}{% endfor %}</span></li>{% endfor %}</ol>
 {% endif %}
 
 {% if data_notes %}
@@ -133,17 +133,25 @@ def render_html(run, admin: bool = True) -> str:
         return Markup(' <span style="color:#b45309;" title="number not traced to a tool output">⚠</span>') \
             if where in bad_where else ""
 
-    refs: dict[int, dict] = {}      # sources in the order the text first cites them; the list comes last
+    # Sources in the order the text first cites them. Several lookups of one filing are one source.
+    refs: dict[tuple, dict] = {}
 
     def cite(ids):
-        ids = [i for i in dict.fromkeys(ids) if i in run.sources]
-        for i in ids:
-            refs.setdefault(i, run.sources[i])
-        if not ids:
+        keys = []
+        for i in dict.fromkeys(ids):
+            src = run.sources.get(i)
+            if src is None:
+                continue
+            key = (src["text"], *(x["url"] for x in src["links"]))
+            ref = refs.setdefault(key, {**src, "ids": []})
+            if i not in ref["ids"]:
+                ref["ids"].append(i)
+            keys.append(key)
+        if not keys:
             return ""
         order = list(refs)
         return Markup(' <span style="color:#a8a29e;font-size:11px;">['
-                      + ", ".join(str(n) for n in sorted(order.index(i) + 1 for i in ids)) + "]</span>")
+                      + ", ".join(str(n) for n in sorted({order.index(k) + 1 for k in keys})) + "]</span>")
 
     worker_note = {}
     for r in run.results:

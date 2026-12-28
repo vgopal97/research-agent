@@ -90,6 +90,13 @@ def _paragraphs(out: dict):
             yield f"sections[{si}].paragraphs[{pi}]", p
 
 
+def page_title(p: dict) -> str:
+    """SEC reports are often titled by file name: "iren-20260930" -> "IREN report to 2026-09-30 (sec.gov)"."""
+    title = p.get("title") or page_name(str(p["url"]))
+    m = re.fullmatch(r"(?:sec\.gov: )?([a-z]+)-(\d{4})(\d\d)(\d\d)(?:\.html?)?", title)
+    return f"{m[1].upper()} report to {m[2]}-{m[3]}-{m[4]} (sec.gov)" if m else title
+
+
 def source_of(e: dict) -> dict:
     """What a reader sees as the source of an evidence row: its pages, or what was looked up."""
     if e["source_type"] in ("web", "filing"):
@@ -99,7 +106,7 @@ def source_of(e: dict) -> dict:
             m = re.search(r'"url": "(https?://[^"\\]+)"', e["content"])
             o = {"url": m.group(1)} if m else {}
         pages = (o.get("sources") or [])[:4] if "sources" in o else [o]
-        links = [{"url": str(p["url"]), "title": p.get("title") or page_name(str(p["url"]))} for p in pages
+        links = [{"url": str(p["url"]), "title": page_title(p)} for p in pages
                  if str(p.get("url", "")).startswith(("https://", "http://"))]
         return {"links": links, "text": "" if links else "Web page", "official": e["source_type"] == "filing"}
     name, _, rest = e["source_ref"].partition(" ")

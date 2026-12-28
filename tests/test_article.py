@@ -5,7 +5,7 @@ import re
 
 from research_agent.engine import drop as D
 from research_agent.engine import readiness as R
-from research_agent.engine.render import strip_admin
+from research_agent.engine.render import render_html, strip_admin
 from test_engine import FakeModel, make_topic, market_db, mkt, run, store  # noqa: F401
 
 
@@ -42,6 +42,20 @@ def test_sources_in_words():
          'price_stats {"end": "2026-12-23", "start": "2026-11-25", "symbol": "IREN"} (worker H1)'}
     assert D.source_of(e)["text"] == "Price history of IREN, 2026-11-25 to 2026-12-23"
     assert D.source_of({**e, "source_ref": "sql {}"})["text"] == "Query of the research database"
+
+
+def test_one_filing_read_twice_is_one_source(store, market_db, mkt):  # noqa: F811
+    filing = json.dumps({"url": "https://www.sec.gov/x/iren-20260930.htm", "title": "iren-20260930"})
+    tid = make_topic(store, market_db)
+    ids = []
+
+    def edit(out, material, n):
+        ids[:] = [store.add_evidence(tid, None, "filing", f"fetch_page {{}} {i}", filing) for i in range(2)]
+        out["sections"][0]["paragraphs"].append(para("As filed.", ids, certainty="unsettled"))
+    _, r = run(store, market_db, Writer(mkt, edit), tid)
+    r.sources |= {i: D.source_of({"source_type": "filing", "content": filing}) for i in ids}
+    html = render_html(r)
+    assert html.count("IREN report to 2026-09-30 (sec.gov)") == 1 and f"E{ids[0]}, E{ids[1]}" in html
 
 
 class Writer(FakeModel):
