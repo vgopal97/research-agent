@@ -145,7 +145,7 @@ The article
 - Say each thing once. In particular, name a missing piece of information in one place and don't come
   back to it. Say what is known and what it means before what isn't known.
 - Never write about hypotheses, claims, tests, confidence, ledgers, workers, evidence IDs, filing item
-  numbers or tool names in the text. IDs go in the ID fields only.
+  numbers, tool names or a "cutoff" in the text: give the date. IDs go in the ID fields only.
 
 The style: a good newspaper's business page, not a legal opinion
 - Short sentences, mostly under 20 words, one idea each. Everyday words. No bullets in the text.

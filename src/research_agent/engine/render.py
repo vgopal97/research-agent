@@ -162,7 +162,7 @@ def render_html(run, admin: bool = True) -> str:
     now = datetime.now(timezone.utc).astimezone(IST)
     return _tmpl.render(
         title=run.ctx.get("title", run.topic["title"]), n=run.ctx.get("drop_number", "?"),
-        when=now.strftime("%d %b %Y, %H:%M IST"), c=run.composed, updates=getattr(run, "view", None) or run.updates,
+        when=now.strftime("%d %b %Y, %H:%M IST"), c=run.composed, updates=[u for u in getattr(run, "view", None) or run.updates if f"{u['before']:.0%}" != f"{u['after']:.0%}"],
         why=run.decision.why if getattr(run, "decision", None) else "", booked=getattr(run, "booked", []), refs=refs,
         questions={q["item_id"]: q["question"] for q in run.ctx.get("backlog", [])},
         data_as_of=run.ctx.get("data_as_of", {}), data_notes=run.ctx.get("data_notes", []), unverified=run.unverified, gates=run.gates,
