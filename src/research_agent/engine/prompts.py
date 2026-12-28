@@ -87,10 +87,36 @@ CRITIC_SCHEMA = obj({"objections": {"type": "array", "items": obj({
 ITEM = obj({"text": S, "evidence_ids": INT_LIST})
 
 COMPOSE_SCHEMA = obj({
-    "headline": {"type": "string", "description": "One line"},
-    "summary": {"type": "string", "description": "3-5 sentences on what changed in the view"},
+    "headline": {"type": "string", "description": "An article headline that says the main finding in plain words"},
+    "answer": obj({"text": {"type": "string", "description": "2-4 sentences that answer the research question directly, "
+                                                             "as far as the evidence allows"},
+                   "evidence_ids": INT_LIST}),
+    "whats_new": {**ITEM, "description": "1-3 sentences on what changed since the last drop they read; "
+                                         "empty text on the first drop"},
     "no_material_change": {"type": "boolean"},
-    "sections": {"type": "array", "items": obj({"title": S, "items": {"type": "array", "items": ITEM}})},
+    "figures": {"type": "array", "description": "0-6 figures that carry the argument, for a small table", "items": obj({
+        "label": {"type": "string", "description": "What it measures and the period, in a few words"},
+        "value": S,
+        "compared_with": {"type": "string", "description": "The figure that gives it meaning (a year earlier, the "
+                                                           "index), with what it is; or empty"},
+        "evidence_ids": INT_LIST})},
+    "sections": {"type": "array", "items": obj({
+        "heading": {"type": "string", "description": "Says the section's point, not its category"},
+        "paragraphs": {"type": "array", "items": obj({
+            "text": S,
+            "evidence_ids": INT_LIST,
+            "finding_ids": {**INT_LIST, "description": "research_so_far claims whose truth this paragraph relies on; "
+                                                       "empty if it only reports facts from the evidence"},
+            "certainty": {"type": "string", "enum": ["established", "unsettled"],
+                          "description": "unsettled: the text itself says that this is open, a risk or a judgement"},
+        })}})},
+    "cases": {"type": "array", "description": "Bull, base and bear cases, only if the question asks for scenarios; "
+                                              "else empty", "items": obj({
+        "name": S, "text": S, "evidence_ids": INT_LIST,
+        "odds_in_10": {"type": "integer", "description": "Your rough judgement, 1-9; all cases add up to 10. "
+                                                         "0 for every case if you have no basis for odds"}})},
+    "would_change_this": {"type": "array", "items": {**ITEM, "description": "An observable event or figure that would "
+                                                                            "change the answer"}},
     "backlog_answers": {"type": "array", "items": obj({"item_id": {"type": "integer"}, "answer": S,
                                                        "complete": {"type": "boolean", "description":
                                                                     "true only if this answers the question"},
@@ -101,6 +127,53 @@ COMPOSE_SCHEMA = obj({
     "next_steps": {"type": "array", "items": S},
     "weak_spots": {"type": "array", "items": S},
 })
+
+COMPOSE_RULES = """Rules:
+Write an article, not a report on your tests. The reader is an interested investor who has not seen the
+plan, the claims or the ledger, and wants the research question in the brief answered.
+
+The article
+- answer replies to the question itself first. If the evidence can't settle it, say which way it leans,
+  or that it doesn't lean, and what decides it.
+- sections carry one line of argument from that answer: 3-5 sections of 1-3 connected paragraphs, about
+  600-900 words in all. Each section makes one point that the next builds on. Order them by what matters
+  most to the answer, never by hypothesis. If little changed, set no_material_change and write 1-2 sections.
+- Explain what a figure means for the question when you give it. Use the few figures that carry the
+  argument, in rounded form where the evidence allows it, and leave the rest out. Explain a technical term
+  in passing the first time.
+- Never write about hypotheses, claims, tests, confidence, ledgers, workers, evidence IDs, filing item
+  numbers or tool names in the text. IDs go in the ID fields only. Plain, connected prose: no bullets.
+
+What you may say
+- research_so_far is everything researched on this topic, including earlier drops. standing says how far
+  each claim may be taken. proven: state it as a finding, with the data that proved it. disproved: the
+  claim failed; say what the evidence shows instead, and no more than that. open: not known either way.
+  An open claim may appear only as an open question or a risk, in words that say so.
+- A fact in the evidence (a reported revenue, a price move, a contract) can be stated even when the claim
+  it was collected for is open. State the fact, not the claim.
+- Build on the proven and disproved claims first, then on facts. If nothing is proven yet, say early and
+  plainly that this is an early read, and still say what the facts show.
+- One paragraph is either established or unsettled, never both. established needs evidence and can't rely
+  on an open claim. Give one section to what isn't known and why it matters.
+- Where a critic objection or a gap limits a point, the paragraph that makes the point says so. Also answer
+  every critic objection in objection_answers and list what is thin or untested in weak_spots: only the
+  admin sees those two.
+- plan_notes is your own reasoning when you planned the round. It can shape the argument. It is not evidence.
+
+Figures
+- Every number must be copied from the evidence and cite its evidence ID in evidence_ids. Percentages may
+  be written from fractions (0.042 -> 4.2%). Don't calculate. Give the date of a figure older than the
+  latest data. Use INR for NSE and USD for US figures.
+- unverified_web is what web pages say: you may report such a claim in words, marked as unverified and
+  citing its ID, but never its numbers.
+- cases: odds_in_10 is the one place for a judgement that isn't in the evidence, and code labels it as
+  such. Never write probabilities or percentages of your own in any text.
+
+The rest
+- whats_new covers ledger_changes: everything since the last drop sent to them, including rounds that were
+  not sent; 'before' is the confidence they last saw. Say it in words, without confidence figures.
+- Answer backlog questions the material covers (complete: false when all you can say is that it isn't known
+  yet); never name who asked."""
 
 assert set(BUCKETS)  # schema enums for workers live in worker.py
 

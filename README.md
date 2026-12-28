@@ -185,8 +185,8 @@ After each round code decides (`engine/readiness.py`): send if a claim moved
 or 30%-, or a stakeholder question was covered; never within `min_days_between_drops` of the
 last drop (a wake-up is booked for when the gap ends); a short "nothing changed yet" drop after
 `max_silent_days`; the first drop once every hypothesis is tested, or after
-`first_drop_max_days`. Untraced numbers or an unanswered major critic objection hold a drop
-back too, unless the admin asked or a limit forces it. Run drop now always sends.
+`first_drop_max_days`. Untraced numbers, an unanswered major critic objection or an open claim
+stated as fact hold a drop back too, unless the admin asked or a limit forces it. Run drop now always sends.
 
 ## Research drops
 
@@ -213,8 +213,17 @@ dashboard. A drop runs the design doc's six steps:
 5. **Critic** (small model) argues against the biggest moves; **verifier** (code) checks every
    number in the write-up against the tool outputs. The lead gets one chance to fix untraced
    numbers; any left are marked ⚠.
-6. **Compose** (lead, JSON) and a template renders HTML. Admin notes at the bottom list the
-   quality gates, plan, cost and tokens (they will be stripped from stakeholder emails).
+6. **Compose** (lead, JSON) and a template renders HTML. The drop is an article that answers the
+   topic's question: the answer first, a small table of key figures, then a few linked sections.
+   The writer gets every claim of the topic, not only this round's, marked by code as proven (70%+),
+   disproved (30%-) or open; a claim that rests on web pages alone stays open. Open claims may
+   only appear as open questions or risks: each paragraph says what it relies on, and code sends
+   the draft back once, then holds the drop, if an "established" paragraph leans on an open claim
+   or cites no database result or filing. If the question asks for bull, base and bear cases, their
+   odds ("3 in 10") are a separate field labelled as judgement; percentages in the text still have
+   to trace to evidence. The confidence table and numbered sources come after the article. Admin
+   notes at the bottom list the critic's objections, weak spots, quality gates, plan, cost and
+   tokens (they are stripped from stakeholder emails).
 
 Hard limits are enforced in code before every model call: topic still active (`can_run`),
 drop tokens, drop time, topic monthly budget, global daily budget, and per worker turns, tool

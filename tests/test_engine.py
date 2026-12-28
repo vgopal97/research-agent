@@ -169,10 +169,14 @@ class FakeModel:
         wrong = "" if self.compose_calls > 1 else " It also rose 12.34% on one day."
         objs = ev["critic_objections"]
         return {
-            "headline": "ALPHA still ahead", "summary": f"ALPHA returned {pct} over the window.", "no_material_change": False,
-            "sections": [{"title": "Prices", "items": [
+            "headline": "ALPHA still ahead", "no_material_change": False,
+            "answer": {"text": f"ALPHA returned {pct} over the window.", "evidence_ids": []},
+            "whats_new": {"text": "", "evidence_ids": []}, "cases": [], "would_change_this": [],
+            "figures": [{"label": "ALPHA return", "value": pct, "compared_with": "",
+                         "evidence_ids": [alpha["evidence_id"]]}],
+            "sections": [{"heading": "ALPHA leads", "paragraphs": [
                 {"text": f"ALPHA moved {pct} from 2025-01-02 to 2025-06-30 (E{alpha['evidence_id']}).{wrong}",
-                 "evidence_ids": [alpha["evidence_id"]]}]}],
+                 "evidence_ids": [alpha["evidence_id"]], "finding_ids": [], "certainty": "established"}]}],
             "backlog_answers": [{"item_id": 1, "answer": "See the volatility figures.", "evidence_ids": []}],
             "objection_answers": [{"finding_id": o["finding_id"], "objection": o["objection"],
                                    "answer": "Next drop tests two more windows.", "evidence_ids": []} for o in objs],

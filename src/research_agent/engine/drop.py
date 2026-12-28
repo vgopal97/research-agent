@@ -6,7 +6,8 @@
      the lead books its own wake-ups (schedule_wakeup; code validates and resolves them)
   -- held rounds stop here: findings stay in the ledger, nothing is emailed --
   5 critic (small model) + verifier (code)
-  6 compose (lead, JSON) -> HTML template, covering every change since the last sent drop
+  6 compose (lead, JSON) -> HTML template: an article that answers the research question from
+    everything proven so far, plus what changed since the last sent drop
 
 Everything is written through state.store.Store. can_run(topic_id) and the budgets are
 checked before every step and every LLM call (inside LLM.create). A pause, close or budget
@@ -45,6 +46,9 @@ log = logging.getLogger(__name__)
 EVIDENCE_CHARS_FOR_LEAD = 1500
 DOCUMENT_CHARS_FOR_LEAD = 3000       # filings and web pages: the passages that hold the finding's figures
 AGENT_ANGLE_SHARE = 0.2
+OLDER_EVIDENCE = 40                  # evidence rows from earlier drops the writer gets, proven claims first
+HOLD_GATES = ("every number traced to a tool output", "critic objections answered",
+              "nothing open is stated as established")
 PARK_DAYS = 30                       # a hypothesis waits this long for its data
 
 
@@ -66,6 +70,49 @@ def excerpt(content: str, said: str) -> str:
         if len(out) >= DOCUMENT_CHARS_FOR_LEAD:
             break
     return out[:DOCUMENT_CHARS_FOR_LEAD]
+
+
+ID_REFS = re.compile(r"\s*[\[(](?:[EFH]\d+(?:\s*(?:,|;|and)\s*)?)+[\])]")
+
+
+def without_ids(o):
+    """The model's JSON without "(E12, F3)" in its texts: the reader gets numbered sources instead."""
+    if isinstance(o, dict):
+        return {k: without_ids(v) for k, v in o.items()}
+    if isinstance(o, list):
+        return [without_ids(v) for v in o]
+    return ID_REFS.sub("", o) if isinstance(o, str) else o
+
+
+def _paragraphs(out: dict):
+    for si, s in enumerate(out["sections"]):
+        for pi, p in enumerate(s["paragraphs"]):
+            yield f"sections[{si}].paragraphs[{pi}]", p
+
+
+def source_of(e: dict) -> dict:
+    """What a reader sees as the source of an evidence row: its pages, or what was looked up."""
+    if e["source_type"] in ("web", "filing"):
+        try:
+            o = json.loads(e["content"])
+        except ValueError:                 # cut at the size cap
+            m = re.search(r'"url": "(https?://[^"\\]+)"', e["content"])
+            o = {"url": m.group(1)} if m else {}
+        pages = (o.get("sources") or [])[:4] if "sources" in o else [o]
+        links = [{"url": str(p["url"]), "title": p.get("title") or page_name(str(p["url"]))} for p in pages
+                 if str(p.get("url", "")).startswith(("https://", "http://"))]
+        return {"links": links, "text": "" if links else "Web page", "official": e["source_type"] == "filing"}
+    name, _, rest = e["source_ref"].partition(" ")
+    try:
+        a = json.JSONDecoder().raw_decode(rest)[0]
+    except ValueError:
+        a = {}
+    who = str(a.get("symbol") or ", ".join(map(str, a.get("symbols") or [])))
+    span = f", {a['start']} to {a['end']}" if a.get("start") and a.get("end") else ""
+    text = {"price_stats": f"Price history of {who}{span}", "event_study": f"Price moves of {who} around events",
+            "filings": f"List of SEC filings by {who}{span}", "live_price": f"Latest price of {who}",
+            "sql": "Query of the research database"}.get(name, "Research database")
+    return {"links": [], "text": text, "official": True}
 
 
 def page_name(url: str) -> str:
@@ -99,7 +146,8 @@ class DropRun:
     view: list[dict] = field(default_factory=list)        # every claim change since the last sent drop
     market_con: object = None
     graph_links: dict = field(default_factory=dict)       # hypothesis id -> [(graph link, stance, one-sided)]
-    links: list[dict] = field(default_factory=list)       # web pages and filings the drop cites
+    sources: dict[int, dict] = field(default_factory=dict)  # evidence id -> what the reader sees as its source
+    overstated: list[dict] = field(default_factory=list)  # paragraphs firmer than the claims behind them
 
     @property
     def tid(self) -> int:
@@ -498,11 +546,36 @@ class DropRun:
         return [self.drop_id] + [d["drop_id"] for d in self.store.drops(self.tid) if d["status"] == "held"
                                  and d["finished_at"] and (last is None or d["finished_at"] > last)]
 
+    def research_so_far(self) -> list[dict]:
+        """Every claim of the topic with how far it may be taken, and the results that say so."""
+        history = self.store.ledger_history(self.tid)
+        out = []
+        for f in self.store.findings(self.tid):
+            if f["status"] == "dropped":
+                continue
+            past = [h for h in history if h.get("finding_id") == f["finding_id"] and h.get("result") != "blocked"]
+            counted = [h for h in past if h.get("counted")]
+            results = [h for h in past if h in counted[-1:] or h in past[-1:]]       # what moved it, and the latest
+            kinds = {k for h in past for k in h.get("kinds", [])}
+            p = L.prob(f["log_odds"])
+            out.append({"finding_id": f["finding_id"], "claim": f["claim"], "confidence": round(p, 2),
+                        "standing": R.standing(p, kinds),
+                        "results": [{"on": str(h["at"])[:10], "result": h.get("result"), "summary": h.get("summary"),
+                                     "evidence_ids": h.get("cited") or []} for h in results]})
+        order = {"proven": 0, "disproved": 1, "open": 2}
+        return sorted(out, key=lambda x: order[x["standing"]])
+
     def compose(self) -> None:
         drop_ev = [e for did in self.round_ids_since_sent() for e in self.store.evidence(self.tid, drop_id=did)]
+        so_far = self.research_so_far()
+        new_ids = {e["evidence_id"] for e in drop_ev}
+        older = list(dict.fromkeys(i for c in so_far for r in c["results"] for i in r["evidence_ids"]
+                                   if i not in new_ids))[:OLDER_EVIDENCE]
+        old_ev = [e for e in (self.store.evidence(self.tid, ids=older) if older else [])
+                  if e["source_type"] in ("tool", "filing")]
         # Numbers may come from tool results and official documents; web pages are shown to the lead
         # for context only, so a number found nowhere else fails the verifier.
-        tool_ev = {e["evidence_id"]: e["content"] for e in drop_ev if e["source_type"] in ("tool", "filing")}
+        tool_ev = {e["evidence_id"]: e["content"] for e in old_ev + drop_ev if e["source_type"] in ("tool", "filing")}
         web_ev = {e["evidence_id"]: e["content"] for e in drop_ev if e["source_type"] == "web"}
         view = self.view or self.updates
         for u in view:
@@ -510,16 +583,21 @@ class DropRun:
                 f = next((x for x in self.store.findings(self.tid) if x["finding_id"] == u["finding_id"]), None)
                 u["evidence_ids"] = [i for i in (f or {}).get("evidence_ids") or [] if i in tool_ev or i in web_ev][-5:]
         cited = {i for u in view for i in u["evidence_ids"]} | {
-            m["evidence_id"] for m in self.ctx["recent_moves"] if m.get("evidence_id")}
-        said = {i: " ".join(u["summary"] for u in view if i in u["evidence_ids"]) for i in cited}
+            m["evidence_id"] for m in self.ctx["recent_moves"] if m.get("evidence_id")} | {
+            i for c in so_far for r in c["results"] for i in r["evidence_ids"]}
+        said = {i: " ".join([u["summary"] for u in view if i in u["evidence_ids"]]
+                            + [r["summary"] or "" for c in so_far for r in c["results"] if i in r["evidence_ids"]])
+                for i in cited}
         payload = {
             "brief": {k: self.ctx[k] for k in ("title", "question", "horizon", "markets", "stocks", "data_as_of",
                                                 "last_drop", "drop_number")},
+            "research_so_far": so_far,
             "recent_moves": self.ctx["recent_moves"],
             "ledger_changes": [{k: (round(v, 3) if isinstance(v, float) else v) for k, v in u.items()
                                 if k in ("finding_id", "claim", "before", "after", "status", "result", "summary",
                                          "strength", "evidence_ids", "capped", "unverified")} for u in view],
             "why_now": self.decision.why if self.decision else "",
+            "plan_notes": self.plan.get("notes", ""),
             "not_tested": [{"hypothesis_id": r.hypothesis_id, "why": r.stopped or (r.finding or {}).get("blocked_reason")}
                            for r in self.results if r.finding is None or r.finding["result"] == "blocked"],
             "critic_objections": self.objections,
@@ -528,34 +606,63 @@ class DropRun:
             "unverified_web": {f"E{i}": excerpt(web_ev[i], said.get(i, "")) for i in sorted(cited) if i in web_ev},
         }
         prompt = (f"Write drop {self.ctx['drop_number']} for the stakeholders from this material (JSON):\n"
-                  f"{json.dumps(payload, indent=1, default=str)}\n\n"
-                  "Rules: every number must be copied from the evidence and cite its evidence ID in "
-                  "evidence_ids. Percentages may be written from fractions (0.042 -> 4.2%). Don't restate "
-                  "the ledger table (code renders it); explain what moved the view and why. Answer each "
-                  "critic objection. Answer backlog questions the material covers (complete: false when "
-                  "all you can say is that it isn't known yet); never name who asked. "
-                  "ledger_changes cover everything since the last drop sent to them, including rounds that "
-                  "were not sent; 'before' is the confidence they last saw. "
-                  "If little changed, set no_material_change and keep it short. Use INR for NSE and USD "
-                  "for US figures. unverified_web is what web pages say: you may report such a claim in "
-                  "words, marked as unverified and citing its ID, but never its numbers. weak_spots lists what is thin or untested.")
-        out = self.llm.json(role="compose", system=P.LEAD_SYSTEM, prompt=prompt, schema=P.COMPOSE_SCHEMA,
-                            effort="high", max_tokens=16000)
-        bad = self.verify(out, tool_ev)
-        if bad:
+                  f"{json.dumps(payload, indent=1, default=str)}\n\n{P.COMPOSE_RULES}")
+        is_open = {c["finding_id"] for c in so_far if c["standing"] == "open"}
+        # A number the text doesn't source must come from this drop's own evidence, not an old one's.
+        unsourced = [tool_ev[i] for i in tool_ev if i in new_ids]
+
+        def write(p: str) -> tuple[dict, list[dict], list[dict]]:
+            out = without_ids(self.llm.json(role="compose", system=P.LEAD_SYSTEM, prompt=p, schema=P.COMPOSE_SCHEMA,
+                                            effort="high", max_tokens=16000))
+            return out, self.verify(out, tool_ev, unsourced), self.check_certainty(out, is_open, set(tool_ev))
+
+        out, bad, firm = write(prompt)
+        odds = self.odds_problem(out)
+        if bad or firm or odds:
             self.checkpoint("compose revision")
-            fix = "\n".join(f"- {b['where']}: {b['text']!r}" for b in bad[:40])
-            out = self.llm.json(role="compose", system=P.LEAD_SYSTEM, schema=P.COMPOSE_SCHEMA, effort="high",
-                                prompt=prompt + "\n\nYour draft:\n" + json.dumps(out) + "\n\nThe verifier could not "
-                                "trace these numbers to any tool output (numbers from unverified_web don't count). "
-                                "Correct them from the evidence or remove "
-                                "them, and return the full JSON again:\n" + fix)
-            bad = self.verify(out, tool_ev)
-        self.composed, self.unverified = out, bad
+            fix = []
+            if bad:
+                fix.append("The verifier could not trace these numbers to any tool output (numbers from "
+                           "unverified_web don't count). Correct them from the evidence or remove them:\n"
+                           + "\n".join(f"- {b['where']}: {b['text']!r}" for b in bad[:40]))
+            if firm:
+                fix.append("These paragraphs are marked established but aren't. Reword them as open and mark them "
+                           "unsettled, or keep only what the evidence shows:\n"
+                           + "\n".join(f"- {b['where']}: {b['text']}" for b in firm))
+            if odds:
+                fix.append(odds)
+            out, bad, firm = write(prompt + "\n\nYour draft:\n" + json.dumps(out) + "\n\n" + "\n\n".join(fix)
+                                   + "\n\nReturn the full JSON again.")
+            if self.odds_problem(out):                   # no odds rather than wrong ones
+                out["cases"] = [{**c, "odds_in_10": 0} for c in out["cases"]]
+        self.composed, self.unverified, self.overstated = out, bad, firm
         # A search a worker ran but the drop doesn't use isn't a source of the drop.
         used = {i for _, _, ids in self._texts(out) for i in ids}
         used |= {i for u in view if u.get("unverified") for i in u["evidence_ids"]}
-        self.links = self.web_links(used | (cited - set(web_ev)), drop_ev)
+        self.sources = {e["evidence_id"]: source_of(e) for e in old_ev + drop_ev
+                        if e["source_type"] in ("tool", "filing", "web")
+                        and (e["source_type"] != "web" or e["evidence_id"] in used)}
+
+    @staticmethod
+    def check_certainty(out: dict, is_open: set[int], solid: set[int]) -> list[dict]:
+        """Paragraphs that call themselves established but lean on an open claim or on no evidence."""
+        bad = []
+        for where, p in _paragraphs(out):
+            if p["certainty"] != "established":
+                continue
+            leans = sorted(set(p["finding_ids"]) & is_open)
+            if leans:
+                bad.append({"where": where, "text": "relies on open claim " + ", ".join(f"F{i}" for i in leans)})
+            elif not set(p["evidence_ids"]) & solid:
+                bad.append({"where": where, "text": "cites no tool output or filing"})
+        return bad
+
+    @staticmethod
+    def odds_problem(out: dict) -> str | None:
+        odds = [c["odds_in_10"] for c in out.get("cases", [])]
+        if not any(odds) or (sum(odds) == 10 and min(odds) > 0):
+            return None
+        return f"cases: odds_in_10 are {odds}. They must each be 1-9 and add up to 10, or all be 0."
 
     def close_questions(self) -> None:
         """Once the drop is going out: questions it really answers are done. The others stay owed."""
@@ -564,44 +671,29 @@ class DropRun:
                                                  if a["item_id"] in ours and a.get("complete", True)], "answered")
 
     @staticmethod
-    def web_links(ids: set[int], evidence: list[dict]) -> list[dict]:
-        """Pages behind the cited web and filing evidence, for the list at the end of the drop."""
-        out: dict[str, dict] = {}
-        for e in evidence:
-            if e["evidence_id"] not in ids or e["source_type"] not in ("web", "filing"):
-                continue
-            try:
-                o = json.loads(e["content"])
-            except ValueError:                 # cut at the size cap
-                m = re.search(r'"url": "(https?://[^"\\]+)"', e["content"])
-                o = {"url": m.group(1)} if m else {}
-            pages = (o.get("sources") or [])[:4] if "sources" in o else [o]
-            for p in pages:
-                url = str(p.get("url", ""))
-                if url.startswith(("https://", "http://")):
-                    x = out.setdefault(url, {"url": url, "official": False, "evidence_ids": [],
-                                             "title": p.get("title") or page_name(url)})
-                    x["official"] |= e["source_type"] == "filing"
-                    x["evidence_ids"].append(e["evidence_id"])
-        return list(out.values())
-
-    @staticmethod
     def _texts(out: dict):
-        yield "headline", out.get("headline", ""), []
-        yield "summary", out.get("summary", ""), []
-        for si, s in enumerate(out.get("sections", [])):
-            for ii, it in enumerate(s.get("items", [])):
-                yield f"sections[{si}].items[{ii}]", it["text"], it["evidence_ids"]
-        for a in out.get("backlog_answers", []):
-            yield f"backlog #{a['item_id']}", a["answer"], a["evidence_ids"]
-        for a in out.get("objection_answers", []):
+        """Every checked text of the article: (where, text, evidence ids)."""
+        rest = []
+        for name in ("answer", "whats_new"):
+            rest.append((name, out[name]["text"], out[name]["evidence_ids"]))
+        for i, f in enumerate(out["figures"]):
+            rest.append((f"figures[{i}]", f"{f['label']}: {f['value']}; {f['compared_with']}", f["evidence_ids"]))
+        rest += [(where, p["text"], p["evidence_ids"]) for where, p in _paragraphs(out)]
+        rest += [(f"{where} heading", s["heading"], [i for p in s["paragraphs"] for i in p["evidence_ids"]])
+                 for where, s in ((f"sections[{n}]", s) for n, s in enumerate(out["sections"]))]
+        for name in ("cases", "would_change_this"):
+            rest += [(f"{name}[{i}]", x["text"], x["evidence_ids"]) for i, x in enumerate(out[name])]
+        rest += [(f"backlog #{a['item_id']}", a["answer"], a["evidence_ids"]) for a in out["backlog_answers"]]
+        # The headline has no citation of its own: the article under it is its source.
+        yield "headline", out["headline"], sorted({i for _, _, ids in rest for i in ids})
+        yield from rest
+        for a in out["objection_answers"]:
             yield f"objection on F{a['finding_id']}", a["answer"], a["evidence_ids"]
 
-    def verify(self, out: dict, tool_ev: dict[int, str]) -> list[dict]:
-        allv = list(tool_ev.values())
+    def verify(self, out: dict, tool_ev: dict[int, str], unsourced: list[str]) -> list[dict]:
         bad = []
         for where, text, ids in self._texts(out):
-            for n in check_text(text, [tool_ev[i] for i in ids if i in tool_ev], allv):
+            for n in check_text(text, [tool_ev[i] for i in ids if i in tool_ev], unsourced):
                 bad.append({"where": where, **n})
         return bad
 
@@ -643,6 +735,8 @@ class DropRun:
                   "detail": ", ".join(f"#{i}" for i in unhandled)})
         g.append({"gate": "every number traced to a tool output", "ok": not self.unverified,
                   "detail": f"{len(self.unverified)} untraced number(s), marked in the drop" if self.unverified else ""})
+        g.append({"gate": "nothing open is stated as established", "ok": not self.overstated,
+                  "detail": "; ".join(f"{o['where']} {o['text']}" for o in self.overstated)})
         thin = [r.hypothesis_id for r in self.results if r.finding and r.finding["result"] == "inconclusive"
                 and r.tool_calls < 5]
         g.append({"gate": "'no evidence' only after 5+ searches", "ok": not thin, "detail": ", ".join(thin)})
@@ -690,10 +784,10 @@ def run_drop(store: Store, llm: LLM, market_con, topic_id: int, drop_id: int, ou
         run.checkpoint("compose")
         run.compose()
         run.quality_gates()
-        if decision.rule not in R.FORCED and (run.unverified or not _gate(run, "critic objections answered")):
+        if decision.rule not in R.FORCED and not all(_gate(run, name) for name in HOLD_GATES):
             why = "quality gates failed: " + "; ".join(
                 f"{g['gate']} ({g['detail']})" for g in run.gates
-                if not g["ok"] and g["gate"] in ("every number traced to a tool output", "critic objections answered"))
+                if not g["ok"] and g["gate"] in HOLD_GATES)
             store.log(topic_id, "engine", "readiness", json.dumps({"drop_id": drop_id, "send": False,
                                                                    "rule": "quality", "why": why}))
             store.finish_drop(topic_id, drop_id, status="held", summary=f"held: {why}")

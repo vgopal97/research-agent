@@ -308,9 +308,11 @@ def test_unverified_evidence_rules():
 
 
 def composed(text, ids):
-    return {"headline": "h", "summary": "s", "no_material_change": False, "backlog_answers": [],
+    return {"headline": "h", "answer": {"text": "s", "evidence_ids": []}, "no_material_change": False, "backlog_answers": [],
+            "whats_new": {"text": "", "evidence_ids": []}, "figures": [], "cases": [], "would_change_this": [],
             "objection_answers": [], "next_steps": [], "weak_spots": [],
-            "sections": [{"title": "t", "items": [{"text": text, "evidence_ids": ids}]}]}
+            "sections": [{"heading": "t", "paragraphs": [{"text": text, "evidence_ids": ids, "finding_ids": [],
+                                                                "certainty": "unsettled"}]}]}
 
 
 def test_numbers_from_the_web_fail_the_verifier_and_links_are_listed(store, market_db, web):
@@ -335,9 +337,10 @@ def test_numbers_from_the_web_fail_the_verifier_and_links_are_listed(store, mark
     run.compose()
     assert len(prompts) == 2 and "500 crore" in prompts[1] and '"unverified_web"' in prompts[0]
     assert run.unverified == []
-    assert [(x["url"], x["official"]) for x in run.links] == [(NEWS, False), ("https://www.sec.gov/f", True)]
+    assert {i: ([x["url"] for x in s["links"]], s["official"]) for i, s in run.sources.items()} == {
+        web_e: ([NEWS], False), fil_e: (["https://www.sec.gov/f"], True)}
     html = render_html(run)
-    assert f'<a href="{NEWS}">Alpha wins order</a> (unverified)' in html and ">8-K</a></li>" in html
+    assert f'<a href="{NEWS}">Alpha wins order</a> (unverified)' in html and ">8-K</a> <span" in html
 
 
 def test_lead_and_critic_see_the_passage_with_the_figure():
