@@ -10,7 +10,7 @@ from research_agent import db
 from research_agent.adapters import alpaca, upstox
 from research_agent.engine.toolbox import Toolbox
 from research_agent.health import apis
-from research_agent.market import checks, ingest, live
+from research_agent.market import checks, corporate_actions as ca, ingest, live
 from research_agent.scheduler import due_loads
 from research_agent.state.store import Store, make_engine
 from research_agent.tools import price_stats
@@ -319,3 +319,51 @@ def test_key_test_reports_each_failure():
                             u_client(lambda r: httpx.Response(200, json={"data": {}})))
     assert {r["source"] for r in out} == {"Upstox", "Alpaca"} and not any(r["ok"] for r in out)
     assert any("news" in r["check"] for r in out)
+
+
+# ---------------------------------------------------------------- dividends listed by both vendors
+
+def test_already_listed():
+    assert ca.already_listed([0.83226], [0.82628]) == {0.8323}
+    assert ca.already_listed([0.25, 1.0], [0.25]) == {0.25}             # a special on the same day is new
+    assert ca.already_listed([0.2501, 1.0], [0.25]) == {0.2501}
+    assert ca.already_listed([0.25], [0.25, 1.0]) == {0.25}
+
+
+def test_dividends_from_two_vendors_are_stored_once_and_old_doubles_can_be_cleared(tmp_path, us):
+    con = db.connect(tmp_path / "m.duckdb")
+    ingest.ingest_us_reference(con, client=FakeMassive(us))
+    ingest.ingest_us_equities(con, us.days[45], us.days[55], client=FakeMassive(us))      # SPY 1.74 on day 50
+    ex = us.days[50].isoformat()
+    listed = [("SPY", 1.7432), ("SPY", 0.5), ("NVDA", 0.01)]
+
+    def handler(req):
+        return httpx.Response(200, json={"next_page_token": None, "corporate_actions": {"cash_dividends": [
+            {"symbol": s, "rate": x, "special": False, "ex_date": ex} for s, x in listed]}})
+
+    def amounts():
+        return sorted(r[0] for r in rows(con, "SELECT amount FROM corporate_actions WHERE action_type = 'DIVIDEND'"))
+
+    def load(source="alpaca_corporate_actions"):
+        res = ingest.loader.start_load(con, source, {})
+        ca.load_parsed_actions(con, alpaca.parse_corporate_actions(a_client(handler).corporate_actions(
+            us.days[50], us.days[50])), "US", res, lambda d: datetime(d.year, d.month, d.day))
+        return res
+
+    load()
+    assert amounts() == [0.01, 0.5, 1.74]
+    listed[2] = ("NVDA", 0.0104)                                  # the vendor revises its own amount
+    assert load().rows_new == 0
+
+    # What the first version stored: Alpaca's 1.7432 beside Massive's 1.74.
+    con.execute("""INSERT INTO corporate_actions SELECT security_id, exchange, ex_date, record_date, action_type,
+                   factor, 1.7432, 'DIVIDEND 1.7432 USD', known_on, (SELECT load_id FROM corporate_actions WHERE amount = 0.5)
+                   FROM corporate_actions WHERE amount = 1.74""").fetchall()
+    broken = a_client(lambda r: httpx.Response(403, json={"message": "no"}))
+    with pytest.raises(RuntimeError):
+        ingest.fix_us_dividends(con, broken)
+    assert amounts() == [0.01, 0.5, 1.74, 1.7432]
+    assert "2 dividends removed, 1 put back" in ingest.fix_us_dividends(con, a_client(handler)).summary()
+    assert amounts() == [0.01, 0.5, 1.74]
+    ingest.fix_us_dividends(con, a_client(handler))               # safe to run again
+    assert amounts() == [0.01, 0.5, 1.74]
