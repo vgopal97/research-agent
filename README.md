@@ -106,7 +106,8 @@ inference, because US stocks have no price bands and 50% news moves are real.
 set (free account; paper-trading keys work). It reaches back to 2016 and allows 200 calls a minute,
 so a day takes about 30 calls. Massive still supplies the ticker list (`us-reference`, needed for
 the FIGI keys) and loads the prices itself when Alpaca fails or is switched off on Health > APIs.
-Days one vendor has filled are not rewritten by the other. `--source alpaca|massive` picks one by hand.
+Days one vendor has filled are not rewritten by the other, and a split or dividend both list is
+stored once (`ra load fix-us-dividends` clears dividends stored twice before that rule). `--source alpaca|massive` picks one by hand.
 
 ### Live prices and the NSE history check
 

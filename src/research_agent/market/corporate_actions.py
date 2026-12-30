@@ -29,6 +29,7 @@ INFER_MIN_LOG_MOVE = 0.25     # only gaps bigger than ~22% down / 28% up are con
 INFER_LOG_TOL = 0.04          # observed ratio must be within ~4% of a common factor
 INFER_LOG_TOL_ISIN = 0.08     # looser when the ISIN changed that day (strong sign of a split)
 MAX_UNEXPLAINED_WEEKDAYS = 3
+SAME_SPLIT_DAYS = 7           # the same ratio this close together is one split, listed under two dates
 
 _NUM = r"(\d+(?:\.\d+)?)"
 _RS = r"(?:RS|RE|INR)\.?\s*"
@@ -119,6 +120,24 @@ def _group(action_type: str, factor, amount) -> str:
     return f"{action_type} {amount:.4f}" if amount is not None and not pd.isna(amount) else action_type
 
 
+def already_listed(new: list[float], stored: list[float]) -> set[float]:
+    """Dividend amounts in `new` (one vendor's list for a stock and ex-date) that `stored` has already.
+
+    Vendors round and convert differently, and foreign amounts get revised, so 0.826 and 0.832 are
+    one payment. Equal amounts pair up first, then each stored amount left over takes the nearest
+    new one. What remains is a payment we lack, such as a special dividend on the same day.
+    """
+    new, stored = sorted({round(x, 4) for x in new}), [round(x, 4) for x in stored]
+    listed = {x for x in new if x in stored}
+    rest = [x for x in new if x not in listed]
+    for s in (s for s in stored if s not in listed):
+        if rest:
+            near = min(rest, key=lambda x: abs(x - s))
+            rest.remove(near)
+            listed.add(near)
+    return listed
+
+
 def load_parsed_actions(con, df: pd.DataFrame, exchange: str, res, publish_time) -> None:
     """Actions an adapter already classified (symbol, ex_date, record_date, purpose,
     action_type, factor, amount, optional declared). known_on: the declaration date when
@@ -134,7 +153,16 @@ def load_parsed_actions(con, df: pd.DataFrame, exchange: str, res, publish_time)
     stored = {(int(a), pd.Timestamp(b).date(), _group(t, f, m)) for a, b, t, f, m in con.execute(
         "SELECT security_id, ex_date, action_type, factor, amount FROM corporate_actions WHERE exchange = ? AND load_id <> ?",
         [exchange, res.load_id]).fetchall()}
-    rows, unknown = [], 0
+    splits: dict[int, list[tuple[date, float]]] = {}     # one split, dated a few days apart by two vendors
+    for a, b, f in con.execute("SELECT security_id, ex_date, factor FROM corporate_actions WHERE exchange = ? "
+                               "AND load_id <> ? AND factor IS NOT NULL", [exchange, res.load_id]).fetchall():
+        splits.setdefault(int(a), []).append((pd.Timestamp(b).date(), f))
+    paid: dict[tuple, list[float]] = {}
+    for a, b, m in con.execute("SELECT security_id, ex_date, amount FROM corporate_actions WHERE exchange = ? "
+                               "AND load_id <> ? AND action_type = 'DIVIDEND' AND amount IS NOT NULL",
+                               [exchange, res.load_id]).fetchall():
+        paid.setdefault((int(a), pd.Timestamp(b).date()), []).append(m)
+    items, dividends, unknown = [], {}, 0
     for r in df.itertuples(index=False):
         cands = sym[sym["value"] == r.symbol]
         if cands.empty:
@@ -143,8 +171,19 @@ def load_parsed_actions(con, df: pd.DataFrame, exchange: str, res, publish_time)
         # The listing whose seen-range covers the ex-date, else the most recent.
         cover = cands[(cands["first_seen"] <= pd.Timestamp(r.ex_date)) & (cands["last_seen"] >= pd.Timestamp(r.ex_date) - pd.Timedelta(days=10))]
         sid = int((cover if len(cover) else cands).sort_values("last_seen").iloc[-1]["security_id"])
+        items.append((sid, r))
+        if r.action_type == "DIVIDEND" and not pd.isna(r.amount):
+            dividends.setdefault((sid, r.ex_date), []).append(float(r.amount))
+    listed = {k: already_listed(v, paid[k]) for k, v in dividends.items() if k in paid}
+    rows = []
+    for sid, r in items:
         key = (sid, r.ex_date, r.purpose)
         if key in existing or (sid, r.ex_date, _group(r.action_type, r.factor, r.amount)) in stored:
+            continue
+        if not pd.isna(r.factor) and any(abs((d - r.ex_date).days) <= SAME_SPLIT_DAYS and math.isclose(f, r.factor, rel_tol=0.01)
+                                         for d, f in splits.get(sid, ())):
+            continue
+        if r.action_type == "DIVIDEND" and not pd.isna(r.amount) and round(float(r.amount), 4) in listed.get(key[:2], ()):
             continue
         existing.add(key)
         declared = getattr(r, "declared", None)

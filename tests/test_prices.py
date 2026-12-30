@@ -10,7 +10,7 @@ from research_agent import db
 from research_agent.adapters import alpaca, upstox
 from research_agent.engine.toolbox import Toolbox
 from research_agent.health import apis
-from research_agent.market import checks, ingest, live
+from research_agent.market import checks, corporate_actions as ca, ingest, live
 from research_agent.scheduler import due_loads
 from research_agent.state.store import Store, make_engine
 from research_agent.tools import price_stats
@@ -269,6 +269,33 @@ def test_live_price_us(tmp_path, us):
     assert out["prices"][0]["price_time"] == "2025-06-03 11:00 EDT" and out["not_found"] == ["SPY"]
 
 
+def test_previous_close_before_the_open_and_when_upstox_leaves_it_out(tmp_path, us, nse):
+    con = db.connect(tmp_path / "m.duckdb")
+    ingest.ingest_us_reference(con, client=FakeMassive(us))
+    ingest.ingest_us_equities(con, us.days[0], us.days[1], client=FakeMassive(us))
+    snap = {"NVDA": {"latestTrade": {"p": 110.0, "t": "2025-06-04T12:42:00Z"},              # 08:42 New York
+                     "dailyBar": {"o": 1, "h": 2, "l": 1, "c": 88.0, "v": 3, "t": "2025-06-03T04:00:00Z"},
+                     "prevDailyBar": {"c": 100.0, "t": "2025-06-02T04:00:00Z"}}}
+    [p] = live.live_price(con, ["NVDA"], "US", a_client(lambda r: httpx.Response(200, json=snap)))["prices"]
+    assert (p["change_from_prev_close"], p["prev_close_date"], p["session_date"]) == (0.25, "2025-06-03", "2025-06-03")
+
+    path, mkt, sym, isin = nse
+    con = db.connect_readonly(path)
+    want = con.execute("""SELECT p.close FROM prices_latest p JOIN security_ids i USING (security_id)
+                          WHERE i.id_type = 'NSE' AND i.value = ? AND p.trade_date = ?""", [sym, mkt.days[59]]).fetchall()[0][0]
+
+    def quote(day):
+        ts = int(datetime(day.year, day.month, day.day, tzinfo=timezone.utc).timestamp() * 1000)
+        return u_client(lambda r: httpx.Response(200, json={"data": {"x": {
+            "last_price": want * 1.1, "instrument_token": f"NSE_EQ|{isin}", "live_ohlc": {"open": 1, "ts": ts},
+            "prev_ohlc": None}}}))
+
+    [p] = live.live_price(con, [sym], "NSE", quote(mkt.days[60]))["prices"]
+    assert p["change_from_prev_close"] == 0.1 and p["prev_close_date"] == str(mkt.days[59])
+    [p] = live.live_price(con, [sym], "NSE", quote(mkt.days[60] + timedelta(days=30)))["prices"]
+    assert p["change_from_prev_close"] is None                    # our history is too old to be "yesterday"
+
+
 def test_worker_tool_needs_a_key_and_a_live_run(nse, store, monkeypatch):
     con = db.connect_readonly(nse[0])
     names = lambda tb: {t["name"] for t in tb.tools()}  # noqa: E731
@@ -319,3 +346,77 @@ def test_key_test_reports_each_failure():
                             u_client(lambda r: httpx.Response(200, json={"data": {}})))
     assert {r["source"] for r in out} == {"Upstox", "Alpaca"} and not any(r["ok"] for r in out)
     assert any("news" in r["check"] for r in out)
+
+
+# ---------------------------------------------------------------- dividends listed by both vendors
+
+def test_already_listed():
+    assert ca.already_listed([0.83226], [0.82628]) == {0.8323}
+    assert ca.already_listed([0.25, 1.0], [0.25]) == {0.25}             # a special on the same day is new
+    assert ca.already_listed([0.2501, 1.0], [0.25]) == {0.2501}
+    assert ca.already_listed([0.25], [0.25, 1.0]) == {0.25}
+
+
+def test_dividends_from_two_vendors_are_stored_once_and_old_doubles_can_be_cleared(tmp_path, us):
+    con = db.connect(tmp_path / "m.duckdb")
+    ingest.ingest_us_reference(con, client=FakeMassive(us))
+    ingest.ingest_us_equities(con, us.days[45], us.days[55], client=FakeMassive(us))      # SPY 1.74 on day 50
+    ex = us.days[50].isoformat()
+    listed = [("SPY", 1.7432), ("SPY", 0.5), ("NVDA", 0.01)]
+
+    def handler(req):
+        return httpx.Response(200, json={"next_page_token": None, "corporate_actions": {"cash_dividends": [
+            {"symbol": s, "rate": x, "special": False, "ex_date": ex} for s, x in listed]}})
+
+    def amounts():
+        return sorted(r[0] for r in rows(con, "SELECT amount FROM corporate_actions WHERE action_type = 'DIVIDEND'"))
+
+    def load(source="alpaca_corporate_actions"):
+        res = ingest.loader.start_load(con, source, {})
+        ca.load_parsed_actions(con, alpaca.parse_corporate_actions(a_client(handler).corporate_actions(
+            us.days[50], us.days[50])), "US", res, lambda d: datetime(d.year, d.month, d.day))
+        return res
+
+    load()
+    assert amounts() == [0.01, 0.5, 1.74]
+    listed[2] = ("NVDA", 0.0104)                                  # the vendor revises its own amount
+    assert load().rows_new == 0
+
+    # What the first version stored: Alpaca's 1.7432 beside Massive's 1.74.
+    con.execute("""INSERT INTO corporate_actions SELECT security_id, exchange, ex_date, record_date, action_type,
+                   factor, 1.7432, 'DIVIDEND 1.7432 USD', known_on, (SELECT load_id FROM corporate_actions WHERE amount = 0.5)
+                   FROM corporate_actions WHERE amount = 1.74""").fetchall()
+    broken = a_client(lambda r: httpx.Response(403, json={"message": "no"}))
+    with pytest.raises(RuntimeError):
+        ingest.fix_us_dividends(con, broken)
+    assert amounts() == [0.01, 0.5, 1.74, 1.7432]
+    assert "2 dividends removed, 1 put back" in ingest.fix_us_dividends(con, a_client(handler)).summary()
+    assert amounts() == [0.01, 0.5, 1.74]
+    ingest.fix_us_dividends(con, a_client(handler))               # safe to run again
+    assert amounts() == [0.01, 0.5, 1.74]
+
+
+def test_a_split_dated_differently_by_the_second_vendor_counts_once(tmp_path, us):
+    con = db.connect(tmp_path / "m.duckdb")
+    ingest.ingest_us_reference(con, client=FakeMassive(us))
+    ingest.ingest_us_equities(con, us.days[170], us.days[190], client=FakeMassive(us))
+    res = ingest.loader.start_load(con, "alpaca_corporate_actions", {})
+    ca.load_parsed_actions(con, alpaca.parse_corporate_actions({"forward_splits": [
+        {"symbol": "NVDA", "old_rate": 1, "new_rate": 10, "ex_date": us.days[182].isoformat()},
+        {"symbol": "NVDA", "old_rate": 1, "new_rate": 2, "ex_date": us.days[184].isoformat()}]}), "US", res,
+        lambda d: datetime(d.year, d.month, d.day))
+    got = rows(con, "SELECT ex_date, factor FROM corporate_actions WHERE factor IS NOT NULL ORDER BY 1")
+    assert got == [(us.days[180], pytest.approx(0.1)), (us.days[184], 0.5)]
+
+
+def test_nse_weekend_sessions_are_asked_for():
+    from research_agent.adapters import nse as nse_adapter
+
+    asked = []
+
+    class Client:
+        def index_close(self, d):
+            asked.append(d)
+
+    ingest.ingest_nse_indices(db.connect(":memory:"), date(2026, 1, 30), date(2026, 2, 2), Client())
+    assert date(2026, 2, 1) in asked and len(asked) == 4 == len(list(nse_adapter.calendar_days(asked[0], asked[-1])))

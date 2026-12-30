@@ -25,7 +25,7 @@ def ingest_nse_equities(con, start: date, end: date, client: nse.NSEClient | Non
     ca_res = loader.start_load(con, "nse_corporate_actions", {"start": start, "end": end})
     days_found, pr_missing, pr_unread = 0, 0, []
     try:
-        for d in nse.weekdays(start, end):
+        for d in nse.calendar_days(start, end):
             data = client.bhavcopy(d)
             if data is None:
                 log.info("no bhavcopy for %s (holiday?)", d)
@@ -71,7 +71,7 @@ def ingest_nse_indices(con, start: date, end: date, client: nse.NSEClient | None
     client = client or nse.NSEClient()
     res = loader.start_load(con, "nse_index_close", {"start": start, "end": end})
     try:
-        for d in nse.weekdays(start, end):
+        for d in nse.calendar_days(start, end):
             data = client.index_close(d)
             if data is None:
                 continue
@@ -279,6 +279,47 @@ def ingest_us_equities_alpaca(con, start: date, end: date, client=None, now: dat
         loader.finish_load(con, ca_res, status="failed")
         raise
     res.messages.append(ca_res.summary())
+    return res
+
+
+def fix_us_dividends(con, client=None) -> loader.LoadResult:
+    """One-off: remove dividends Alpaca loads stored a second time (before `already_listed`).
+
+    Every Alpaca dividend on a stock and ex-date that an earlier load had covered is taken out, then
+    Alpaca's list for those dates goes through today's rule, which puts genuine extra payments back.
+    """
+    from research_agent.adapters import alpaca
+    from research_agent.db import run
+    from research_agent.markets import publish_time_utc
+
+    twice = """SELECT c.rowid AS rid, c.security_id, c.ex_date FROM corporate_actions c JOIN load_log l USING (load_id)
+               WHERE c.exchange = 'US' AND c.action_type = 'DIVIDEND' AND starts_with(c.load_id, 'alpaca_')
+               AND EXISTS (SELECT 1 FROM corporate_actions o JOIN load_log ol ON ol.load_id = o.load_id
+                           WHERE o.exchange = 'US' AND o.action_type = 'DIVIDEND' AND o.security_id = c.security_id
+                           AND o.ex_date = c.ex_date AND ol.started_at < l.started_at)"""
+    found = con.execute(twice).df()
+    if found.empty:
+        res = loader.start_load(con, "alpaca_dividend_fix", {})
+        res.messages.append("no dividends recorded twice")
+        loader.finish_load(con, res)
+        return res
+    lo, hi = pd.Timestamp(found["ex_date"].min()).date(), pd.Timestamp(found["ex_date"].max()).date()
+    # Fetched before anything is removed, so a failed call leaves the table as it was.
+    df = alpaca.parse_corporate_actions((client or alpaca.AlpacaClient()).corporate_actions(lo, hi))
+    df = df[df["action_type"] == "DIVIDEND"]
+    if df.empty:
+        raise RuntimeError(f"Alpaca lists no dividends from {lo} to {hi}; nothing changed")
+    run(con, "BEGIN")
+    try:
+        res = loader.start_load(con, "alpaca_dividend_fix", {"start": lo, "end": hi})
+        run(con, f"DELETE FROM corporate_actions WHERE rowid IN (SELECT rid FROM ({twice}))")
+        ca.load_parsed_actions(con, df, "US", res, lambda d: publish_time_utc("US", d, hours_after_close=4))
+        res.messages.append(f"{len(found)} dividends removed, {res.rows_new} put back as separate payments")
+        loader.finish_load(con, res)
+        run(con, "COMMIT")
+    except Exception:
+        run(con, "ROLLBACK")
+        raise
     return res
 
 

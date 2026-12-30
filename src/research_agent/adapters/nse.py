@@ -247,9 +247,8 @@ class NSEClient:
         return self.get(TOTAL_MARKET_URL)
 
 
-def weekdays(start: date, end: date):
-    d = start
-    while d <= end:
-        if d.weekday() < 5:
-            yield d
-        d += timedelta(days=1)
+def calendar_days(start: date, end: date):
+    """Every date, weekends too: NSE holds some sessions on a Saturday or Sunday (Budget day, Diwali
+    trading, disaster-recovery drills). A day without a file is a holiday."""
+    for i in range((end - start).days + 1):
+        yield start + timedelta(days=i)

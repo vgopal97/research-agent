@@ -51,10 +51,26 @@ def _local(ts, exchange: str) -> str | None:
     return t.tz_convert(ZoneInfo(markets.get(exchange)["tz"])).strftime("%Y-%m-%d %H:%M %Z")
 
 
-def _row(symbol, name, price, bar: dict, prev_close, extra: dict) -> dict:
+def _day(ts, exchange: str) -> str | None:
+    return (_local(ts, exchange) or "")[:10] or None
+
+
+def _stored_close(con, sid: int, exchange: str, before: str | None) -> tuple[str, float] | None:
+    """Our last stored close before a session, if it is recent enough to be the previous one."""
+    if not before:
+        return None
+    day = date.fromisoformat(before)
+    r = con.execute("SELECT trade_date, close FROM prices_latest WHERE security_id = ? AND exchange = ? "
+                    "AND trade_date < ? AND trade_date >= ? ORDER BY trade_date DESC LIMIT 1",
+                    [sid, exchange, day, day - timedelta(days=5)]).fetchall()
+    return (str(r[0][0]), r[0][1]) if r else None
+
+
+def _row(symbol, name, price, bar: dict, prev: tuple | None, extra: dict) -> dict:
+    prev_date, prev_close = prev or (None, None)
     return {"symbol": symbol, "name": name, "price": price,
             "change_from_prev_close": rnd(price / prev_close - 1) if price and prev_close else None,
-            "prev_close": prev_close, **{k: bar.get(k) for k in ("open", "high", "low", "volume")}, **extra}
+            "prev_close": prev_close, "prev_close_date": prev_date, **{k: bar.get(k) for k in ("open", "high", "low", "volume")}, **extra}
 
 
 def live_price(con, symbols: list[str], exchange: str, client=None) -> dict:
@@ -82,8 +98,11 @@ def live_price(con, symbols: list[str], exchange: str, client=None) -> dict:
                 missing.append(sym)
                 continue
             live, prev = q.get("live_ohlc") or {}, q.get("prev_ohlc") or {}
-            rows.append(_row(sym, name, q["last_price"], live, prev.get("close"),
-                             {"session_date": (_local(live.get("ts"), "NSE") or "")[:10] or None}))
+            session = _day(live.get("ts"), "NSE")
+            # Upstox leaves the previous day empty after the close: use our own stored close then.
+            before = ((_day(prev.get("ts"), "NSE"), prev["close"]) if prev.get("close")
+                      else _stored_close(con, sid, "NSE", session))
+            rows.append(_row(sym, name, q["last_price"], live, before, {"session_date": session}))
     else:
         got = (client or alpaca.AlpacaClient()).snapshots([s for _, s, _ in known]) if known else {}
         for _, sym, name in known:
@@ -93,9 +112,12 @@ def live_price(con, symbols: list[str], exchange: str, client=None) -> dict:
                 missing.append(sym)
                 continue
             bar = {"open": day.get("o"), "high": day.get("h"), "low": day.get("l"), "volume": day.get("v")}
-            rows.append(_row(sym, name, trade["p"], bar, prev.get("c"),
-                             {"price_time": _local(trade.get("t"), "US"),
-                              "session_date": (_local(day.get("t"), "US") or "")[:10] or None}))
+            session, traded = _day(day.get("t"), "US"), _day(trade.get("t"), "US")
+            # Before the open the "daily bar" is still the last finished day, so that is the previous close.
+            last = day if session and traded and session < traded else prev
+            before = (_day(last.get("t"), "US"), last["c"]) if last.get("c") else None
+            rows.append(_row(sym, name, trade["p"], bar, before,
+                             {"price_time": _local(trade.get("t"), "US"), "session_date": session}))
     return {"tool": "live_price", "exchange": exchange, "currency": markets.get(exchange)["currency"],
             "asked_at": _local(datetime.now(timezone.utc), exchange),
             "source": "Upstox" if exchange == "NSE" else "Alpaca (IEX trades only; volume is IEX volume)",
