@@ -58,6 +58,15 @@ def run_checks(con, exchange: str = "NSE") -> list[dict]:
              AND c.ex_date <= (SELECT max(trade_date) FROM trading_days WHERE exchange = c.exchange)
              AND NOT EXISTS (SELECT 1 FROM price_adjustments_latest f WHERE f.security_id = c.security_id
                              AND f.exchange = c.exchange AND f.ex_date = c.ex_date)""")
+    unadjusted = """FROM corporate_actions c LEFT JOIN security_ids i ON i.security_id = c.security_id AND i.id_type = c.exchange
+             AND i.last_seen = (SELECT max(last_seen) FROM security_ids WHERE security_id = c.security_id AND id_type = c.exchange)
+             WHERE c.exchange = ? AND c.action_type = 'RIGHTS'
+             AND c.ex_date <= (SELECT max(trade_date) FROM trading_days WHERE exchange = c.exchange)
+             AND NOT EXISTS (SELECT 1 FROM price_adjustments_latest f WHERE f.security_id = c.security_id
+                             AND f.exchange = c.exchange AND f.ex_date = c.ex_date)"""
+    check("rights issues not adjusted: issue price unknown or above the market, or no gap on the ex-date (review)",
+          "SELECT count(*) " + unadjusted, [exchange], threshold=10**9,
+          detail_sql="SELECT i.value, c.ex_date, c.purpose, c.amount " + unadjusted)
     check("demerger factors taken from the ex-date open (review)",
           "SELECT count(*) FROM price_adjustments_latest WHERE exchange = ? AND source = 'demerger'",
           [exchange], threshold=10**9,

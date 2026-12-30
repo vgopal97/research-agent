@@ -56,6 +56,9 @@ def ingest_nse_equities(con, start: date, end: date, client: nse.NSEClient | Non
         if getattr(res, "unconfirmed_actions", 0):
             res.messages.append(f"{res.unconfirmed_actions} listed splits/bonuses not applied: "
                                 "prices on the listed ex-date show no such gap (see ra check)")
+        if getattr(res, "unconfirmed_rights", 0):
+            res.messages.append(f"{res.unconfirmed_rights} rights issues not applied: "
+                                "prices on the listed ex-date show no such gap (see ra check)")
         loader.finish_load(con, ca_res, status="failed" if pr_unread else "ok")
         loader.finish_load(con, res)
     except Exception as e:
@@ -64,6 +67,37 @@ def ingest_nse_equities(con, start: date, end: date, client: nse.NSEClient | Non
         loader.finish_load(con, ca_res, status="failed")
         raise
     res.messages.append(ca_res.summary())
+    return res
+
+
+def fill_nse_rights(con, client: nse.NSEClient | None = None) -> loader.LoadResult:
+    """Adjust for rights issues stored before we kept their issue price. Safe to run again.
+
+    Reads only the daily file that first listed each one (its face value gives the issue price), then
+    derives factors for those ex-dates. Prices are not reloaded.
+    """
+    client = client or nse.NSEClient()
+    res = loader.start_load(con, "nse_rights_fill", {})
+    try:
+        for (d,) in con.execute(
+                """SELECT DISTINCT CAST(known_on AS DATE) FROM corporate_actions WHERE exchange = ? AND amount IS NULL
+                   AND action_type IN ('RIGHTS', 'OTHER') AND regexp_matches(upper(purpose), ?) ORDER BY 1""",
+                [nse.EXCHANGE, ca.RIGHTS_LISTED]).fetchall():
+            pr = client.pr_archive(d)
+            if pr is None:
+                res.messages.append(f"no file for {d}")
+                continue
+            df = nse.parse_pr_corporate_actions(pr)
+            ca.load_corporate_actions(con, df[df["purpose"].str.upper().str.contains(ca.RIGHTS_LISTED)], nse.EXCHANGE, res,
+                                      nse.publish_time(d))
+        for (ex,) in con.execute("SELECT DISTINCT ex_date FROM corporate_actions WHERE exchange = ? AND action_type = 'RIGHTS' "
+                                 "AND amount IS NOT NULL ORDER BY 1", [nse.EXCHANGE]).fetchall():
+            ca.derive_adjustments(con, nse.EXCHANGE, ex, ex, res, nse.publish_time)
+        loader.finish_load(con, res)
+    except Exception as e:
+        res.messages.append(f"failed: {e}")
+        loader.finish_load(con, res, status="failed")
+        raise
     return res
 
 

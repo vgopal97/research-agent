@@ -163,6 +163,13 @@ def check_history(con, symbols: list[str], start: date, end: date, client=None, 
         diff = (a - b).abs()
         moves = [{"date": str(d.date()), "ours": rnd(a[d]), "upstox": rnd(b[d])}
                  for d in diff.index[np.asarray(diff > tol)]]
+        # Upstox doesn't adjust for rights issues: where it shows our raw move on one, that is expected.
+        rights = [r[0] for r in con.execute("SELECT ex_date FROM corporate_actions WHERE security_id = ? AND exchange = 'NSE' "
+                                            "AND action_type = 'RIGHTS'", [sid]).fetchall()]
+        ex_days = {ours.index[i] for i in ours.index.searchsorted(pd.to_datetime(rights)) if i < len(ours)}
+        raw = ours.loc[both, "close"].pct_change()
+        expected = {str(d.date()) for d in ex_days if d in raw.index and abs(raw[d] - b[d]) <= tol}
+        moves = [m for m in moves if m["date"] not in expected]
         # Only days inside both histories: a later listing or load start is not a gap.
         lo, hi = max(ours.index[0], theirs.index[0]), min(ours.index[-1], theirs.index[-1])
         gaps = [str(d.date()) for d in theirs.index.difference(ours.index) if lo <= d <= hi]

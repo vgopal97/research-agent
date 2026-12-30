@@ -40,7 +40,20 @@ RE_CONSOL = re.compile(r"(?:CONSOLIDATION|CONSOL)\w*.*?" + _RS + _NUM + r"\s*(?:
 RE_DIV = re.compile(r"(?:DIV(?:IDEND)?|\bDV|SPDV)\b[^/]*?" + _RS + _NUM)
 RE_DIV_WORD = re.compile(r"DIV|\bDV\b|SPDV|DVSPDV")
 RE_MEETING = re.compile(r"^(AGM|EGM|ANNUAL GENERAL MEETING|EXTRA ?ORDINARY GENERAL MEETING)$")
-RE_RIGHTS = re.compile(r"RIGHTS?\b")
+# NSE also writes RGHTS, RGHT, RHTS and RGTS. Works in DuckDB's regexp_matches too (no look-ahead there).
+RIGHTS_WORD = r"\bR(?:IGHT|GHT|HT|GT)S?"
+RIGHTS_LISTED = RIGHTS_WORD + r"(?:[^A-Z]|$)"
+RE_RIGHTS = re.compile(RIGHTS_LISTED)
+# 'RIGHTS 3:8@ PRM RS 267/-', 'RIGHTS97:1000@PRMRS140/-': new shares, held shares, premium over face value.
+RE_RIGHTS_TERMS = re.compile(RIGHTS_WORD + r"\s*-?\s*" + _NUM + r"\s*:\s*" + _NUM + r"\s*@?\s*PRE?M(?:IUM)?\s*" + _RS + _NUM)
+
+
+def rights_terms(purpose: str) -> tuple[float, float] | None:
+    """(new shares per share held, premium over face value), or None when the wording lacks either."""
+    m = RE_RIGHTS_TERMS.search(re.sub(r"\s+", " ", (purpose or "").upper()))
+    if not m or float(m[1]) <= 0 or float(m[2]) <= 0:
+        return None
+    return float(m[1]) / float(m[2]), float(m[3])
 
 
 def parse_purpose(purpose: str) -> list[dict]:
@@ -81,10 +94,11 @@ def parse_purpose(purpose: str) -> list[dict]:
 
 
 def load_corporate_actions(con, df: pd.DataFrame, exchange: str, res, known_on: datetime) -> None:
-    """df columns: symbol, ex_date, record_date, purpose (one exchange file).
+    """df columns: symbol, ex_date, record_date, purpose, optional face_value (one exchange file).
 
     An action keeps the known_on of the first file that listed it, so backtests know an
-    action only from its announcement onward.
+    action only from its announcement onward. A rights issue stores its issue price (face value +
+    premium) as amount; one stored without it gets it from a later file.
     """
     if df.empty:
         return
@@ -93,22 +107,35 @@ def load_corporate_actions(con, df: pd.DataFrame, exchange: str, res, known_on: 
         "SELECT value, security_id, first_seen, last_seen FROM security_ids WHERE id_type = ?", [exchange]).df()
     existing = {(int(a), pd.Timestamp(b).date(), c) for a, b, c in con.execute(
         "SELECT security_id, ex_date, purpose FROM corporate_actions WHERE exchange = ?", [exchange]).fetchall()}
-    rows, unknown = [], 0
+    unpriced = {(int(a), pd.Timestamp(b).date(), c) for a, b, c in con.execute(
+        "SELECT security_id, ex_date, purpose FROM corporate_actions WHERE exchange = ? AND amount IS NULL "
+        "AND action_type IN ('RIGHTS', 'OTHER') AND regexp_matches(upper(purpose), ?)", [exchange, RIGHTS_LISTED]).fetchall()}
+    rows, prices, unknown = [], [], 0
     for r in df.itertuples(index=False):
         cands = sym[sym["value"] == r.symbol]
         if cands.empty:
             unknown += 1
             continue
         sid = int(cands.sort_values("last_seen").iloc[-1]["security_id"])
+        key = (sid, r.ex_date, r.purpose)
+        terms, face = rights_terms(r.purpose), getattr(r, "face_value", None)
+        issue_price = terms[1] + float(face) if terms and face is not None and not pd.isna(face) else None
+        if key in existing:
+            if key in unpriced and issue_price is not None:
+                unpriced.discard(key)
+                prices.append((issue_price, exchange, *key))
+            continue
+        existing.add(key)
         for a in parse_purpose(r.purpose):
-            key = (sid, r.ex_date, r.purpose)
-            if key in existing:
-                continue
-            existing.add(key)
+            if a["action_type"] == "RIGHTS":
+                a["amount"] = issue_price
             rows.append((sid, exchange, r.ex_date, r.record_date, a["action_type"], a["factor"], a["amount"],
                          r.purpose, known_on, res.load_id))
             res.rows_new += 1
     run_many(con, "INSERT INTO corporate_actions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+    run_many(con, "UPDATE corporate_actions SET amount = ?, action_type = 'RIGHTS' WHERE exchange = ? AND security_id = ? "
+                  "AND ex_date = ? AND purpose = ? AND amount IS NULL AND action_type IN ('RIGHTS', 'OTHER')", prices)
+    res.rows_changed += len(prices)
     res.rows_in += len(df)
     res.ca_unknown_symbols = getattr(res, "ca_unknown_symbols", 0) + unknown
 
@@ -229,7 +256,7 @@ def confirmed_by_prices(factor: float, gap) -> bool:
     return any(abs(math.log(r / factor)) < abs(math.log(r)) for r in obs)
 
 
-def drop_double_listings(listed: list[tuple], gaps: dict) -> tuple[list[tuple], set[tuple]]:
+def drop_double_listings(listed: list[tuple], gaps: dict, rel_tol: float = 0.01) -> tuple[list[tuple], set[tuple]]:
     """One split listed under two ex-dates a few days apart (NSE does this when a date moves) counts once.
 
     listed: (security_id, ex_date, factor, known_on). Keeps the date whose price gap fits the ratio
@@ -246,11 +273,55 @@ def drop_double_listings(listed: list[tuple], gaps: dict) -> tuple[list[tuple], 
     kept, dropped = [], set()
     for item in sorted(listed, key=misfit):
         if any(k[0] == item[0] and abs((k[1] - item[1]).days) <= SAME_SPLIT_DAYS
-               and math.isclose(k[2], item[2], rel_tol=0.01) for k in kept):
+               and math.isclose(k[2], item[2], rel_tol=rel_tol) for k in kept):
             dropped.add(item[:2])
         else:
             kept.append(item)
     return kept, dropped
+
+
+def rights_factors(con, exchange: str, lo: date, hi: date, splits: dict, publish_time) -> tuple[list[tuple], set[tuple], int]:
+    """Price factors for rights issues with ex-dates in [lo, hi].
+
+    A holder of one share worth C (the last close before the ex-date) may buy r new ones at issue
+    price P, so each share is worth (C + r x P) / (1 + r) after it: the theoretical ex-rights price.
+    An issue at or above the market price takes no value out, so it gets no factor. `splits` holds
+    factors applied on the same day: the rights factor returned includes them.
+    Returns (items as in drop_double_listings, dropped keys, how many the prices don't confirm).
+    """
+    last_loaded = con.execute("SELECT max(trade_date) FROM trading_days WHERE exchange = ?", [exchange]).fetchone()[0]
+    if last_loaded is None:
+        return [], set(), 0
+    found = con.execute(
+        """SELECT c.security_id, c.ex_date, c.purpose, c.amount, c.known_on,
+                  arg_max(p.close, p.trade_date) FILTER (p.trade_date < c.ex_date) AS last_close,
+                  max(p.trade_date) FILTER (p.trade_date < c.ex_date) AS last_date,
+                  max(p.open) FILTER (p.trade_date = c.ex_date) AS open,
+                  max(p.close) FILTER (p.trade_date = c.ex_date) AS close
+           FROM corporate_actions c JOIN prices_latest p
+             ON p.security_id = c.security_id AND p.exchange = c.exchange AND p.trade_date <= c.ex_date
+           WHERE c.exchange = ? AND c.action_type = 'RIGHTS' AND c.amount IS NOT NULL
+             AND c.ex_date BETWEEN ? AND ? AND p.trade_date BETWEEN ? AND ?
+           GROUP BY ALL ORDER BY c.known_on""",
+        # Until the ex-date's own session is loaded, the last close before it can still change.
+        [exchange, lo, min(hi, pd.Timestamp(last_loaded).date()), lo - timedelta(days=40), hi]).fetchall()
+    items, gaps, unconfirmed = {}, {}, 0
+    for sid, ex, purpose, price, known_on, last, last_date, o, c in found:
+        terms, key = rights_terms(purpose), (int(sid), pd.Timestamp(ex).date())
+        split = splits.get(key, 1.0)
+        if terms is None or not last or last <= 0 or price >= last * split:
+            continue
+        factor = (1 + terms[0] * price / last) / (1 / split + terms[0])
+        gap = (o, c, last) if c else None
+        if not confirmed_by_prices(factor, gap):
+            unconfirmed += 1
+            continue
+        if gap:
+            gaps[key] = gap
+        # Reworded listings of one issue: the latest wins.
+        items[key] = (*key, factor, max(known_on, publish_time(pd.Timestamp(last_date).date())))
+    kept, dropped = drop_double_listings(list(items.values()), gaps, rel_tol=1.0)   # any two this close are one issue
+    return kept, dropped, unconfirmed
 
 
 def derive_adjustments(con, exchange: str, dmin: date, dmax: date, res, publish_time) -> None:
@@ -291,6 +362,13 @@ def derive_adjustments(con, exchange: str, dmin: date, dmax: date, res, publish_
         elif dmin <= key[1] <= dmax:
             res.unconfirmed_actions = getattr(res, "unconfirmed_actions", 0) + 1
     confirmed, doubles = drop_double_listings(confirmed, gaps)
+    by_key = {item[:2]: item for item in confirmed}
+    rights, moved, unconfirmed = rights_factors(con, exchange, dmin - timedelta(days=SAME_SPLIT_DAYS),
+                                                dmax + timedelta(days=SAME_SPLIT_DAYS),
+                                                {k: v[2] for k, v in by_key.items()}, publish_time)
+    by_key.update({item[:2]: item for item in rights})
+    confirmed, doubles = list(by_key.values()), (doubles | moved) - by_key.keys()
+    res.unconfirmed_rights = getattr(res, "unconfirmed_rights", 0) + unconfirmed
     for key in sorted(doubles):
         # Applied by an earlier load: a newer version with factor 1 switches it off, and history stays.
         if not np.isclose(have.get(key + (listed,), 1.0), 1.0):
