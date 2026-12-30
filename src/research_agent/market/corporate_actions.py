@@ -40,9 +40,12 @@ RE_CONSOL = re.compile(r"(?:CONSOLIDATION|CONSOL)\w*.*?" + _RS + _NUM + r"\s*(?:
 RE_DIV = re.compile(r"(?:DIV(?:IDEND)?|\bDV|SPDV)\b[^/]*?" + _RS + _NUM)
 RE_DIV_WORD = re.compile(r"DIV|\bDV\b|SPDV|DVSPDV")
 RE_MEETING = re.compile(r"^(AGM|EGM|ANNUAL GENERAL MEETING|EXTRA ?ORDINARY GENERAL MEETING)$")
-RE_RIGHTS = re.compile(r"RIGHTS?(?![A-Z])")
+# NSE also writes RGHTS, RGHT, RHTS and RGTS. Works in DuckDB's regexp_matches too (no look-ahead there).
+RIGHTS_WORD = r"\bR(?:IGHT|GHT|HT|GT)S?"
+RIGHTS_LISTED = RIGHTS_WORD + r"(?:[^A-Z]|$)"
+RE_RIGHTS = re.compile(RIGHTS_LISTED)
 # 'RIGHTS 3:8@ PRM RS 267/-', 'RIGHTS97:1000@PRMRS140/-': new shares, held shares, premium over face value.
-RE_RIGHTS_TERMS = re.compile(r"RIGHTS?\s*-?\s*" + _NUM + r"\s*:\s*" + _NUM + r"\s*@?\s*PRE?M(?:IUM)?\s*" + _RS + _NUM)
+RE_RIGHTS_TERMS = re.compile(RIGHTS_WORD + r"\s*-?\s*" + _NUM + r"\s*:\s*" + _NUM + r"\s*@?\s*PRE?M(?:IUM)?\s*" + _RS + _NUM)
 
 
 def rights_terms(purpose: str) -> tuple[float, float] | None:
@@ -106,7 +109,7 @@ def load_corporate_actions(con, df: pd.DataFrame, exchange: str, res, known_on: 
         "SELECT security_id, ex_date, purpose FROM corporate_actions WHERE exchange = ?", [exchange]).fetchall()}
     unpriced = {(int(a), pd.Timestamp(b).date(), c) for a, b, c in con.execute(
         "SELECT security_id, ex_date, purpose FROM corporate_actions WHERE exchange = ? AND amount IS NULL "
-        "AND action_type IN ('RIGHTS', 'OTHER') AND purpose ILIKE '%RIGHT%'", [exchange]).fetchall()}
+        "AND action_type IN ('RIGHTS', 'OTHER') AND regexp_matches(upper(purpose), ?)", [exchange, RIGHTS_LISTED]).fetchall()}
     rows, prices, unknown = [], [], 0
     for r in df.itertuples(index=False):
         cands = sym[sym["value"] == r.symbol]

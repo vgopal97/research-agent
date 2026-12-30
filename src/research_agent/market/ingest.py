@@ -81,14 +81,14 @@ def fill_nse_rights(con, client: nse.NSEClient | None = None) -> loader.LoadResu
     try:
         for (d,) in con.execute(
                 """SELECT DISTINCT CAST(known_on AS DATE) FROM corporate_actions WHERE exchange = ? AND amount IS NULL
-                   AND action_type IN ('RIGHTS', 'OTHER') AND purpose ILIKE '%RIGHT%' ORDER BY 1""",
-                [nse.EXCHANGE]).fetchall():
+                   AND action_type IN ('RIGHTS', 'OTHER') AND regexp_matches(upper(purpose), ?) ORDER BY 1""",
+                [nse.EXCHANGE, ca.RIGHTS_LISTED]).fetchall():
             pr = client.pr_archive(d)
             if pr is None:
                 res.messages.append(f"no file for {d}")
                 continue
             df = nse.parse_pr_corporate_actions(pr)
-            ca.load_corporate_actions(con, df[df["purpose"].str.contains("RIGHT", case=False)], nse.EXCHANGE, res,
+            ca.load_corporate_actions(con, df[df["purpose"].str.upper().str.contains(ca.RIGHTS_LISTED)], nse.EXCHANGE, res,
                                       nse.publish_time(d))
         for (ex,) in con.execute("SELECT DISTINCT ex_date FROM corporate_actions WHERE exchange = ? AND action_type = 'RIGHTS' "
                                  "AND amount IS NOT NULL ORDER BY 1", [nse.EXCHANGE]).fetchall():

@@ -499,9 +499,12 @@ def test_rights_terms_in_nse_wordings():
     for text, want in {"RIGHTS 3:8@ PRM RS 267/-": (3 / 8, 267), "RIGHTS97:1000@PRMRS140/-": (0.097, 140),
                        "RIGHTS1:11 @PRM RS107.10": (1 / 11, 107.1), "RIGHTS 3:2 @PRM RE 0.63": (1.5, 0.63),
                        "RIGHTS 3:20 @ PRM RS 133/": (0.15, 133), "RIGHTS 1:5 @ PREMIUM RS 100/-": (0.2, 100),
+                       "RGTS 277:630PRM RS 11.50": (277 / 630, 11.5), "RHTS 161:250@PRM RE 0.45": (0.644, 0.45),
+                       "RGHT 36:311 @PRM RS 3.86": (36 / 311, 3.86), "RGHTS 2:7 @PRM RS 3496/-": (2 / 7, 3496),
                        "RIGHTS 5:9": None, "RIGHTS- 7CCPS/ 7WRNTS:40": None, "BONUS 1:1": None}.items():
         assert ca.rights_terms(text) == (want and pytest.approx(want)), text
-    assert ca.parse_purpose("RIGHTS97:1000@PRMRS140/-")[0]["action_type"] == "RIGHTS"
+    for text in ("RIGHTS97:1000@PRMRS140/-", "RGHTS 1:6 @PRM RS 110/-", "RHTS 161:250@PRM RE 0.45", "RGTS 277:630PRM RS 11.50"):
+        assert ca.parse_purpose(text)[0]["action_type"] == "RIGHTS"
 
 
 # Real issues: purpose, face value, last close, open and close on the ex-date (None: no trade), factor.
@@ -510,6 +513,7 @@ RIGHTS = {
     "GENESYS": ("RIGHTS 3:5 @PRM RS 45/-", 5, 328.7, 215.05, 229.0, 0.6820),      # was guessed as 2/3 from the gap
     "MAHLOG": ("RIGHTS 3:8@ PRM RS 267/-", 10, 407.65, 370.0, 358.1, 0.9126),
     "JFLLIFE": ("RIGHTS 1:1 @ PRM RS 0/-", 10, 11.0, None, None, 0.9545),
+    "HCC": ("RGTS 277:630PRM RS 11.50", 1, 25.94, 19.99, 19.9, 0.8418),
     "WOMANCART": ("RIGHTS97:1000@PRMRS140/-", 10, 106.15, 107.0, 116.65, None),   # above the market price
     "GANGAFORGE": ("RIGHTS 3:2 @PRM RE 0.63", 1, 2.48, 2.33, 2.36, None),         # no such gap in the prices
     "PRAXIS": ("RIGHTS 5:9", 5, 4.93, 4.93, 4.69, None),                          # no price given
@@ -545,7 +549,7 @@ def rights(tmp_path):
             if cl:
                 con.execute("INSERT INTO prices_daily VALUES (?, 'NSE', ?, 'EQ', ?, ?, ?, ?, NULL, 1, 1, 1, 'INR', ?, 'x')",
                             [sid, d, op, op, op, cl, datetime(d.year, d.month, d.day, 14)]).fetchall()
-        kind = "OTHER" if sym == "WOMANCART" else "RIGHTS"
+        kind = "OTHER" if sym in ("WOMANCART", "HCC") else "RIGHTS"
         con.execute("INSERT INTO corporate_actions VALUES (?, 'NSE', ?, NULL, ?, NULL, NULL, ?, TIMESTAMP '2026-03-05 14:00', 'x')",
                     [sid, EX, kind, purpose]).fetchall()
     con.execute("INSERT INTO price_adjustments VALUES (2, 'NSE', ?, 2/3.0, 'gap_inferred', TIMESTAMP '2026-03-09 14:00')", [EX]).fetchall()
