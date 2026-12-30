@@ -420,3 +420,47 @@ def test_nse_weekend_sessions_are_asked_for():
 
     ingest.ingest_nse_indices(db.connect(":memory:"), date(2026, 1, 30), date(2026, 2, 2), Client())
     assert date(2026, 2, 1) in asked and len(asked) == 4 == len(list(nse_adapter.calendar_days(asked[0], asked[-1])))
+
+
+def test_a_split_listed_under_two_dates_is_applied_once(nse, tmp_path):
+    """AJMERA, January 2026: NSE listed its split for the 14th and the 15th, and it didn't trade on the 15th."""
+    con = db.connect(tmp_path / "m.duckdb")
+    d = [date(2026, 1, 12), date(2026, 1, 13), date(2026, 1, 14), date(2026, 1, 16)]
+    con.execute("INSERT INTO securities VALUES (1, 'A', now()::TIMESTAMP), (2, 'B', now()::TIMESTAMP)").fetchall()
+    for sid, closes in ((1, [1000, 1000, 200, 200]), (2, [50, 50, 50, 50])):
+        for day, c in zip(d, closes):
+            con.execute("""INSERT INTO prices_daily VALUES (?, 'NSE', ?, 'EQ', ?, ?, ?, ?, NULL, 1, 1, 1, 'INR', ?, 'x')""",
+                        [sid, day, c, c, c, c, datetime(2026, 1, 16)]).fetchall()
+
+    def action(day):
+        con.execute("INSERT INTO corporate_actions VALUES (1, 'NSE', ?, NULL, 'SPLIT', 0.2, NULL, 'FVSPLT ' || ?, ?, 'x')",
+                    [day, str(day), datetime(2026, 1, 1)]).fetchall()
+
+    def derive(lo, hi):
+        res = ingest.loader.start_load(con, "t", {})
+        ca.derive_adjustments(con, "NSE", lo, hi, res, lambda x: datetime(x.year, x.month, x.day, 14))
+        return res
+
+    def applied():
+        return rows(con, "SELECT ex_date, factor FROM price_adjustments_latest WHERE NOT abs(factor - 1) < 1e-9 ORDER BY 1")
+
+    action(date(2026, 1, 15))
+    derive(date(2026, 1, 15), date(2026, 1, 15))                  # only the wrong date known: applied for now
+    assert applied() == [(date(2026, 1, 15), 0.2)]
+    action(date(2026, 1, 14))
+    derive(date(2026, 1, 14), date(2026, 1, 14))                  # the right one arrives: the other is switched off
+    assert applied() == [(date(2026, 1, 14), 0.2)]
+    assert derive(date(2026, 1, 12), date(2026, 1, 16)).adjustments == 0        # settled: nothing more to write
+    px = live.price_series(con, 1, "NSE", d[0], d[-1], datetime(2030, 1, 1))
+    assert list(px["adj_close"].round(6)) == [200] * 4
+
+
+def test_one_vendor_listing_a_dividend_twice_counts_once(tmp_path, us):
+    con = db.connect(tmp_path / "m.duckdb")
+    ingest.ingest_us_reference(con, client=FakeMassive(us))
+    ingest.ingest_us_equities(con, us.days[0], us.days[3], client=FakeMassive(us))
+    res = ingest.loader.start_load(con, "alpaca_corporate_actions", {})
+    ca.load_parsed_actions(con, alpaca.parse_corporate_actions({"cash_dividends": [
+        {"symbol": "SPY", "rate": x, "ex_date": us.days[2].isoformat()} for x in (0.052193, 0.0521938, 0.4)]}),
+        "US", res, lambda d: datetime(d.year, d.month, d.day))
+    assert res.rows_new == 2

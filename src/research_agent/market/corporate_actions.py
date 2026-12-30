@@ -175,7 +175,7 @@ def load_parsed_actions(con, df: pd.DataFrame, exchange: str, res, publish_time)
         if r.action_type == "DIVIDEND" and not pd.isna(r.amount):
             dividends.setdefault((sid, r.ex_date), []).append(float(r.amount))
     listed = {k: already_listed(v, paid[k]) for k, v in dividends.items() if k in paid}
-    rows = []
+    rows, in_list = [], set()
     for sid, r in items:
         key = (sid, r.ex_date, r.purpose)
         if key in existing or (sid, r.ex_date, _group(r.action_type, r.factor, r.amount)) in stored:
@@ -185,6 +185,11 @@ def load_parsed_actions(con, df: pd.DataFrame, exchange: str, res, publish_time)
             continue
         if r.action_type == "DIVIDEND" and not pd.isna(r.amount) and round(float(r.amount), 4) in listed.get(key[:2], ()):
             continue
+        if r.action_type == "DIVIDEND" and not pd.isna(r.amount):
+            same = (sid, r.ex_date, round(float(r.amount), 4))      # one vendor lists it twice, rounded differently
+            if same in in_list:
+                continue
+            in_list.add(same)
         existing.add(key)
         declared = getattr(r, "declared", None)
         if declared is not None and not pd.isna(declared):
@@ -224,6 +229,30 @@ def confirmed_by_prices(factor: float, gap) -> bool:
     return any(abs(math.log(r / factor)) < abs(math.log(r)) for r in obs)
 
 
+def drop_double_listings(listed: list[tuple], gaps: dict) -> tuple[list[tuple], set[tuple]]:
+    """One split listed under two ex-dates a few days apart (NSE does this when a date moves) counts once.
+
+    listed: (security_id, ex_date, factor, known_on). Keeps the date whose price gap fits the ratio
+    best; a date without a trade can't be checked, so it loses to one that can. Returns (kept, the
+    dropped (security_id, ex_date) keys).
+    """
+    def misfit(item):
+        gap = gaps.get(item[:2])
+        if gap is None or not gap[2] or gap[2] <= 0:
+            return (1, 0.0, item[1])
+        obs = [abs(math.log(x / gap[2] / item[2])) for x in gap[:2] if x and x > 0]
+        return (0, min(obs, default=0.0), item[1])
+
+    kept, dropped = [], set()
+    for item in sorted(listed, key=misfit):
+        if any(k[0] == item[0] and abs((k[1] - item[1]).days) <= SAME_SPLIT_DAYS
+               and math.isclose(k[2], item[2], rel_tol=0.01) for k in kept):
+            dropped.add(item[:2])
+        else:
+            kept.append(item)
+    return kept, dropped
+
+
 def derive_adjustments(con, exchange: str, dmin: date, dmax: date, res, publish_time) -> None:
     """Write price_adjustments for ex-dates in [dmin, dmax] from corporate actions, then
     infer factors for large unexplained gaps. Safe to re-run."""
@@ -231,7 +260,8 @@ def derive_adjustments(con, exchange: str, dmin: date, dmax: date, res, publish_
     infer = markets.get(exchange)["infer_gaps"]
     now = utcnow()
     existing = con.execute(
-        "SELECT security_id, ex_date, source, factor FROM price_adjustments WHERE exchange = ?", [exchange]).fetchall()
+        "SELECT security_id, ex_date, source, factor FROM price_adjustments WHERE exchange = ? ORDER BY known_on",
+        [exchange]).fetchall()
     have = {(int(s), pd.Timestamp(d).date(), src): f for s, d, src, f in existing}
     rows = []
 
@@ -239,7 +269,8 @@ def derive_adjustments(con, exchange: str, dmin: date, dmax: date, res, publish_
     ca = con.execute(
         """SELECT security_id, ex_date, exp(sum(ln(factor))) AS factor, min(known_on) AS known_on
            FROM corporate_actions WHERE exchange = ? AND factor IS NOT NULL AND ex_date BETWEEN ? AND ?
-           GROUP BY security_id, ex_date""", [exchange, dmin, dmax]).fetchall()
+           GROUP BY security_id, ex_date""",
+        [exchange, dmin - timedelta(days=SAME_SPLIT_DAYS), dmax + timedelta(days=SAME_SPLIT_DAYS)]).fetchall()
     # Prices around each listed ex-date, to confirm the action really took effect that day
     # (ex-dates are sometimes postponed after being listed).
     gaps = {}
@@ -250,13 +281,23 @@ def derive_adjustments(con, exchange: str, dmin: date, dmax: date, res, publish_
                  FROM prices_latest WHERE exchange = ? AND trade_date BETWEEN ? AND ?
                  WINDOW w AS (PARTITION BY security_id ORDER BY trade_date))
                WHERE trade_date >= ?""",
-            [exchange, dmin - timedelta(days=40), dmax, dmin]).fetchall()
+            [exchange, dmin - timedelta(days=40), dmax, dmin - timedelta(days=SAME_SPLIT_DAYS)]).fetchall()
         gaps = {(int(a), pd.Timestamp(b).date()): (o, c, l) for a, b, o, c, l in g}
-    ca_keys = set()
+    ca_keys, confirmed = set(), []
     for sid, ex, factor, known_on in ca:
         key = (int(sid), pd.Timestamp(ex).date())
-        if not confirmed_by_prices(factor, gaps.get(key)):
+        if confirmed_by_prices(factor, gaps.get(key)):
+            confirmed.append((*key, factor, known_on))
+        elif dmin <= key[1] <= dmax:
             res.unconfirmed_actions = getattr(res, "unconfirmed_actions", 0) + 1
+    confirmed, doubles = drop_double_listings(confirmed, gaps)
+    for key in sorted(doubles):
+        # Applied by an earlier load: a newer version with factor 1 switches it off, and history stays.
+        if not np.isclose(have.get(key + (listed,), 1.0), 1.0):
+            rows.append((key[0], exchange, key[1], 1.0, listed, now))
+    for sid, ex, factor, known_on in confirmed:
+        key = (sid, ex)
+        if not dmin <= ex <= dmax:
             continue
         ca_keys.add(key)
         prev = have.get(key + (listed,))
