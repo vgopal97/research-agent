@@ -321,6 +321,12 @@ def derive_adjustments(con, exchange: str, dmin: date, dmax: date, res, publish_
             [exchange]).fetchall()}
         px = px[[(int(a), pd.Timestamp(b).date()) in dem for a, b in zip(px["security_id"], px["trade_date"])]]
     if not px.empty:
+        in_force: dict[int, set[date]] = {}      # ex-dates with a listed factor, stored before or added above
+        for (s, d, src), f in have.items():
+            if src == listed and (s, d) not in doubles and not np.isclose(f, 1.0):
+                in_force.setdefault(s, set()).add(d)
+        for s, d in ca_keys:
+            in_force.setdefault(s, set()).add(d)
         tdays = {pd.Timestamp(d).date() for (d,) in con.execute(
             "SELECT trade_date FROM trading_days WHERE exchange = ?", [exchange]).fetchall()}
         demergers = {(int(sid), pd.Timestamp(d).date()) for sid, d in con.execute(
@@ -335,6 +341,11 @@ def derive_adjustments(con, exchange: str, dmin: date, dmax: date, res, publish_
             sid, ex = int(r.security_id), pd.Timestamp(r.trade_date).date()
             last = pd.Timestamp(r.last_date).date()
             if (sid, ex) in ca_keys:
+                continue
+            if any(last < d < ex for d in in_force.get(sid, ())):
+                # The stock didn't trade on its ex-date, so the listed action shows up as today's gap.
+                if not np.isclose(have.get((sid, ex, "gap_inferred"), 1.0), 1.0):
+                    rows.append((sid, exchange, ex, 1.0, "gap_inferred", now))
                 continue
             between = pd.bdate_range(last + timedelta(days=1), ex - timedelta(days=1))
             if sum(1 for d in between if d.date() not in tdays) > MAX_UNEXPLAINED_WEEKDAYS:
