@@ -269,6 +269,33 @@ def test_live_price_us(tmp_path, us):
     assert out["prices"][0]["price_time"] == "2025-06-03 11:00 EDT" and out["not_found"] == ["SPY"]
 
 
+def test_previous_close_before_the_open_and_when_upstox_leaves_it_out(tmp_path, us, nse):
+    con = db.connect(tmp_path / "m.duckdb")
+    ingest.ingest_us_reference(con, client=FakeMassive(us))
+    ingest.ingest_us_equities(con, us.days[0], us.days[1], client=FakeMassive(us))
+    snap = {"NVDA": {"latestTrade": {"p": 110.0, "t": "2025-06-04T12:42:00Z"},              # 08:42 New York
+                     "dailyBar": {"o": 1, "h": 2, "l": 1, "c": 88.0, "v": 3, "t": "2025-06-03T04:00:00Z"},
+                     "prevDailyBar": {"c": 100.0, "t": "2025-06-02T04:00:00Z"}}}
+    [p] = live.live_price(con, ["NVDA"], "US", a_client(lambda r: httpx.Response(200, json=snap)))["prices"]
+    assert (p["change_from_prev_close"], p["prev_close_date"], p["session_date"]) == (0.25, "2025-06-03", "2025-06-03")
+
+    path, mkt, sym, isin = nse
+    con = db.connect_readonly(path)
+    want = con.execute("""SELECT p.close FROM prices_latest p JOIN security_ids i USING (security_id)
+                          WHERE i.id_type = 'NSE' AND i.value = ? AND p.trade_date = ?""", [sym, mkt.days[59]]).fetchall()[0][0]
+
+    def quote(day):
+        ts = int(datetime(day.year, day.month, day.day, tzinfo=timezone.utc).timestamp() * 1000)
+        return u_client(lambda r: httpx.Response(200, json={"data": {"x": {
+            "last_price": want * 1.1, "instrument_token": f"NSE_EQ|{isin}", "live_ohlc": {"open": 1, "ts": ts},
+            "prev_ohlc": None}}}))
+
+    [p] = live.live_price(con, [sym], "NSE", quote(mkt.days[60]))["prices"]
+    assert p["change_from_prev_close"] == 0.1 and p["prev_close_date"] == str(mkt.days[59])
+    [p] = live.live_price(con, [sym], "NSE", quote(mkt.days[60] + timedelta(days=30)))["prices"]
+    assert p["change_from_prev_close"] is None                    # our history is too old to be "yesterday"
+
+
 def test_worker_tool_needs_a_key_and_a_live_run(nse, store, monkeypatch):
     con = db.connect_readonly(nse[0])
     names = lambda tb: {t["name"] for t in tb.tools()}  # noqa: E731
