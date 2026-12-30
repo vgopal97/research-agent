@@ -34,7 +34,7 @@ def main(argv: list[str] | None = None) -> int:
     ld = sub.add_parser("load", help="run a load job")
     ld.add_argument("job", choices=["nse-equities", "nse-indices", "nifty500", "fx", "drivers", "all",
                                     "us-reference", "us-equities", "nasdaq100", "us-filings", "us-all",
-                                    "fix-us-dividends"])
+                                    "fix-us-dividends", "nse-rights"])
     ld.add_argument("--symbols", help="comma-separated tickers for us-filings (default: Nasdaq-100 members)")
     ld.add_argument("--source", choices=["auto", "alpaca", "massive"], default="auto",
                     help="us-equities: price vendor (auto: Alpaca if its keys are set, Massive as backup)")
@@ -226,6 +226,7 @@ def main(argv: list[str] | None = None) -> int:
                     "us-equities": lambda: {"auto": ingest.ingest_us_prices, "massive": ingest.ingest_us_equities,
                                             "alpaca": ingest.ingest_us_equities_alpaca}[a.source](con, a.start, a.end),
                     "fix-us-dividends": lambda: ingest.fix_us_dividends(con),
+                    "nse-rights": lambda: ingest.fill_nse_rights(con),
                     "nasdaq100": lambda: ingest.ingest_nasdaq100(con),
                     "us-filings": lambda: ingest.ingest_us_filings(con, filings_symbols()),
                 }

@@ -654,7 +654,12 @@ tests/                synthetic market with known answers (split, ISIN change, p
 - Tickers are never keys. `security_ids` keeps ISINs and symbols with first/last seen dates.
 - Prices are stored raw in their own currency. Adjusted prices are computed from
   `price_adjustments` at query time. Returns exclude dividends for now (dividends are stored
-  in `corporate_actions`). Rights issues are recorded but not adjusted.
+  in `corporate_actions`).
+- A rights issue scales older prices to the theoretical ex-rights price: with last close C, issue
+  price P (face value + premium) and r new shares per share held, the factor is
+  (C + r x P) / ((1 + r) x C). An issue at or above the market price, one without a stated price, and one
+  whose ex-date shows no such gap stay unadjusted; `ra check` lists them. `ra load nse-rights` fills in
+  issues stored before this rule. Upstox doesn't adjust for rights, so `ra prices check` allows for that.
 - NSE does not restate previous close on an ex-date, so split and bonus factors come from the
   exchange's corporate-action list (Bc file in the daily PR archive). A gap of more than ~22%
   that matches a common ratio within 4% is inferred as `gap_inferred` when the list has

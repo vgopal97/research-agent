@@ -491,3 +491,157 @@ def test_one_vendor_listing_a_dividend_twice_counts_once(tmp_path, us):
         {"symbol": "SPY", "rate": x, "ex_date": us.days[2].isoformat()} for x in (0.052193, 0.0521938, 0.4)]}),
         "US", res, lambda d: datetime(d.year, d.month, d.day))
     assert res.rows_new == 2
+
+
+# ---------------------------------------------------------------- rights issues
+
+def test_rights_terms_in_nse_wordings():
+    for text, want in {"RIGHTS 3:8@ PRM RS 267/-": (3 / 8, 267), "RIGHTS97:1000@PRMRS140/-": (0.097, 140),
+                       "RIGHTS1:11 @PRM RS107.10": (1 / 11, 107.1), "RIGHTS 3:2 @PRM RE 0.63": (1.5, 0.63),
+                       "RIGHTS 3:20 @ PRM RS 133/": (0.15, 133), "RIGHTS 1:5 @ PREMIUM RS 100/-": (0.2, 100),
+                       "RIGHTS 5:9": None, "RIGHTS- 7CCPS/ 7WRNTS:40": None, "BONUS 1:1": None}.items():
+        assert ca.rights_terms(text) == (want and pytest.approx(want)), text
+    assert ca.parse_purpose("RIGHTS97:1000@PRMRS140/-")[0]["action_type"] == "RIGHTS"
+
+
+# Real issues: purpose, face value, last close, open and close on the ex-date (None: no trade), factor.
+RIGHTS = {
+    "SADHNANIQ": ("RIGHTS 8:1 @ PRM RS 0/-", 1, 5.61, 1.66, 1.66, 0.2696),
+    "GENESYS": ("RIGHTS 3:5 @PRM RS 45/-", 5, 328.7, 215.05, 229.0, 0.6820),      # was guessed as 2/3 from the gap
+    "MAHLOG": ("RIGHTS 3:8@ PRM RS 267/-", 10, 407.65, 370.0, 358.1, 0.9126),
+    "JFLLIFE": ("RIGHTS 1:1 @ PRM RS 0/-", 10, 11.0, None, None, 0.9545),
+    "WOMANCART": ("RIGHTS97:1000@PRMRS140/-", 10, 106.15, 107.0, 116.65, None),   # above the market price
+    "GANGAFORGE": ("RIGHTS 3:2 @PRM RE 0.63", 1, 2.48, 2.33, 2.36, None),         # no such gap in the prices
+    "PRAXIS": ("RIGHTS 5:9", 5, 4.93, 4.93, 4.69, None),                          # no price given
+}
+CUM, LISTED, LAST, EX, NEXT = (date(2026, 3, d) for d in (4, 5, 6, 9, 10))
+
+
+def pr_zip(actions, faces):
+    import io
+    import zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("bc05032026.csv", "SERIES,SYMBOL,SECURITY,RECORD_DT,BC_STRT_DT,BC_END_DT,EX_DT,ND_STRT_DT,ND_END_DT,PURPOSE\n"
+                    + "".join(f"EQ,{s},x,{ex}, , ,{ex}, , ,{p}\n" for s, ex, p in actions))
+        zf.writestr("mcap05032026.csv", "Trade Date,Symbol,Series,Security Name,Category,Last Trade Date,Face Value(Rs.),"
+                    "Issue Size,Close Price/Paid up value(Rs.),Market Cap(Rs.)              \n"
+                    + "".join(f"05 MAR 2026,{s},{series},x,Listed,05 MAR 2026,{f},1,1,1\n" for s, series, f in faces))
+    return buf.getvalue()
+
+
+@pytest.fixture
+def rights(tmp_path):
+    """Prices around one ex-date, with the actions stored the old way (no issue price) and one guessed factor."""
+    con = db.connect(tmp_path / "m.duckdb")
+    for d in (CUM, LISTED, LAST, EX, NEXT):
+        con.execute("INSERT INTO trading_days VALUES ('NSE', ?)", [d]).fetchall()
+    for sid, (sym, (purpose, _, last, o, c, _)) in enumerate(RIGHTS.items(), 1):
+        con.execute("INSERT INTO securities VALUES (?, ?, now()::TIMESTAMP)", [sid, sym]).fetchall()
+        con.execute("INSERT INTO security_ids (security_id, id_type, value, first_seen, last_seen) VALUES (?, 'NSE', ?, ?, ?)",
+                    [sid, sym, CUM, NEXT]).fetchall()
+        after = c or last * 0.97
+        for d, op, cl in ((CUM, last, last), (LISTED, last, last), (LAST, last, last), (EX, o, c), (NEXT, after, after)):
+            if cl:
+                con.execute("INSERT INTO prices_daily VALUES (?, 'NSE', ?, 'EQ', ?, ?, ?, ?, NULL, 1, 1, 1, 'INR', ?, 'x')",
+                            [sid, d, op, op, op, cl, datetime(d.year, d.month, d.day, 14)]).fetchall()
+        kind = "OTHER" if sym == "WOMANCART" else "RIGHTS"
+        con.execute("INSERT INTO corporate_actions VALUES (?, 'NSE', ?, NULL, ?, NULL, NULL, ?, TIMESTAMP '2026-03-05 14:00', 'x')",
+                    [sid, EX, kind, purpose]).fetchall()
+    con.execute("INSERT INTO price_adjustments VALUES (2, 'NSE', ?, 2/3.0, 'gap_inferred', TIMESTAMP '2026-03-09 14:00')", [EX]).fetchall()
+    return con
+
+
+class PRClient:
+    def __init__(self, data):
+        self.data, self.asked = data, []
+
+    def pr_archive(self, d):
+        self.asked.append(d)
+        return self.data
+
+
+def rights_file(ex=EX):
+    return pr_zip([(s, ex, r[0]) for s, r in RIGHTS.items()],
+                  [("MAHLOG", "E1", 3)] + [(s, "SM" if s == "JFLLIFE" else "EQ", r[1]) for s, r in RIGHTS.items()])
+
+
+def in_force(con):
+    return {s: round(f, 4) for s, f in con.execute(
+        "SELECT i.value, a.factor FROM price_adjustments_latest a JOIN security_ids i USING (security_id)").fetchall()}
+
+
+def test_stored_rights_issues_get_their_price_and_factor(rights):
+    client = PRClient(rights_file())
+    res = ingest.fill_nse_rights(rights, client)
+    assert client.asked == [LISTED]
+    assert in_force(rights) == {s: r[5] for s, r in RIGHTS.items() if r[5]}      # GENESYS: the guess is replaced
+    assert res.unconfirmed_rights == 1
+    assert dict(rows(rights, "SELECT value, amount FROM corporate_actions JOIN security_ids USING (security_id) "
+                             "WHERE value IN ('MAHLOG', 'WOMANCART')")) == {"MAHLOG": 277.0, "WOMANCART": 150.0}
+    # Usable from the evening the last price before the ex-date was out, not earlier.
+    px = lambda as_of: live.price_series(rights, 1, "NSE", CUM, NEXT, as_of)["adj_close"].iloc[0]
+    assert px(datetime(2026, 3, 6, 13)) == 5.61 and px(datetime(2026, 3, 6, 15)) == pytest.approx(5.61 * 0.2696, abs=1e-3)
+    [listed] = [c for c in checks.run_checks(rights) if c["check"].startswith("rights issues not adjusted")]
+    assert {e[0] for e in listed["examples"]} == {"WOMANCART", "GANGAFORGE", "PRAXIS"}
+    assert ingest.fill_nse_rights(rights, client).adjustments == 0               # safe to run again
+
+
+def test_new_rights_issue_waits_for_its_ex_date_and_counts_once_when_moved(rights):
+    from research_agent.adapters import nse as nse_files
+    for t in ("corporate_actions", "price_adjustments"):
+        rights.execute(f"DELETE FROM {t}").fetchall()
+    rights.execute("DELETE FROM trading_days WHERE trade_date >= ?", [EX]).fetchall()
+
+    def load(ex, day):
+        res = ingest.loader.start_load(rights, "t", {})
+        ca.load_corporate_actions(rights, nse_files.parse_pr_corporate_actions(rights_file(ex)), "NSE", res, nse_files.publish_time(day))
+        ca.derive_adjustments(rights, "NSE", day, day, res, nse_files.publish_time)
+
+    load(EX, LAST)
+    assert in_force(rights) == {}
+    for d in (EX, NEXT):
+        rights.execute("INSERT INTO trading_days VALUES ('NSE', ?)", [d]).fetchall()
+    load(date(2026, 3, 12), EX)                                                   # listed again under a later date
+    rights.execute("INSERT INTO trading_days VALUES ('NSE', DATE '2026-03-12')").fetchall()
+    ingest.fill_nse_rights(rights, PRClient(None))
+    got = rows(rights, "SELECT value, ex_date FROM price_adjustments_latest JOIN security_ids USING (security_id) "
+                       "WHERE factor <> 1 AND value IN ('SADHNANIQ', 'GENESYS')")
+    assert sorted(got) == [("GENESYS", EX), ("SADHNANIQ", EX)]
+
+
+def test_rights_with_a_bonus_on_the_same_day(rights):
+    rights.execute("UPDATE corporate_actions SET amount = 6, purpose = 'RIGHTS 1:2 @ PRM RS 5/-' WHERE security_id = 1").fetchall()
+    rights.execute("INSERT INTO corporate_actions VALUES (1, 'NSE', ?, NULL, 'BONUS', 0.5, NULL, 'BONUS 1:1', "
+                   "TIMESTAMP '2026-03-05 14:00', 'x')", [EX]).fetchall()
+    rights.execute("UPDATE prices_daily SET close = 20 WHERE security_id = 1 AND trade_date < ?", [EX]).fetchall()
+    rights.execute("UPDATE prices_daily SET open = 9.2, close = 9.2 WHERE security_id = 1 AND trade_date >= ?", [EX]).fetchall()
+    res = ingest.loader.start_load(rights, "t", {})
+    ca.derive_adjustments(rights, "NSE", EX, EX, res, lambda d: datetime(d.year, d.month, d.day, 14))
+    assert in_force(rights)["SADHNANIQ"] == round((20 + 0.5 * 6) / 2.5 / 20, 4)
+
+
+def test_history_check_allows_for_upstox_ignoring_rights(rights, monkeypatch):
+    import pandas as pd
+    ingest.fill_nse_rights(rights, PRClient(rights_file()))
+    monkeypatch.setattr(live, "_isin", lambda con, sid: "INE0")
+
+    class Upstox:
+        def daily_candles(self, isin, start, end):
+            return pd.DataFrame({"close": self.closes}, index=pd.to_datetime([CUM, LISTED, LAST, EX, NEXT]))
+
+    up = Upstox()
+    up.closes = [5.61, 5.61, 5.61, 1.66, 1.66]
+    assert live.check_history(rights, ["SADHNANIQ"], CUM, NEXT, up)["clean"] == 1
+    up.closes = [5.61, 5.61, 5.61, 3.0, 3.0]                                      # neither our raw move nor our adjusted one
+    assert live.check_history(rights, ["SADHNANIQ"], CUM, NEXT, up)["problems"]
+
+
+def test_a_listing_with_two_actions_stores_both(rights):
+    from research_agent.adapters import nse as nse_files
+    data = pr_zip([("MAHLOG", date(2026, 3, 20), "DIV - RS 2 PER SH/BONUS 1:1")], [])
+    res = ingest.loader.start_load(rights, "t", {})
+    for _ in range(2):
+        ca.load_corporate_actions(rights, nse_files.parse_pr_corporate_actions(data), "NSE", res, datetime(2026, 3, 10, 14))
+    assert rows(rights, "SELECT action_type, factor, amount FROM corporate_actions WHERE ex_date = DATE '2026-03-20' ORDER BY 1") == [
+        ("BONUS", 0.5, None), ("DIVIDEND", None, 2.0)]

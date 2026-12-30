@@ -149,8 +149,22 @@ def parse_index_constituents(data: bytes) -> pd.DataFrame:
     })
 
 
+def _face_values(data: bytes) -> dict[str, float]:
+    """mcap file from the daily PR zip -> face value in rupees by symbol, for shares."""
+    raw = pd.read_csv(io.BytesIO(data), dtype=str, keep_default_na=False)
+    raw.columns = [c.strip() for c in raw.columns]
+    if not {"Symbol", "Series", "Face Value(Rs.)"} <= set(raw.columns):
+        log.warning("market-cap file has no face values; columns: %s", list(raw.columns))
+        return {}
+    raw = raw[raw["Series"].str.strip().isin(SERIES_PREFERENCE)]
+    face = _num(raw["Face Value(Rs.)"])
+    return {s: f for s, f in zip(raw["Symbol"].str.strip(), face) if f > 0}
+
+
 def parse_pr_corporate_actions(data: bytes) -> pd.DataFrame:
-    """Bc file from the daily PR zip -> symbol, ex_date, record_date, purpose.
+    """Bc file from the daily PR zip -> symbol, ex_date, record_date, purpose, face_value.
+
+    face_value (needed for the price of a rights issue) is that day's, from the zip's mcap file.
 
     Each action is listed once per series (EQ, BE, ...) and for several days before
     its ex-date; duplicates are dropped here and by the loader. Dates are DD/MM/YYYY in files
@@ -162,6 +176,8 @@ def parse_pr_corporate_actions(data: bytes) -> pd.DataFrame:
         if not names:
             return pd.DataFrame(columns=["symbol", "ex_date", "record_date", "purpose"])
         raw = pd.read_csv(io.BytesIO(zf.read(names[0])), dtype=str, keep_default_na=False)
+        mcap = [n for n in zf.namelist() if n.split("/")[-1].lower().startswith("mcap") and n.lower().endswith(".csv")]
+        faces = _face_values(zf.read(mcap[0])) if mcap else {}
     raw.columns = [c.strip() for c in raw.columns]
 
     def dt(col):
@@ -175,6 +191,7 @@ def parse_pr_corporate_actions(data: bytes) -> pd.DataFrame:
         "record_date": dt("RECORD_DT") if "RECORD_DT" in raw else None,
         "purpose": raw["PURPOSE"].str.strip(),
     })
+    df["face_value"] = df["symbol"].map(faces).astype(float)
     given = raw["EX_DT"].str.strip() != ""
     unread = raw.loc[given & df["ex_date"].isna(), "EX_DT"]
     if len(unread) > given.sum() / 2:

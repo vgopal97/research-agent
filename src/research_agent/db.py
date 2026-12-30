@@ -77,9 +77,9 @@ CREATE TABLE IF NOT EXISTS corporate_actions (
     exchange     VARCHAR NOT NULL,
     ex_date      DATE NOT NULL,
     record_date  DATE,
-    action_type  VARCHAR NOT NULL,   -- BONUS, SPLIT, CONSOLIDATION, DIVIDEND, RIGHTS, OTHER
+    action_type  VARCHAR NOT NULL,   -- BONUS, SPLIT, CONSOLIDATION, DIVIDEND, RIGHTS, DEMERGER, OTHER
     factor       DOUBLE,             -- price factor for BONUS/SPLIT/CONSOLIDATION
-    amount       DOUBLE,             -- cash per share for DIVIDEND
+    amount       DOUBLE,             -- cash per share for DIVIDEND, issue price for RIGHTS
     purpose      VARCHAR NOT NULL,   -- exchange's wording, kept for audit
     known_on     TIMESTAMP NOT NULL,
     load_id      VARCHAR NOT NULL

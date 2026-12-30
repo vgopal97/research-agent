@@ -27,9 +27,9 @@ ENTRIES = [
     },
     {
         "dataset": "price_adjustments",
-        "description": "Price adjustment factors for splits, bonuses and consolidations. Multiply raw "
+        "description": "Price adjustment factors for splits, bonuses, consolidations and rights issues. Multiply raw "
                        "prices before ex_date by factor. Use price_adjustments_latest for the best "
-                       "factor per ex-date. Rights issues and dividends are not adjusted.",
+                       "factor per ex-date. Dividends are not adjusted.",
         "synonyms": "split bonus consolidation adjustment factor ex-date face value adjusted price",
         "columns": "security_id, exchange, ex_date, factor, source (nse_bc, gap_inferred, manual), known_on",
         "grain": "one row per security per ex-date per source per version",
@@ -39,7 +39,8 @@ ENTRIES = [
     {
         "dataset": "corporate_actions",
         "description": "Corporate actions as announced by the exchange: bonus, stock split, "
-                       "consolidation, dividend (cash per share), rights, with ex-date and record date. "
+                       "consolidation, dividend, rights, with ex-date and record date. amount is the cash "
+                       "per share of a dividend or the issue price of a rights issue. "
                        "known_on is when the action first appeared in the exchange's list.",
         "synonyms": "dividend payout bonus split rights issue ex-date record date book closure "
                     "corporate announcement buyback",
