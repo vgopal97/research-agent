@@ -29,6 +29,7 @@ INFER_MIN_LOG_MOVE = 0.25     # only gaps bigger than ~22% down / 28% up are con
 INFER_LOG_TOL = 0.04          # observed ratio must be within ~4% of a common factor
 INFER_LOG_TOL_ISIN = 0.08     # looser when the ISIN changed that day (strong sign of a split)
 MAX_UNEXPLAINED_WEEKDAYS = 3
+SAME_SPLIT_DAYS = 7           # the same ratio this close together is one split, listed under two dates
 
 _NUM = r"(\d+(?:\.\d+)?)"
 _RS = r"(?:RS|RE|INR)\.?\s*"
@@ -152,6 +153,10 @@ def load_parsed_actions(con, df: pd.DataFrame, exchange: str, res, publish_time)
     stored = {(int(a), pd.Timestamp(b).date(), _group(t, f, m)) for a, b, t, f, m in con.execute(
         "SELECT security_id, ex_date, action_type, factor, amount FROM corporate_actions WHERE exchange = ? AND load_id <> ?",
         [exchange, res.load_id]).fetchall()}
+    splits: dict[int, list[tuple[date, float]]] = {}     # one split, dated a few days apart by two vendors
+    for a, b, f in con.execute("SELECT security_id, ex_date, factor FROM corporate_actions WHERE exchange = ? "
+                               "AND load_id <> ? AND factor IS NOT NULL", [exchange, res.load_id]).fetchall():
+        splits.setdefault(int(a), []).append((pd.Timestamp(b).date(), f))
     paid: dict[tuple, list[float]] = {}
     for a, b, m in con.execute("SELECT security_id, ex_date, amount FROM corporate_actions WHERE exchange = ? "
                                "AND load_id <> ? AND action_type = 'DIVIDEND' AND amount IS NOT NULL",
@@ -174,6 +179,9 @@ def load_parsed_actions(con, df: pd.DataFrame, exchange: str, res, publish_time)
     for sid, r in items:
         key = (sid, r.ex_date, r.purpose)
         if key in existing or (sid, r.ex_date, _group(r.action_type, r.factor, r.amount)) in stored:
+            continue
+        if not pd.isna(r.factor) and any(abs((d - r.ex_date).days) <= SAME_SPLIT_DAYS and math.isclose(f, r.factor, rel_tol=0.01)
+                                         for d, f in splits.get(sid, ())):
             continue
         if r.action_type == "DIVIDEND" and not pd.isna(r.amount) and round(float(r.amount), 4) in listed.get(key[:2], ()):
             continue

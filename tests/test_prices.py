@@ -394,3 +394,29 @@ def test_dividends_from_two_vendors_are_stored_once_and_old_doubles_can_be_clear
     assert amounts() == [0.01, 0.5, 1.74]
     ingest.fix_us_dividends(con, a_client(handler))               # safe to run again
     assert amounts() == [0.01, 0.5, 1.74]
+
+
+def test_a_split_dated_differently_by_the_second_vendor_counts_once(tmp_path, us):
+    con = db.connect(tmp_path / "m.duckdb")
+    ingest.ingest_us_reference(con, client=FakeMassive(us))
+    ingest.ingest_us_equities(con, us.days[170], us.days[190], client=FakeMassive(us))
+    res = ingest.loader.start_load(con, "alpaca_corporate_actions", {})
+    ca.load_parsed_actions(con, alpaca.parse_corporate_actions({"forward_splits": [
+        {"symbol": "NVDA", "old_rate": 1, "new_rate": 10, "ex_date": us.days[182].isoformat()},
+        {"symbol": "NVDA", "old_rate": 1, "new_rate": 2, "ex_date": us.days[184].isoformat()}]}), "US", res,
+        lambda d: datetime(d.year, d.month, d.day))
+    got = rows(con, "SELECT ex_date, factor FROM corporate_actions WHERE factor IS NOT NULL ORDER BY 1")
+    assert got == [(us.days[180], pytest.approx(0.1)), (us.days[184], 0.5)]
+
+
+def test_nse_weekend_sessions_are_asked_for():
+    from research_agent.adapters import nse as nse_adapter
+
+    asked = []
+
+    class Client:
+        def index_close(self, d):
+            asked.append(d)
+
+    ingest.ingest_nse_indices(db.connect(":memory:"), date(2026, 1, 30), date(2026, 2, 2), Client())
+    assert date(2026, 2, 1) in asked and len(asked) == 4 == len(list(nse_adapter.calendar_days(asked[0], asked[-1])))

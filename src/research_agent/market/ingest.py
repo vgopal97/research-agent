@@ -25,7 +25,7 @@ def ingest_nse_equities(con, start: date, end: date, client: nse.NSEClient | Non
     ca_res = loader.start_load(con, "nse_corporate_actions", {"start": start, "end": end})
     days_found, pr_missing, pr_unread = 0, 0, []
     try:
-        for d in nse.weekdays(start, end):
+        for d in nse.calendar_days(start, end):
             data = client.bhavcopy(d)
             if data is None:
                 log.info("no bhavcopy for %s (holiday?)", d)
@@ -71,7 +71,7 @@ def ingest_nse_indices(con, start: date, end: date, client: nse.NSEClient | None
     client = client or nse.NSEClient()
     res = loader.start_load(con, "nse_index_close", {"start": start, "end": end})
     try:
-        for d in nse.weekdays(start, end):
+        for d in nse.calendar_days(start, end):
             data = client.index_close(d)
             if data is None:
                 continue
