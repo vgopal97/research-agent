@@ -10,6 +10,7 @@ import pandas as pd
 
 MAX_CELLS = 3_000_000
 MAX_UNZIPPED = 300_000_000
+DITTO = {"〃", "″", '"', "''", "ditto", "do.", "-do-", "same as above", "as above", "同上"}
 
 
 def _clean(x) -> str:
@@ -26,6 +27,13 @@ def _header(names) -> list[str]:
             n, k = f"{base} ({k})", k + 1
         out.append(n)
     return out
+
+
+def _fill_ditto(df: pd.DataFrame) -> pd.DataFrame:
+    """A cell that only says "same as above" takes the value above it."""
+    same = df.apply(lambda s: s.str.lower().isin(DITTO))
+    same.iloc[:1] = False
+    return df.mask(same).ffill().where(same, df) if same.any(axis=None) else df
 
 
 def is_xlsx(raw: bytes) -> bool:
@@ -77,7 +85,7 @@ def sheet_frame(raw: bytes, sheet: str = "", skip: int = 0) -> pd.DataFrame:
     width = max(map(len, rows))
     rows = [r + [""] * (width - len(r)) for r in rows]
     df = pd.DataFrame(rows[1:], columns=_header(rows[0]), dtype=str)
-    return df[(df != "").any(axis=1)].reset_index(drop=True)
+    return _fill_ditto(df[(df != "").any(axis=1)].reset_index(drop=True))
 
 
 def html_tables(raw: bytes, encoding: str = "utf-8") -> list[pd.DataFrame]:
@@ -124,7 +132,7 @@ def html_tables(raw: bytes, encoding: str = "utf-8") -> list[pd.DataFrame]:
         while n < len(grid) - 1 and n < 4 and heads[n]:
             n += 1                                       # several header rows: join them
         names = [" ".join(dict.fromkeys(x for x in col if x)) for col in zip(*grid[:n])]
-        out.append(pd.DataFrame(grid[n:], columns=_header(names), dtype=str))
+        out.append(_fill_ditto(pd.DataFrame(grid[n:], columns=_header(names), dtype=str)))
     return out
 
 

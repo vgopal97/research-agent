@@ -6,6 +6,7 @@ from __future__ import annotations
 import io
 import json
 import re
+from datetime import timedelta
 
 import pandas as pd
 import pytest
@@ -303,6 +304,114 @@ def test_emailed_question_may_ask_for_data(store, market_db):
     finally:
         con.close()
     assert [w["kind"] for w in store.wakeups(tid)] == ["data"]
+
+
+def test_a_deadline_in_the_data_reaches_the_article(store, market_db, mdb, mkt, web):
+    tid = rare_earths(store)
+    soon, later = utcnow().date() + timedelta(days=12), utcnow().date() + timedelta(days=700)
+    spec = S.FeedSpec.model_validate({**TABLE_SPEC, "name": "export_rules", "title": "Export rule dates", "format": "csv",
+                                      "url": "https://pubs.minerals.gov/r.csv", "table_match": "", "unpivot": None,
+                                      "key": ["step"], "date_column": "day", "columns": [
+        {"name": "step", "source": "step", "required": True}, {"name": "day", "source": "day", "type": "date"}]})
+    web.set(spec.url, f"step,day\npause starts,2025-11-10\npause ends,{soon}\nreview,{later}\n".encode())
+    rid = store.add_data_request(topic_id=tid, drop_id=None, hypothesis_id="", need="Export rule dates", link="policy",
+                                 scope="in_scope")
+    fid = store.save_feed(spec.name, spec.model_dump(), "active", request_id=rid)
+    DS.run_feed(store, mdb, store.feed(fid))
+
+    class Silent(AnyModel):                       # never mentions the date
+        def complete(self, **kw):
+            if kw.get("schema") is P.COMPOSE_SCHEMA:
+                self.asked = kw["messages"][0]["content"]
+            return super().complete(**kw)
+
+    fake = Silent(mkt)
+    _, r = run(store, mdb, fake, tid)
+    ahead = r.ctx["dates_ahead"]
+    assert [d["date"] for d in ahead] == [str(soon)] and ahead[0]["evidence_id"] and "pause ends" in ahead[0]["rows"]
+    assert "doesn't mention these dates" in fake.asked and str(soon) in fake.asked
+    gate = lambda r: next(g for g in r.gates if g["gate"].startswith("dates still"))  # noqa: E731
+    assert not gate(r)["ok"] and str(soon) in gate(r)["detail"]
+
+    class Says(AnyModel):
+        def compose(self, prompt):
+            return {**super().compose(prompt), "weak_spots": [f"The pause ends on {soon:%B} {soon.day}."]}
+
+    _, r = run(store, mdb, Says(mkt), tid)
+    assert gate(r)["ok"]
+
+
+@pytest.mark.parametrize("said,ok", [
+    ("The pause ends on January 10.", True), ("ends Jan. 10, 2027", True), ("by 10 January", True),
+    ("by 10th Jan 2027", True), ("2027-01-10", True), ("on January 1", False), ("January 100", False),
+    ("ends in January", False), ("on June 10", False)])
+def test_ways_to_write_a_date(said, ok):
+    assert DM.names_date(said, "2027-01-10") is ok
+
+
+def test_filings_come_from_edgar_when_none_are_loaded(store, mdb, monkeypatch):
+    from research_agent.adapters import edgar
+
+    data = {"cik": "1", "filings": {"recent": {
+        "accessionNumber": ["a-1", "a-2"], "form": ["10-K", "8-K"], "filingDate": ["2025-02-20", "2025-05-08"],
+        "acceptanceDateTime": ["2025-02-20T17:00:00.000Z", "2025-05-08T08:00:00.000Z"], "reportDate": ["2024-12-31", ""],
+        "items": ["", "2.02"], "primaryDocument": ["k.htm", "e.htm"]}}}
+
+    class Client:
+        def tickers(self):
+            return {"fields": ["cik", "name", "ticker", "exchange"], "data": [[1, "X", sym, "NYSE"]]}
+
+        def submissions(self, cik):
+            return data if int(cik) == 1 else None
+
+    sym = "XCO"
+    monkeypatch.setattr(edgar, "EdgarClient", Client)
+    con = db.connect(mdb)
+    try:
+        con.execute("INSERT INTO securities VALUES (9001, 'X Corp', now())")
+        con.execute("INSERT INTO security_ids VALUES (9001, 'US', 'XCO', DATE '2024-01-01', DATE '2026-01-01')")
+        any_tb = Toolbox(con, store, rare_earths(store), None, as_of="2025-03-31")
+        any_tb.topic = store.get_topic(any_tb.topic_id)
+        got = json.loads(any_tb.call("filings", {"symbol": sym})[0].split("\n", 1)[1])
+        assert [f["form"] for f in got["filings"]] == ["10-K"]                 # the 8-K wasn't out yet
+        assert got["filings"][0]["after_close"] is True
+        any_tb.as_of = None
+        got = json.loads(any_tb.call("filings", {"symbol": sym, "forms": ["8-K"], "items": ["2.02"]})[0].split("\n", 1)[1])
+        assert got["count"] == 1
+        old = Toolbox(con, store, any_tb.topic_id, None)                       # a topic without the setting
+        assert "no filings loaded" in old.call("filings", {"symbol": sym})[0]
+    finally:
+        con.close()
+
+
+def test_daily_load_covers_the_stocks_on_the_map(store, market_db):
+    from research_agent.scheduler import _topic_symbols
+
+    tid = rare_earths(store)
+    store.replace_needs(tid, "k", [{"name": "n", "why": "w", "datasets": [], "stand_in": "", "status": "have", "detail": "",
+                                    "request_id": None, "listings": [
+        {"exchange": "US", "symbol": "MP", "security_id": 7, "name": "MP"}]}])
+    assert _topic_symbols(store, "US") == ["MP"] and _topic_symbols(store, "NSE") == []
+
+
+def test_waiting_stand_in_is_not_called_the_real_data(store):
+    tid = rare_earths(store)
+    rid = store.add_data_request(topic_id=tid, drop_id=None, hypothesis_id="", need="Magnet inventories", link="stocks",
+                                 scope="in_scope")
+    fid = store.save_feed("one_maker", S.FeedSpec.model_validate(
+        {**TABLE_SPEC, "name": "one_maker", "stand_in": "One maker, not the market"}).model_dump(), "awaiting_approval",
+        request_id=rid)
+    store.update_data_request(rid, status="awaiting_admin", feed_id=fid)
+    store.replace_needs(tid, "k", [{"name": "n", "why": "w", "datasets": [], "listings": [], "stand_in": "",
+                                    "status": "requested", "request_id": rid, "detail": ""}])
+    n = DM.sync(store, tid)[0]
+    assert n["status"] == "awaiting_admin" and "partial source" in n["detail"] and "One maker" in n["detail"]
+
+
+def test_same_as_above_cells_are_filled():
+    page = ("<table><tr><th>Element</th><th>Forms</th></tr><tr><td>Sm</td><td>metal</td></tr>"
+            "<tr><td>Gd</td><td>同上</td></tr><tr><td>Tb</td><td>Ditto</td></tr><tr><td>Dy</td><td></td></tr></table>")
+    assert list(tables.html_tables(page.encode())[0].Forms) == ["metal", "metal", "metal", ""]
 
 
 # ---------------------------------------------------------------- stock topics are as they were

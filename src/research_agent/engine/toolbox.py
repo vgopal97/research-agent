@@ -16,7 +16,7 @@ from research_agent.state.store import Store
 from research_agent.tools.catalog_search import catalog_search
 from research_agent.tools.common import ToolError
 from research_agent.tools.event_study import event_study
-from research_agent.tools.filings import filings
+from research_agent.tools.filings import filings, from_edgar
 from research_agent.tools.price_stats import price_stats
 from research_agent.tools.series import TOOL as SERIES_TOOL
 from research_agent.tools.series import series_stats
@@ -156,7 +156,7 @@ class Toolbox:
                                    exchange=a.get("exchange", "NSE"), as_of=self.as_of)
             if name == "filings":
                 return filings(cur, a["symbol"], forms=a.get("forms"), items=a.get("items"), start=a.get("start"),
-                               end=a.get("end"), as_of=self.as_of)
+                               end=a.get("end"), as_of=self.as_of, fetch=from_edgar if self.any_data else None)
             if name == "live_price":
                 if self.as_of is not None:
                     raise ToolError("live prices are not available in a back-dated run")

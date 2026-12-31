@@ -13,11 +13,39 @@ MAX_ROWS = 50
 ET = ZoneInfo("America/New_York")
 
 
+def from_edgar(con, security_id: int, symbol: str) -> pd.DataFrame:
+    """A company's recent filings straight from EDGAR, for a stock the daily load doesn't cover yet."""
+    import httpx
+
+    from research_agent.adapters import edgar
+
+    try:
+        client = edgar.EdgarClient()
+        row = con.execute("SELECT value FROM security_ids WHERE security_id = ? AND id_type = 'CIK'",
+                          [security_id]).fetchone()
+        cik = row[0] if row else None
+        if cik is None:
+            t = client.tickers()
+            m = edgar.parse_tickers(t) if t else pd.DataFrame(columns=["ticker", "cik"])
+            cik = next(iter(m.loc[m["ticker"] == symbol, "cik"]), None)
+        data = client.submissions(cik) if cik else None
+    except (edgar.MissingUserAgent, httpx.HTTPError) as e:
+        raise ToolError(f"no filings loaded for {symbol}, and EDGAR can't be read now ({e.__class__.__name__})") from None
+    if not data:
+        raise ToolError(f"EDGAR lists no filings under {symbol} (funds file under their trust, not their ticker)")
+    df = edgar.parse_submissions(data)
+    df["known_on"] = [pd.Timestamp(r.accepted_at) if pd.notna(r.accepted_at)
+                      else pd.Timestamp(r.filing_date) + pd.Timedelta(hours=23, minutes=59, seconds=59)
+                      for r in df.itertuples()]
+    return df
+
+
 def filings(con, symbol: str, forms: list[str] | None = None, items: list[str] | None = None,
-            start=None, end=None, as_of=None) -> dict:
+            start=None, end=None, as_of=None, fetch=None) -> dict:
     """Filings known at as_of. `items` filters 8-K items, e.g. ["2.02"] for results announcements.
     Each row's `event` (UTC timestamp) can be passed straight to event_study, which moves
-    filings accepted after the 16:00 New York close to the next session."""
+    filings accepted after the 16:00 New York close to the next session.
+    fetch(con, security_id, symbol) gets the list from EDGAR for a stock we hold no filings for."""
     asof = to_asof(as_of)
     sid, sym, name = resolve(con, symbol, "US")
     q = ["SELECT form, filing_date, accepted_at, report_date, items, accession FROM filings "
@@ -34,7 +62,17 @@ def filings(con, symbol: str, forms: list[str] | None = None, items: list[str] |
         params.append(to_date(end))
     df = con.execute(" ".join(q) + " ORDER BY filing_date DESC", params).df()
     if df.empty and not con.execute("SELECT count(*) FROM filings WHERE security_id = ?", [sid]).fetchall()[0][0]:
-        raise ToolError(f"no filings loaded for {sym}; run `ra load us-filings --symbols {sym}`")
+        if fetch is None:
+            raise ToolError(f"no filings loaded for {sym}; run `ra load us-filings --symbols {sym}`")
+        df = fetch(con, sid, sym)
+        df = df[df["known_on"] <= pd.Timestamp(asof)]
+        if forms:
+            df = df[df["form"].isin([f.upper() for f in forms])]
+        if start:
+            df = df[df["filing_date"] >= to_date(start)]
+        if end:
+            df = df[df["filing_date"] <= to_date(end)]
+        df = df.sort_values("filing_date", ascending=False)
     if items:
         want = set(items)
         df = df[df["items"].fillna("").map(lambda s: bool(want & set(x.strip() for x in s.split(","))))]

@@ -10,7 +10,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from datetime import timedelta
+import re
+from datetime import date, timedelta
 
 from research_agent.engine.llm import LLMError
 from research_agent.state.store import StateError, Store, utcnow
@@ -21,6 +22,9 @@ log = logging.getLogger(__name__)
 MAX_NEEDS = 10
 MAX_REQUESTS = 5            # each is a data-agent job that costs money
 WAIT_DAYS = 30
+DATES_AHEAD_DAYS = 180
+MAX_DATES_PER_TABLE = 5     # more than this is a forecast series, not a deadline
+MAX_DATES_AHEAD = 8
 
 SYSTEM = """You plan the data for an investment research question. The subject can be anything: a company, a
 metal, a currency, a bond, a fund, a sector, or an event that could move investments (a war, sanctions, an
@@ -191,9 +195,55 @@ def _state(store: Store, n: dict, r: dict) -> dict:
         why, bare = "looking for the real data", "requested"
     elif st == "awaiting_admin":
         why, bare = "a source of the real data waits for the admin's approval", "awaiting_admin"
+        gap = _feed_gap(store, r)
+        if gap:
+            why = f"a partial source waits for the admin's approval, not the full data: {gap}"[:400]
     else:
         why, bare = f"the real data wasn't found: {detail.split(' | scout:')[0]}"[:400], "missing"
     return {"status": "stand_in" if has else bare, "detail": f"R{r['request_id']}: {why}"}
+
+
+def _feed_gap(store: Store, r: dict) -> str:
+    """How the feed built for a request differs from what was asked, if it is only a stand-in."""
+    try:
+        return (store.feed(r["feed_id"])["spec"].get("stand_in") or "") if r["feed_id"] else ""
+    except StateError:
+        return ""
+
+
+def dates_ahead(store: Store, tb, topic_id: int, today: date) -> list[dict]:
+    """Dates still to come in the tables fetched for this topic (a rule that ends, a vote), as citable evidence.
+    Code looks for them, so a deadline in the data can't be missed because no worker asked."""
+    ids = {r["request_id"] for r in store.data_requests(topic_id=topic_id)}
+    out = []
+    for f in store.feeds():
+        col = f["spec"].get("date_column")
+        if f["request_id"] not in ids or f["status"] not in ("active", "one_off") or not col:
+            continue
+        table = f"scratch_{f['name']}" if f["status"] == "one_off" else f"ds_{f['name']}_latest"
+        where = f"\"{col}\" > DATE '{today}' AND \"{col}\" <= DATE '{today + timedelta(days=DATES_AHEAD_DAYS)}'"
+        try:
+            days = [d for (d,) in tb.con.cursor().execute(
+                f'SELECT DISTINCT CAST("{col}" AS DATE) FROM "{table}" WHERE {where} ORDER BY 1').fetchall()]
+        except Exception as e:  # noqa: BLE001 - a missing table must not stop the round
+            log.info("dates ahead: %s: %s", table, e)
+            continue
+        if not 0 < len(days) <= MAX_DATES_PER_TABLE:
+            continue
+        text, eid, err = tb.call("sql", {"query": f'SELECT * FROM "{table}" WHERE {where} ORDER BY "{col}"'},
+                                 caller="context")
+        if not err:
+            out += [{"date": str(d), "table": table, "holds": f["spec"].get("title", ""), "evidence_id": eid,
+                     "rows": text.split("\n", 1)[1][:1500]} for d in days]
+    return sorted(out, key=lambda x: x["date"])[:MAX_DATES_AHEAD]
+
+
+def names_date(text: str, day: str) -> bool:
+    """Whether the text gives this date, in any usual way of writing it."""
+    d = date.fromisoformat(day)
+    m = r"Sep(?:t|tember)?\.?" if d.month == 9 else rf"{d:%b}(?:{f'{d:%B}'[3:]})?\.?"
+    return day in text or bool(re.search(rf"\b(?:{m}\s+{d.day}(?:st|nd|rd|th)?\b|{d.day}(?:st|nd|rd|th)?\s+{m}(?!\w))",
+                                         text, re.I))
 
 
 def view(rows: list[dict]) -> list[dict]:

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from research_agent.dataagent.service import data_notes
 from research_agent.engine import datamap
@@ -13,6 +14,7 @@ from research_agent.graph.agents import topic_slice
 from research_agent.state.store import Store
 
 MAX_STOCKS = 15
+IST = ZoneInfo("Asia/Kolkata")
 FIRST_DROP_LOOKBACK_DAYS = 90
 
 
@@ -93,6 +95,8 @@ def gather(store: Store, tb: Toolbox, topic: dict, drop_id: int) -> dict:
         "knowledge_graph": topic_slice(store, {**topic, "stocks": [*topic["stocks"], *mapped]}),
         # Only for topics about any subject: what the question needs, and what we have of it.
         **({"data_map": datamap.view(needs)} if needs else {}),
+        **({"dates_ahead": datamap.dates_ahead(store, tb, tid, datetime.now(IST).date())}
+           if needs and tb.as_of is None else {}),
     }
 
 

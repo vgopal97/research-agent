@@ -298,6 +298,8 @@ class DropRun:
             else "This is a new claim; no ledger view yet.",
             "Other workers (don't duplicate): " + ("; ".join(others) or "none"),
             *([f"data_map: {json.dumps(self.ctx['data_map'], default=str)}"] if self.ctx.get("data_map") else []),
+            *([f"dates_ahead (from the topic's own data): {json.dumps(self.ctx['dates_ahead'], default=str)}"]
+              if self.ctx.get("dates_ahead") else []),
             f"Stop rules: at most {self.llm.budget.gs.worker_max_tool_calls} tool calls; submit when the "
             "hypothesis is decided or the data can't decide it.",
         ])
@@ -647,6 +649,8 @@ class DropRun:
         }
         if self.ctx.get("data_map"):
             payload["data_map"] = self.ctx["data_map"]
+        if self.ctx.get("dates_ahead"):
+            payload["dates_ahead"] = self.ctx["dates_ahead"]
         prompt = (f"Write drop {self.ctx['drop_number']} for the stakeholders from this material (JSON):\n"
                   f"{json.dumps(payload, indent=1, default=str)}\n\n{P.COMPOSE_RULES}")
         is_open = {c["finding_id"] for c in so_far if c["standing"] == "open"}
@@ -660,7 +664,8 @@ class DropRun:
 
         out, bad, firm = write(prompt)
         odds = self.odds_problem(out)
-        if bad or firm or odds:
+        silent = self.dates_left_out(out)
+        if bad or firm or odds or silent:
             self.checkpoint("compose revision")
             fix = []
             if bad:
@@ -673,6 +678,10 @@ class DropRun:
                            + "\n".join(f"- {b['where']}: {b['text']}" for b in firm))
             if odds:
                 fix.append(odds)
+            if silent:
+                fix.append("The draft doesn't mention these dates from dates_ahead. Say what hangs on each, in the "
+                           "answer or the first section, or say in weak_spots why it doesn't matter, with the date:\n"
+                           + "\n".join(f"- {d['date']} (E{d['evidence_id']}, {d['holds']})" for d in silent))
             out, bad, firm = write(prompt + "\n\nYour draft:\n" + json.dumps(out) + "\n\n" + "\n\n".join(fix)
                                    + "\n\nReturn the full JSON again.")
             if self.odds_problem(out):                   # no odds rather than wrong ones
@@ -715,6 +724,11 @@ class DropRun:
             elif not set(p["evidence_ids"]) & solid:
                 bad.append({"where": where, "text": "cites no tool output or filing"})
         return bad
+
+    def dates_left_out(self, out: dict) -> list[dict]:
+        """Dates still to come in the topic's data that neither the article nor the admin's notes mention."""
+        said = "\n".join([t for _, t, _ in self._texts(out)] + out["next_steps"] + out["weak_spots"])
+        return [d for d in self.ctx.get("dates_ahead") or [] if not datamap.names_date(said, d["date"])]
 
     @staticmethod
     def odds_problem(out: dict) -> str | None:
@@ -796,6 +810,10 @@ class DropRun:
                   "detail": f"{len(self.unverified)} untraced number(s), marked in the drop" if self.unverified else ""})
         g.append({"gate": "nothing open is stated as established", "ok": not self.overstated,
                   "detail": "; ".join(f"{o['where']} {o['text']}" for o in self.overstated)})
+        if self.ctx.get("dates_ahead"):
+            left = self.dates_left_out(self.composed)
+            g.append({"gate": "dates still to come are dealt with", "ok": not left,
+                      "detail": ", ".join(d["date"] for d in left)})
         thin = [r.hypothesis_id for r in self.results if r.finding and r.finding["result"] == "inconclusive"
                 and r.tool_calls < 5]
         g.append({"gate": "'no evidence' only after 5+ searches", "ok": not thin, "detail": ", ".join(thin)})

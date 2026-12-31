@@ -52,6 +52,10 @@ quarterly report): say in extract exactly which figures, entities and periods to
 fixed. A wide table with one column per year needs unpivot. Prefer a file or API to a page. A page or
 document on a site that isn't a government or international body has source.kind scrape.
 
+A request for a history or a trend isn't met by the latest period alone. Look at the date range in the test's
+rows: if the source takes a range or a list of periods, put it in the url or params; otherwise look for its
+bulk or archive file before settling for one period, and if one period is all there is, say so in stand_in.
+
 When the exact data isn't free, go down this list and stop at the first that works:
 1. a free source of the exact data, in any format above;
 2. a paid or keyed source of it, if it has a price the admin could accept (they are asked first);

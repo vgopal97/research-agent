@@ -61,6 +61,10 @@ data the question needs and what we have of it.
   companies. Listed companies and funds are one way to see the subject, and one way to invest in it.
 - have: use it. stand_in: it only moves with the real thing or covers part of it. A test on it says something
   about the stand-in; word the claim that way. requested, awaiting_admin, missing: plan no test that needs it.
+- dates_ahead lists dates still to come that code found in the topic's own data: a rule that starts or ends, a
+  vote, a release. When one bears on the question, plan for what happens on each side of it, and give the
+  date and what hangs on it in the answer or the first section, not only at the end. If one doesn't matter to
+  the answer, leave it out of the article and say why in weak_spots, with the date.
 - Workers also have series_stats, which compares any dated series from any table or listing.
 - When you write: call a stand-in what it is the first time you use it ("shares of the largest US miner, as
   a rough guide to the metal's price"). Name data that is missing once, where it matters to the answer, and
