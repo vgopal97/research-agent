@@ -1,7 +1,7 @@
 """Feed specs: what the data agent writes instead of code.
 
-A spec says where a file is (a URL template), how to read it (CSV, JSON, zipped CSV), which
-columns to keep with which types, the row key, and how to map rows to our securities. A
+A spec says where a file is (a URL template), how to read it (CSV, JSON, zipped CSV, Excel, a table
+on a web page, or a report whose figures a model copies out and code checks), which columns to keep with which types, the row key, and how to map rows to our securities. A
 generic runner does the rest, so nothing the model writes is ever executed."""
 
 from __future__ import annotations
@@ -19,13 +19,28 @@ import numpy as np
 import pandas as pd
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from research_agent.dataagent import fetch
+from research_agent.dataagent import extract as X
+from research_agent.dataagent import fetch, tables
 from research_agent.health import apis
 
 NAME_RE = r"^[a-z][a-z0-9_]{2,40}$"
 SOURCE_KINDS = ("official", "free_api", "rss", "paid", "scrape")
 AUTO_KINDS = ("official", "free_api", "rss")          # act and report; the rest wait for the admin
 MAX_DAYS_PER_RUN = 31
+PAGE_FORMATS = ("html_table", "document")             # read off a page: free of approval only on official sites
+
+
+class Unpivot(BaseModel):
+    """Turns a wide table (one column per year) into one row per year."""
+    columns: str = Field(description="regex for the headers to turn into rows, e.g. ^(19|20)\\d\\d$")
+    name_to: str = Field("period", description="source column that will hold the header")
+    value_to: str = Field("value", description="source column that will hold the cell")
+
+    @field_validator("columns")
+    @classmethod
+    def _regex(cls, v: str) -> str:
+        re.compile(v)
+        return v
 
 
 class Column(BaseModel):
@@ -58,9 +73,18 @@ class FeedSpec(BaseModel):
     url: str = Field(description="URL template; placeholders {d:%Y%m%d} (a date, any strftime) and "
                                  "{symbol} (per_symbol mode)")
     mode: Literal["daily", "snapshot", "per_symbol"] = "snapshot"
-    format: Literal["csv", "json", "zip_csv"] = "csv"
+    format: Literal["csv", "json", "zip_csv", "xlsx", "html_table", "document"] = Field("csv", description=
+        "xlsx: an Excel sheet. html_table: a table on a web page. document: a PDF or page whose figures must be "
+        "copied out of the text; columns, key and date_column are then set for you (entity, metric, period, "
+        "period_end, value, unit, quote)")
     csv_delimiter: str = ","
-    csv_skip_rows: int = Field(0, ge=0, le=50)
+    csv_skip_rows: int = Field(0, ge=0, le=50, description="rows above the header (csv, zip_csv, xlsx)")
+    sheet: str = Field("", description="xlsx: regex for the sheet name (empty: the first)")
+    table_match: str = Field("", description="html_table: regex for text in the table you want (empty: the first)")
+    extract: str = Field("", description="document: which figures to copy out, for which entities and periods")
+    unpivot: Unpivot | None = None
+    stand_in: str = Field("", description="only if this data stands in for what was asked: what it stands in for "
+                                          "and how it differs, in one sentence")
     json_path: str = Field("", description="dotted path to the list of records, e.g. data.rows")
     zip_member: str = Field("", description="regex for the CSV inside a zip (first match)")
     params: dict[str, str] = Field(default_factory=dict)
@@ -74,6 +98,23 @@ class FeedSpec(BaseModel):
     symbol: SymbolMap | None = None
     exchange: str = ""
     frequency: Literal["daily", "weekly", "monthly"] = "daily"
+
+    @model_validator(mode="before")
+    @classmethod
+    def _document_columns(cls, v):
+        if isinstance(v, dict) and v.get("format") == "document":
+            v = {**v, "columns": X.COLUMNS, "key": X.KEY, "date_column": "period_end", "symbol": None,
+                 "frequency": "weekly" if v.get("frequency", "daily") == "daily" else v["frequency"]}
+        return v
+
+    @field_validator("sheet", "table_match")
+    @classmethod
+    def _regex(cls, v: str) -> str:
+        try:
+            re.compile(v)
+        except re.error as e:
+            raise ValueError(f"not a valid regex: {e}") from None
+        return v
 
     @field_validator("url")
     @classmethod
@@ -107,6 +148,8 @@ class FeedSpec(BaseModel):
             raise ValueError("daily mode needs a {d:...} date placeholder in the url")
         if self.mode == "per_symbol" and "{symbol}" not in self.url:
             raise ValueError("per_symbol mode needs {symbol} in the url")
+        if self.format == "document" and (len(self.extract.strip()) < 10 or self.mode != "snapshot"):
+            raise ValueError("a document needs extract (what figures to copy out) and mode snapshot")
         if self.api_key_env and not (self.api_key_param or self.api_key_header):
             raise ValueError("api_key_env needs api_key_param or api_key_header")
         if self.api_key_env and self.source.kind not in ("paid", "free_api"):
@@ -154,6 +197,10 @@ def _records(spec: FeedSpec, raw: bytes) -> pd.DataFrame:
             if pick is None:
                 raise ValueError(f"no matching file in the zip ({', '.join(names[:10])})")
             raw = z.read(pick)
+    if spec.format == "xlsx":
+        return tables.sheet_frame(raw, spec.sheet, spec.csv_skip_rows)
+    if spec.format == "html_table":
+        return tables.html_frame(raw, spec.table_match)
     if spec.format in ("csv", "zip_csv"):
         return pd.read_csv(io.BytesIO(raw), sep=spec.csv_delimiter, skiprows=spec.csv_skip_rows, dtype=str,
                            skipinitialspace=True, on_bad_lines="skip")
@@ -170,9 +217,26 @@ def _records(spec: FeedSpec, raw: bytes) -> pd.DataFrame:
     return pd.DataFrame([r for r in data if isinstance(r, dict)]).astype(str)
 
 
-def _convert(col: Column, s: pd.Series) -> pd.Series:
+def _unpivot(u: Unpivot, df: pd.DataFrame) -> pd.DataFrame:
+    wide = [c for c in df.columns if re.search(u.columns, str(c))]
+    if not wide:
+        raise ValueError(f"unpivot: no header matches {u.columns!r}; the table has {list(df.columns)[:40]}")
+    out = df.melt(id_vars=[c for c in df.columns if c not in wide], value_vars=wide, var_name=u.name_to,
+                  value_name=u.value_to)
+    empty = out[u.value_to].isna() | out[u.value_to].astype(str).str.strip().isin(["", "-", "–", "—", "nan"])
+    return out[~empty].reset_index(drop=True)            # a wide table's blanks aren't rejected rows
+
+
+def _year_dates(s: pd.Series) -> pd.Series:
+    """'2024' means the end of that year, so yearly figures sort and compare as dates."""
+    return s.str.replace(r"^((?:19|20)\d\d)(?:\.0)?$", r"\1-12-31", regex=True)
+
+
+def _convert(col: Column, s: pd.Series, year_end: bool = False) -> pd.Series:
     s = s.astype(str).str.strip().replace({"": None, "-": None, "nan": None, "None": None, "NA": None})
     if col.type in ("date", "datetime"):
+        if year_end and not col.date_format:
+            s = _year_dates(s)
         v = pd.to_datetime(s, format=col.date_format, errors="coerce") if col.date_format else \
             pd.to_datetime(s, errors="coerce", format="mixed", dayfirst=False)
         return v.dt.date if col.type == "date" else v
@@ -182,15 +246,27 @@ def _convert(col: Column, s: pd.Series) -> pd.Series:
     return s
 
 
-def parse(spec: FeedSpec, raw: bytes, ctx: dict | None = None) -> tuple[pd.DataFrame, dict]:
-    """File bytes -> typed rows with the spec's output columns. Returns (df, stats)."""
-    df = _records(spec, raw)
+def parse(spec: FeedSpec, raw: bytes, ctx: dict | None = None, reader=None) -> tuple[pd.DataFrame, dict]:
+    """File bytes -> typed rows with the spec's output columns. Returns (df, stats).
+    reader(raw, what to look for) copies figures out of a document (dataagent/extract.py with a model)."""
+    refused = []
+    if spec.format == "document":
+        if reader is None:
+            raise NeedsModel("a document feed needs a model to read it")
+        df, info = reader(raw, spec.extract)
+        refused = info["refused"]
+    else:
+        df = _records(spec, raw)
     df.columns = [str(c).strip() for c in df.columns]
+    if spec.unpivot is not None:
+        df = _unpivot(spec.unpivot, df)
     lower = {c.lower(): c for c in df.columns}
+    year_end = spec.format in (*PAGE_FORMATS, "xlsx") or spec.unpivot is not None
     missing = [c.source for c in spec.columns if c.source not in df.columns and c.source.lower() not in lower]
     if missing:
         raise ValueError(f"columns not in the file: {missing}; the file has {list(df.columns)[:40]}")
-    out = pd.DataFrame({c.name: _convert(c, df[c.source if c.source in df.columns else lower[c.source.lower()]])
+    out = pd.DataFrame({c.name: _convert(c, df[c.source if c.source in df.columns else lower[c.source.lower()]],
+                                          year_end)
                         for c in spec.columns})
     if ctx and "symbol" in ctx and spec.symbol and out[spec.symbol.column].isna().all():
         out[spec.symbol.column] = ctx["symbol"]
@@ -198,7 +274,11 @@ def parse(spec: FeedSpec, raw: bytes, ctx: dict | None = None) -> tuple[pd.DataF
     req = [c.name for c in spec.columns if c.required]
     bad = out[req].isna().any(axis=1) if req else pd.Series(False, index=out.index)
     out = out[~bad].reset_index(drop=True)
-    return out, {"rows_in": n, "rows_rejected": int(bad.sum())}
+    return out, {"rows_in": n, "rows_rejected": int(bad.sum()), "refused": refused}
+
+
+class NeedsModel(RuntimeError):
+    """A document feed was run where no model is available; it isn't broken."""
 
 
 def api_key_args(spec: FeedSpec) -> tuple[dict, dict]:
@@ -217,10 +297,10 @@ def api_key_args(spec: FeedSpec) -> tuple[dict, dict]:
 
 
 def run(spec: FeedSpec, start: date | None = None, end: date | None = None, symbols: list[str] | None = None,
-        limit_urls: int | None = None) -> tuple[pd.DataFrame, dict]:
+        limit_urls: int | None = None, reader=None) -> tuple[pd.DataFrame, dict]:
     """Fetch and parse every URL the spec needs. Missing days (404 on a holiday) are skipped."""
     params, headers = api_key_args(spec)
-    frames, stats = [], {"urls": 0, "fetched": 0, "missing": 0, "rows_in": 0, "rows_rejected": 0, "errors": []}
+    frames, stats = [], {"urls": 0, "fetched": 0, "missing": 0, "rows_in": 0, "rows_rejected": 0, "errors": [], "refused": []}
     for url, ctx in urls_for(spec, start, end, symbols)[:limit_urls]:
         stats["urls"] += 1
         try:
@@ -234,7 +314,8 @@ def run(spec: FeedSpec, start: date | None = None, end: date | None = None, symb
             stats["errors"].append(msg.replace(key, "***") if key else msg)
             continue
         stats["fetched"] += 1
-        df, st = parse(spec, raw, ctx)
+        df, st = parse(spec, raw, ctx, reader)
+        stats["refused"] += st["refused"]
         stats["rows_in"] += st["rows_in"]
         stats["rows_rejected"] += st["rows_rejected"]
         frames.append(df)

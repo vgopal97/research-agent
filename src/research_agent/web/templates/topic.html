@@ -42,6 +42,7 @@
   <p style="white-space:pre-wrap; margin-top:0">{{ t.question }}</p>
   <table class="small">
     <tr><th>Stocks</th><td>{% for s in t.stocks %}<a class="chip" href="/health/graph?topic={{ t.topic_id }}&at={{ (s.exchange ~ ':' ~ s.symbol)|urlencode }}#gmap" title="{{ s.name or s.symbol }}{{ '' if s.security_id else ' (not found in market data yet)' }}: open its graph map">{{ s.exchange }}:{{ s.symbol }}{{ '' if s.security_id else ' ?' }}</a>{% else %}<span class="muted">none named</span>{% endfor %}</td></tr>
+    {% if c.any_data %}<tr><th>Subject</th><td>any: the agent works out which data it needs (below)</td></tr>{% endif %}
     <tr><th>Horizon</th><td>{{ t.horizon or "—" }}</td></tr>
     <tr><th>Out of scope</th><td style="white-space:pre-wrap">{{ t.out_of_scope or "—" }}</td></tr>
   </table>
@@ -61,6 +62,22 @@
   </table>
 </div>
 </div>
+
+{% if c.any_data %}
+<div class="card">
+  <h2>Data this question needs</h2>
+  {% if needs %}
+  <table><tr><th>Data</th><th>Status</th><th>Where</th><th>Note</th></tr>
+  {% for n in needs %}
+  <tr><td><strong>{{ n.name }}</strong><div class="small muted">{{ n.why }}</div></td>
+  <td><span class="badge">{{ {"have": "have it", "stand_in": "stand-in", "requested": "looking", "awaiting_admin": "needs your OK", "missing": "missing"}[n.status] }}</span></td>
+  <td class="small">{% for d in n.datasets %}<span class="chip">{{ d }}</span>{% endfor %}{% for x in n.listings %}<span class="chip" title="{{ x.name }}">{{ x.exchange }}:{{ x.symbol }}</span>{% endfor %}{% if not n.datasets and not n.listings %}—{% endif %}</td>
+  <td class="small">{{ n.stand_in }}{{ " " if n.stand_in and n.detail }}{{ n.detail or "" }}</td></tr>
+  {% endfor %}</table>
+  <p class="small" style="margin-bottom:0"><a href="/data">Data requests and feeds</a></p>
+  {% else %}<p class="empty">Worked out at the start of the first round.</p>{% endif %}
+</div>
+{% endif %}
 
 <div class="card">
   <h2>Wake-ups</h2>

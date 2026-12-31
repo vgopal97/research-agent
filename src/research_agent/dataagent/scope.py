@@ -41,6 +41,8 @@ def code_check(topic: dict, hypothesis_ids: set[str], hypothesis_id: str, need: 
         return f"cite a hypothesis of this drop's plan ({', '.join(sorted(hypothesis_ids))})"
     if not link or len(link.strip()) < 15:
         return "add one line on how this data links to the topic's stocks"
+    if (topic.get("config") or {}).get("any_data"):       # any subject: the scope model judges the link to the question
+        return None
     low = link.lower()
     names = set()
     for s in topic["stocks"]:

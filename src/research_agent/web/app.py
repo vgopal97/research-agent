@@ -24,6 +24,7 @@ from pydantic import ValidationError
 from research_agent.health import apis
 from research_agent.health import logs as HL
 from research_agent.health import status as H
+from research_agent.engine import datamap
 from research_agent.markets import MARKETS
 from research_agent.scheduler import next_scheduled_drop  # noqa: F401 - also used by tests
 from research_agent.state import schema as S
@@ -116,6 +117,7 @@ def parse_config(form) -> TopicConfig:
         first_drop_max_days=_num(form, "first_drop_max_days", 3),
         weekly_round_budget_usd=_num(form, "weekly_round_budget_usd", 15.0),
         max_wakeups=_num(form, "max_wakeups", 3),
+        any_data=_bool(form, "any_data"),
         web_searches_per_round=_num(form, "web_searches_per_round", 8),
         news_searches_per_round=_num(form, "news_searches_per_round", 10),
     )
@@ -190,7 +192,7 @@ def create_app(store: Store, password: str, market_db: str | Path | None = None)
     @app.get("/topics/new", response_class=HTMLResponse)
     def new_topic(request: Request, _=Depends(admin)):
         t = {"title": "", "question": "", "markets": ["NSE"], "horizon": "", "out_of_scope": "",
-             "stocks_text": "", "stakeholders_text": "", "config": store.get_settings().default_topic.model_dump()}
+             "stocks_text": "", "stakeholders_text": "", "config": {**store.get_settings().default_topic.model_dump(), "any_data": True}}
         return render(request, "topic_form.html", t=t, is_new=True, **form_ctx)
 
     async def _topic_fields(request: Request):
@@ -234,7 +236,8 @@ def create_app(store: Store, password: str, market_db: str | Path | None = None)
         t["month_spend"] = sum(d["cost_usd"] or 0 for d in drops if d["requested_at"] >= month_start)
         th = H.topic_health(store, t, utcnow(), H.scheduler_state(store),
                             {r["service"]: r for r in H.service_rows(store)})
-        return render(request, "topic.html", t=t, drops=drops, findings=store.findings(tid), health=th, wakeups=wakeups,
+        return render(request, "topic.html", t=t, drops=drops,
+                      needs=datamap.sync(store, tid) if t["config"]["any_data"] else [], findings=store.findings(tid), health=th, wakeups=wakeups,
                       backlog=store.backlog(tid), activity=store.activity(tid, 50),
                       actions=ACTIONS_BY_STATUS[t["status"]], labels=ACTION_LABELS, sources=SOURCES)
 

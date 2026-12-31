@@ -455,6 +455,31 @@ cache hits; per tool: calls, errors, cache hits, latency. Traces are JSON lines 
 `data/traces/YYYY-MM-DD.jsonl` (`RA_TRACE_DIR` to move, `RA_NO_TRACE=1` to switch off), tagged
 with topic, drop, worker and role, and never contain prompts or keys.
 
+## Topics about any subject
+
+A topic can be about anything: rare earth metals, gilts, freight, a policy. Tick **Any subject** on the
+topic form (new topics have it on; topics made before it existed keep working as stock topics until you
+turn it on). Markets and stocks are then optional, and no code is needed per subject:
+
+1. **Data map** (`engine/datamap.py`). On the first round, and when the question changes, the lead lists
+   the data the question needs. Code checks every table and listing it names, and asks the data agent for the
+   rest (at most 5 requests). The topic page shows each piece: have it, stand-in, looking, needs your OK, missing.
+2. **Finding it.** The data agent goes down one list: a free source of the exact data in any format, then a
+   paid or keyed one (you are asked first), then a labelled stand-in, else it says what it ruled out. Each
+   arrival wakes the topic.
+3. **Judging it.** `series_stats` compares any dated series from any table or listing. A finding that rests on a
+   stand-in counts as moderate at most, and the drop calls it a stand-in. Government and international bodies
+   of any country count as official sources for these topics.
+
+Feeds can now also read Excel sheets, tables on web pages (`html_table`, with `unpivot` for one column per
+year) and reports (`document`: PDF or page text). For a report, a model (`RA_EXTRACT_MODEL`, default the worker
+model) copies the figures out, and code keeps a figure only if its quote is in the document and the figure is in
+the quote; the quote stays in the table. It is read again only when the document changes. Web tables and
+reports from anyone but a public body need your approval. Limits: no old `.xls`, no scanned PDFs, no pages that
+need a login or build their tables with JavaScript.
+
+An emailed question on such a topic may open one data request; the answer follows once the data is in.
+
 ## Data agent and scout
 
 When a worker can't find data, it calls `request_data` with what it needs and one line on how it

@@ -22,6 +22,7 @@ import re
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from research_agent.markets import MARKETS
 from research_agent.state.store import Store
 
 log = logging.getLogger(__name__)
@@ -111,7 +112,8 @@ def book(store: Store, topic: dict, drop_id: int | None, items: list[dict], con,
                     continue
                 spec.update(symbol=sym, exchange=exch, security_id=stocks[sym]["security_id"])
             else:
-                exch = exch if exch in topic["markets"] else topic["markets"][0]
+                known = topic["markets"] or list(MARKETS)
+                exch = exch if exch in known else known[0]
                 if not 1 <= n <= MAX_SESSIONS:
                     out.append(f"not booked ({reason[:60]}): offset_sessions must be 1-{MAX_SESSIONS}")
                     continue

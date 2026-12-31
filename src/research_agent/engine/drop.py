@@ -26,6 +26,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from research_agent.engine import context as ctxmod
+from research_agent.engine import datamap
 from research_agent.engine import ledger as L
 from research_agent.engine import prompts as P
 from research_agent.engine import readiness as R
@@ -118,6 +119,7 @@ def source_of(e: dict) -> dict:
     span = f", {a['start']} to {a['end']}" if a.get("start") and a.get("end") else ""
     text = {"price_stats": f"Price history of {who}{span}", "event_study": f"Price moves of {who} around events",
             "filings": f"List of SEC filings by {who}{span}", "live_price": f"Latest price of {who}",
+            "series_stats": "Comparison of data series" + span,
             "sql": "Query of the research database"}.get(name, "Research database")
     return {"links": [], "text": text, "official": True}
 
@@ -160,6 +162,18 @@ class DropRun:
     def tid(self) -> int:
         return self.topic["topic_id"]
 
+    @property
+    def any_data(self) -> bool:
+        return bool(self.topic["config"].get("any_data"))
+
+    @property
+    def lead_system(self) -> str:
+        return P.LEAD_SYSTEM + P.LEAD_ANY if self.any_data else P.LEAD_SYSTEM
+
+    @property
+    def review_system(self) -> str:
+        return P.REVIEW_SYSTEM + P.REVIEW_ANY if self.any_data else P.REVIEW_SYSTEM
+
     def checkpoint(self, step: str) -> None:
         self.step = step
         self.llm.budget.check(step)
@@ -191,17 +205,17 @@ class DropRun:
         if self.ctx.get("woke_for"):
             prompt += ("\n\nThis round woke up for the reasons in woke_for (wake-ups you booked earlier): plan "
                        "the checks they name.")
-        plan = self.llm.json(role="plan", system=P.LEAD_SYSTEM, prompt=prompt, schema=P.PLAN_SCHEMA, effort="high")
+        plan = self.llm.json(role="plan", system=self.lead_system, prompt=prompt, schema=P.PLAN_SCHEMA, effort="high")
         issues = self.code_check_plan(plan)
         self.checkpoint("plan review")
-        review = self.llm.json(role="reviewer", system=P.REVIEW_SYSTEM, schema=P.REVIEW_SCHEMA, effort="low",
+        review = self.llm.json(role="reviewer", system=self.review_system, schema=P.REVIEW_SCHEMA, effort="low",
                                prompt=f"Brief:\n{self.ctx['question']}\n\nPlan:\n{json.dumps(plan, indent=1)}",
                                max_tokens=4000)
         reviewed = plan
         issues += [f"reviewer: {i}" for i in review.get("issues", []) if not review.get("ok")]
         if issues:
             self.checkpoint("plan revision")
-            plan = self.llm.json(role="plan", system=P.LEAD_SYSTEM, schema=P.PLAN_SCHEMA, effort="high",
+            plan = self.llm.json(role="plan", system=self.lead_system, schema=P.PLAN_SCHEMA, effort="high",
                                  prompt=prompt + "\n\nYour first plan:\n" + json.dumps(plan, indent=1)
                                  + "\n\nFix these issues:\n- " + "\n- ".join(issues))
             issues = self.code_check_plan(plan)
@@ -256,7 +270,7 @@ class DropRun:
         notes = [e["content"] for e in ev if e["source_type"] == "plan_note"]
         if notes:
             self.checkpoint("plan revision (admin comments)")
-            plan = self.llm.json(role="plan", system=P.LEAD_SYSTEM, schema=P.PLAN_SCHEMA, effort="high",
+            plan = self.llm.json(role="plan", system=self.lead_system, schema=P.PLAN_SCHEMA, effort="high",
                                  prompt=f"Research brief and current state (JSON):\n{ctxmod.as_text(self.ctx)}\n\n"
                                         f"Your plan:\n{json.dumps(plan, indent=1)}\n\nThe admin approved it with "
                                         "these comments (treat them as the admin's direction on scope, not as "
@@ -283,6 +297,7 @@ class DropRun:
             f"Current ledger view: {ledger_line['claim']} at {ledger_line['confidence']:.0%}" if ledger_line
             else "This is a new claim; no ledger view yet.",
             "Other workers (don't duplicate): " + ("; ".join(others) or "none"),
+            *([f"data_map: {json.dumps(self.ctx['data_map'], default=str)}"] if self.ctx.get("data_map") else []),
             f"Stop rules: at most {self.llm.budget.gs.worker_max_tool_calls} tool calls; submit when the "
             "hypothesis is decided or the data can't decide it.",
         ])
@@ -340,7 +355,8 @@ class DropRun:
             unverified = self.rests_on_web(f["evidence_ids"], f["kind"])
             ev = L.Evidence(direction=f["result"], bucket=f["strength"], origin=f["origin"] or f"worker:{r.hypothesis_id}",
                             kind=f["kind"], n_cases=f["n_cases"], out_of_sample=f["out_of_sample"],
-                            evidence_ids=tuple(f["evidence_ids"]), unverified=unverified)
+                            evidence_ids=tuple(f["evidence_ids"]), unverified=unverified,
+                            stand_in=self.any_data and self.rests_on_stand_in(f))
             up = L.update(current[fid]["log_odds"], [ev], seen)
             if up.counted:
                 kinds.add(L.UNVERIFIED_KIND if unverified else f["kind"])
@@ -376,6 +392,18 @@ class DropRun:
         ev = self.store.evidence(self.tid, ids=evidence_ids) if evidence_ids else []
         types = {e["source_type"] for e in ev if not e["source_ref"].startswith(("catalog_search ", "graph_lookup "))}
         return "web" in types and "filing" not in types and ("tool" not in types or kind in ("news", "sentiment"))
+
+    def rests_on_stand_in(self, finding: dict) -> bool:
+        """The worker said so, or every table its evidence comes from is a stand-in on the data map."""
+        if (finding.get("stand_in") or "").strip():
+            return True
+        tables = datamap.stand_in_tables(self.store.needs(self.tid))
+        ids = finding["evidence_ids"]
+        refs = [e["source_ref"] for e in (self.store.evidence(self.tid, ids=ids) if ids and tables else [])
+                if e["source_type"] == "tool" and e["source_ref"].startswith(("sql ", "series_stats "))]
+        used = {t for r in refs for t in re.findall(r"\b(?:ds|scratch)_[a-z0-9_]+", r)}
+        used = {t.removesuffix("_latest") for t in used}
+        return bool(used) and used <= tables
 
     def _graph(self, fn):
         """Graph bookkeeping. A failure is logged; the round's findings don't depend on it."""
@@ -497,7 +525,7 @@ class DropRun:
         }
         try:
             out = self.llm.json(
-                role="plan", system=P.LEAD_SYSTEM, schema=P.WAKEUP_SCHEMA, effort="low", max_tokens=3000,
+                role="plan", system=self.lead_system, schema=P.WAKEUP_SCHEMA, effort="low", max_tokens=3000,
                 prompt="Round finished (JSON):\n" + json.dumps(payload, indent=1, default=str) + "\n\n"
                        "Book a wake-up only when a later check will settle something this round could not: "
                        "for example a reaction after a stock's results, or a pattern that needs more sessions "
@@ -507,7 +535,12 @@ class DropRun:
         except LLMError as e:
             self.booked = [f"no booking: {e}"]
             return
-        self.booked = WK.book(self.store, self.topic, self.drop_id, out.get("schedule_wakeup", [])[:3],
+        topic = self.topic
+        if self.any_data:                        # results of a listing on the data map can be waited for too
+            named = {(s["exchange"], s["symbol"]) for s in topic["stocks"]}
+            topic = {**topic, "stocks": [*topic["stocks"], *(x for x in datamap.listings(self.store.needs(self.tid))
+                                                             if (x["exchange"], x["symbol"]) not in named)]}
+        self.booked = WK.book(self.store, topic, self.drop_id, out.get("schedule_wakeup", [])[:3],
                               self.market_con, utcnow())
         if self.booked:
             self.store.log(self.tid, "engine", "wakeup_booking", f"drop {self.drop_id}: " + "; ".join(self.booked))
@@ -612,6 +645,8 @@ class DropRun:
             "evidence": {f"E{i}": excerpt(tool_ev[i], said.get(i, "")) for i in sorted(cited) if i in tool_ev},
             "unverified_web": {f"E{i}": excerpt(web_ev[i], said.get(i, "")) for i in sorted(cited) if i in web_ev},
         }
+        if self.ctx.get("data_map"):
+            payload["data_map"] = self.ctx["data_map"]
         prompt = (f"Write drop {self.ctx['drop_number']} for the stakeholders from this material (JSON):\n"
                   f"{json.dumps(payload, indent=1, default=str)}\n\n{P.COMPOSE_RULES}")
         is_open = {c["finding_id"] for c in so_far if c["standing"] == "open"}
@@ -619,7 +654,7 @@ class DropRun:
         unsourced = [tool_ev[i] for i in tool_ev if i in new_ids]
 
         def write(p: str) -> tuple[dict, list[dict], list[dict]]:
-            out = without_ids(self.llm.json(role="compose", system=P.LEAD_SYSTEM, prompt=p, schema=P.COMPOSE_SCHEMA,
+            out = without_ids(self.llm.json(role="compose", system=self.lead_system, prompt=p, schema=P.COMPOSE_SCHEMA,
                                             effort="high", max_tokens=16000))
             return out, self.verify(out, tool_ev, unsourced), self.check_certainty(out, is_open, set(tool_ev))
 
@@ -646,9 +681,26 @@ class DropRun:
         # A search a worker ran but the drop doesn't use isn't a source of the drop.
         used = {i for _, _, ids in self._texts(out) for i in ids}
         used |= {i for u in view if u.get("unverified") for i in u["evidence_ids"]}
-        self.sources = {e["evidence_id"]: source_of(e) for e in old_ev + drop_ev
+        self.sources = {e["evidence_id"]: self.source_line(e) for e in old_ev + drop_ev
                         if e["source_type"] in ("tool", "filing", "web")
                         and (e["source_type"] != "web" or e["evidence_id"] in used)}
+
+    def source_line(self, e: dict) -> dict:
+        """source_of, and for a table the data agent loaded, the place its figures come from."""
+        out = source_of(e)
+        if not self.any_data or e["source_type"] != "tool" or not e["source_ref"].startswith(("sql ", "series_stats ")):
+            return out
+        links = []
+        for name in dict.fromkeys(re.findall(r"\b(?:ds|scratch)_([a-z0-9_]+?)(?:_latest)?\b", e["source_ref"])):
+            try:
+                spec = self.store.feed(name)["spec"]
+            except StateError:
+                continue
+            url = spec["url"] if "{" not in spec["url"] else spec["source"].get("homepage") or ""
+            if url.startswith(("https://", "http://")):
+                links.append({"url": url, "title": f"{spec['source']['name']}: {spec['title']}"
+                              + (" (a stand-in)" if spec.get("stand_in") else "")})
+        return {**out, "links": links[:4], "text": "" if links else out["text"]}
 
     @staticmethod
     def check_certainty(out: dict, is_open: set[int], solid: set[int]) -> list[dict]:
@@ -761,6 +813,9 @@ def run_drop(store: Store, llm: LLM, market_con, topic_id: int, drop_id: int, ou
     run = DropRun(store, llm, tb, topic, drop_id, market_con=market_con)
     try:
         run.checkpoint("context")
+        tb.topic = topic
+        if run.any_data and as_of is None and datamap.build(store, llm, market_con, topic, drop_id):
+            run.checkpoint("data map")
         run.ctx = ctxmod.gather(store, tb, topic, drop_id)
         if resuming:
             run.load_approved_plan()

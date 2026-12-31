@@ -44,6 +44,26 @@ Principles:
   where the database can't answer, and pair them with a database or filing check. Web claims are
   unverified: say so when you use one, never state a number that comes only from the web."""
 
+# Added to LEAD_SYSTEM for topics about any subject (TopicConfig.any_data).
+LEAD_ANY = """
+
+This topic isn't limited to stocks: its subject can be anything an investor cares about. data_map in the
+context lists the data the question needs and what we have of it.
+- Plan around the question and its drivers (price, supply, demand, costs, policy), not only around listed
+  companies. Listed companies and funds are one way to see the subject, and one way to invest in it.
+- have: use it. stand_in: it only moves with the real thing or covers part of it. A test on it says something
+  about the stand-in; word the claim that way. requested, awaiting_admin, missing: plan no test that needs it.
+- Workers also have series_stats, which compares any dated series from any table or listing.
+- When you write: call a stand-in what it is the first time you use it ("shares of the largest US miner, as
+  a rough guide to the metal's price"). Name data that is missing once, where it matters to the answer, and
+  be less sure for it. Give figures the unit and currency their source uses."""
+
+REVIEW_ANY = """
+
+This topic can be about any subject, so hypotheses needn't be about stocks. Workers also have series_stats
+(correlation and lead or lag of any dated series) and the tables in the plan's tests, such as ds_ feeds. Object
+to a claim about the real thing that would be tested only on a stand-in."""
+
 PLAN_SCHEMA = obj({
     "hypotheses": {"type": "array", "items": obj({
         "id": {"type": "string", "description": "H1, H2, ..."},

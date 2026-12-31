@@ -90,6 +90,25 @@ Rules:
   A finding that rests on web pages alone counts as weak, whatever strength you give it."""
 
 
+# Added for topics about any subject (TopicConfig.any_data).
+ANY_SUBJECT = """
+
+This topic isn't limited to stocks. Its subject can be anything, and data_map in your brief lists the data the
+question needs and where each piece is.
+- series_stats compares any dated series: listings, macro series, feeds (ds_ tables), figures from reports.
+- status stand_in means the data only moves with the real thing or covers part of it. You may test with it,
+  but the finding is about the stand-in: say so in the summary, and fill in stand_in. Code caps its strength.
+- status missing or requested: don't guess the figures. Test what the other data allows, or report blocked.
+- request_data links the data to the question; no stock needs to be named.
+- For tables whose rows have a quote column, read the quote before you use the figure, and give its period.
+- Documents of governments and international bodies count as official here."""
+SUBMIT_ANY = {**SUBMIT, "input_schema": {**SUBMIT["input_schema"], "properties": {
+    **SUBMIT["input_schema"]["properties"],
+    "stand_in": {"type": "string", "description": "If the evidence is a stand-in for what the hypothesis is about: "
+                                                  "what stands in for what, and how that can mislead. Else empty"}},
+    "required": [*SUBMIT["input_schema"]["required"], "stand_in"]}}
+
+
 @dataclass
 class WorkerResult:
     hypothesis_id: str
@@ -108,6 +127,7 @@ def _take_finding(call, res: WorkerResult) -> None:
 
 def run_worker(llm: LLM, tb: Toolbox, wb: WorkerBudget, hypothesis: dict, brief: str) -> WorkerResult:
     hid = hypothesis["id"]
+    system, submit = (SYSTEM + ANY_SUBJECT, SUBMIT_ANY) if tb.any_data else (SYSTEM, SUBMIT)
     res = WorkerResult(hid, None)
     messages: list = [{"role": "user", "content": brief}]
     seen_calls: dict[str, int] = {}
@@ -116,7 +136,7 @@ def run_worker(llm: LLM, tb: Toolbox, wb: WorkerBudget, hypothesis: dict, brief:
     nudged = warned = False
     try:
         while True:
-            reply = llm.create(role="worker", system=SYSTEM, messages=messages, tools=tb.tools() + [SUBMIT],
+            reply = llm.create(role="worker", system=system, messages=messages, tools=tb.tools() + [submit],
                                effort="medium", max_tokens=8000, worker_budget=wb, worker=hid)
             messages.append(reply.as_message())
             if not reply.tool_calls:
@@ -188,8 +208,9 @@ def run_worker(llm: LLM, tb: Toolbox, wb: WorkerBudget, hypothesis: dict, brief:
 def _final_submit(llm: LLM, tb: Toolbox, messages: list, res: WorkerResult) -> None:  # noqa: D401
     """One last turn, outside the worker's own budget (the drop budget still applies), so a
     stopped worker can hand back what it found."""
+    system, submit = (SYSTEM + ANY_SUBJECT, SUBMIT_ANY) if tb.any_data else (SYSTEM, SUBMIT)
     try:
-        reply = llm.create(role="worker", system=SYSTEM, messages=messages, tools=tb.tools() + [SUBMIT],
+        reply = llm.create(role="worker", system=system, messages=messages, tools=tb.tools() + [submit],
                            effort="low", max_tokens=4000, worker=res.hypothesis_id)
     except LLMError:
         return

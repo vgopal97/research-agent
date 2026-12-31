@@ -6,6 +6,7 @@ import json
 from datetime import date, timedelta
 
 from research_agent.dataagent.service import data_notes
+from research_agent.engine import datamap
 from research_agent.engine.ledger import prob
 from research_agent.engine.toolbox import Toolbox
 from research_agent.graph.agents import topic_slice
@@ -22,6 +23,9 @@ def latest_trade_date(con, exchange: str) -> date | None:
 
 def gather(store: Store, tb: Toolbox, topic: dict, drop_id: int) -> dict:
     tid = topic["topic_id"]
+    needs = datamap.sync(store, tid) if topic["config"].get("any_data") else []
+    named = {(s["exchange"], s["symbol"]) for s in topic["stocks"]}
+    mapped = [x for x in datamap.listings(needs) if (x["exchange"], x["symbol"]) not in named]
     drops = store.drops(tid)
     done = [d for d in drops if d["status"] == "done" and d["finished_at"]]      # sent drops
     rounds = [d for d in drops if d["status"] in ("done", "held") and d["finished_at"]]
@@ -29,12 +33,13 @@ def gather(store: Store, tb: Toolbox, topic: dict, drop_id: int) -> dict:
     last_round = max((d["finished_at"] for d in rounds), default=None)
     ledger = [f for f in store.findings(tid) if f["status"] != "dropped"]
     backlog = [b for b in store.backlog(tid) if b["status"] in ("open", "planned")]  # planned: owed an answer
-    data_dates = {m: latest_trade_date(tb.con, m) for m in topic["markets"]}
+    data_dates = {m: latest_trade_date(tb.con, m) for m in dict.fromkeys(
+        [*topic["markets"], *(x["exchange"] for x in mapped)])}
     triggers = store.claim_triggers(tid, drop_id)
     woke = store.claim_wakeups(tid, drop_id)
 
     moves = []
-    for s in topic["stocks"][:MAX_STOCKS]:
+    for s in [*topic["stocks"], *mapped][:MAX_STOCKS]:
         end = data_dates.get(s["exchange"])
         if s["security_id"] is None or end is None:
             moves.append({"symbol": s["symbol"], "exchange": s["exchange"], "error": "not in the market database"})
@@ -81,11 +86,13 @@ def gather(store: Store, tb: Toolbox, topic: dict, drop_id: int) -> dict:
         "resumed_hypotheses": [{k: w["hypothesis"].get(k) for k in ("statement", "finding_id", "test", "disproof",
                                                                     "kind", "backlog_item_ids")}
                                for w in woke if w["kind"] == "data" and w["hypothesis"]],
-        "woke_for": [w["reason"] for w in woke if w["kind"] == "timer"],
+        "woke_for": [w["reason"] for w in woke if w["kind"] == "timer" or not w["hypothesis"]],
         # Data the data agent added since the last drop; one-off fetches are unvalidated.
         "data_notes": data_notes(store, tid, last_drop),
         # What the team links to these stocks: a map for planning, not evidence.
-        "knowledge_graph": topic_slice(store, topic),
+        "knowledge_graph": topic_slice(store, {**topic, "stocks": [*topic["stocks"], *mapped]}),
+        # Only for topics about any subject: what the question needs, and what we have of it.
+        **({"data_map": datamap.view(needs)} if needs else {}),
     }
 
 

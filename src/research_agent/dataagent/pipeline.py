@@ -44,6 +44,8 @@ def validate(spec: FeedSpec, df: pd.DataFrame, stats: dict) -> tuple[list[str], 
     issues, warns = [], []
     if stats.get("errors"):
         warns += [f"fetch: {e}" for e in stats["errors"][:3]]
+    if stats.get("refused"):
+        warns += [f"left out {r}" for r in stats["refused"][:5]]
     if df.empty:
         issues.append("no rows")
         return issues, warns
@@ -136,6 +138,11 @@ def catalog(con, spec: FeedSpec, table: str, unvalidated: bool = False) -> None:
                      ["known_on", "load_id"])
     desc = spec.description + (f" Use {table}_latest for the newest version of each row." if not unvalidated
                                else "")
+    if spec.stand_in:
+        desc = f"[STAND-IN: {spec.stand_in}] " + desc
+    if spec.format == "document":
+        desc += (" Figures copied out of the document by a model; code checked that each one is in the quote and the "
+                 "quote in the document. Read the quote before relying on its unit or period.")
     if unvalidated:
         desc = f"[UNVALIDATED one-off fetch on {date.today()}] " + desc
     con.execute("""INSERT OR REPLACE INTO catalog (dataset, description, synonyms, columns, grain, source, markets,
@@ -154,3 +161,19 @@ def last_date(con, spec: FeedSpec) -> date | None:
     if v is None:
         return None
     return v.date() if isinstance(v, datetime) else v
+
+
+def last_load(con, spec: FeedSpec) -> datetime | None:
+    try:
+        return con.execute(f"SELECT max(known_on) FROM {spec.table}").fetchone()[0]
+    except Exception:  # noqa: BLE001 - table not there yet
+        return None
+
+
+def labels(con, spec: FeedSpec, limit: int = 60) -> list[str]:
+    """The names a document feed already uses, so a later reading doesn't call the same thing something else."""
+    try:
+        return [f"{e} | {m}" for e, m in con.execute(
+            f"SELECT DISTINCT entity, metric FROM {spec.table} ORDER BY 1, 2 LIMIT ?", [limit]).fetchall()]
+    except Exception:  # noqa: BLE001 - table not there yet
+        return []

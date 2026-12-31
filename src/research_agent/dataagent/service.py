@@ -156,10 +156,11 @@ def process_requests(store: Store, market_db: Path, make_llm: Callable[[int | No
             if res.decision == "already_have":
                 notes.add(f"R{rid}: the data agent stands by {res.dataset}: {res.note[:200]}")
         if res.decision == "already_have":
-            store.update_data_request(rid, status="done", detail=f"already in {res.dataset}: {res.note}")
+            store.update_data_request(rid, status="done", detail=f"already in {res.dataset}: "
+                                      + (f"STAND-IN: {res.stand_in} | " if res.stand_in else "") + res.note)
             notes.add(f"R{rid}: already have it in {res.dataset}")
         elif res.decision == "feed":
-            _accept(store, market_db, r, topic, res.spec, res.note, notes)
+            _accept(store, market_db, r, topic, res.spec, res.note, notes, make_llm(r["topic_id"]))
         elif res.decision == "graph":
             pass                                         # the facts below are the answer
         elif res.decision == "not_feasible":
@@ -206,15 +207,48 @@ def key_missing(spec_dict: dict) -> str | None:
     return name if name and not os.environ.get(name) else None
 
 
+def _reader(store: Store, spec: S.FeedSpec, llm, con=None):
+    """What copies the figures out of a document feed. None when the feed needs no model, or there is none."""
+    if spec.format != "document" or llm is None:
+        return None
+    import hashlib
+
+    from research_agent.dataagent import extract as X
+
+    def read(raw: bytes, want: str):
+        seen = f"{spec.name} {hashlib.sha256(raw + want.encode()).hexdigest()[:24]}"
+        if con is not None and store.last_log("document_read", seen) is not None and \
+                pipeline.last_load(con, spec) is not None:
+            raise Unchanged("the document hasn't changed")
+        labels = pipeline.labels(con, spec) if con is not None else []
+        try:
+            out = X.extract(llm, raw, want, labels=labels)
+        except LLMError as e:                            # the model's trouble, not the feed's
+            raise S.NeedsModel(str(e)) from None
+        read.seen = seen
+        return out
+    read.seen = ""
+    return read
+
+
+class Unchanged(RuntimeError):
+    pass
+
+
 def _accept(store: Store, market_db: Path, req: dict, topic: dict | None, spec: S.FeedSpec, note: str,
-            notes: Notes) -> None:
+            notes: Notes, llm=None) -> None:
     from research_agent import db
 
     rid = req["request_id"]
     auto = spec.auto_approve and (topic is None or topic["config"].get("auto_free_feeds", True))
     if req["scope"] == "adjacent" and auto:
         # adjacent data: a one-off fetch, labelled unvalidated; a permanent feed needs approval
-        df, stats = S.run(spec, symbols=_symbols(store, spec.exchange))
+        try:
+            df, stats = S.run(spec, symbols=_symbols(store, spec.exchange), reader=_reader(store, spec, llm))
+        except S.NeedsModel as e:
+            store.update_data_request(rid, status="open", detail=f"waiting: {e}")
+            notes.add(f"R{rid}: waits ({e})")
+            return
         con = db.connect(market_db)
         try:
             df = pipeline.map_symbols(con, spec, df)
@@ -236,14 +270,15 @@ def _accept(store: Store, market_db: Path, req: dict, topic: dict | None, spec: 
         notes.approvals.append(fid)
         return
     fid = store.save_feed(spec.name, spec.model_dump(), "active", request_id=rid)
-    ok, msg = run_feed(store, market_db, store.feed(fid))
+    ok, msg = run_feed(store, market_db, store.feed(fid), llm)
     store.update_data_request(rid, status="done" if ok else "failed", feed_id=fid, detail=f"{msg} | {note}")
     notes.add(f"R{rid}: new feed {spec.name} ({spec.source.name}, {spec.source.kind}): {msg}", tell_admin=True)
 
 
 # ---- feeds ------------------------------------------------------------------------------------
-def run_feed(store: Store, market_db: Path, feed: dict) -> tuple[bool, str]:
-    """Fetch, validate, promote. Records the outcome on the feed. Returns (ok, message)."""
+def run_feed(store: Store, market_db: Path, feed: dict, llm=None) -> tuple[bool, str]:
+    """Fetch, validate, promote. Records the outcome on the feed. Returns (ok, message).
+    Only a document feed uses `llm`; without one it is left for the next tick."""
     from research_agent import db
 
     spec = S.FeedSpec.model_validate(feed["spec"])
@@ -253,7 +288,8 @@ def run_feed(store: Store, market_db: Path, feed: dict) -> tuple[bool, str]:
         if spec.mode == "daily":
             last = pipeline.last_date(con, spec)
             start = (last + timedelta(days=1)) if last else date.today() - timedelta(days=7)
-        df, stats = S.run(spec, start=start, end=date.today(), symbols=_symbols(store, spec.exchange))
+        reader = _reader(store, spec, llm, con)
+        df, stats = S.run(spec, start=start, end=date.today(), symbols=_symbols(store, spec.exchange), reader=reader)
         if spec.mode == "daily" and stats["fetched"] == 0 and not stats["errors"]:
             store.update_feed(feed["feed_id"], last_run=utcnow())
             return True, "no new files yet"
@@ -262,6 +298,13 @@ def run_feed(store: Store, market_db: Path, feed: dict) -> tuple[bool, str]:
         if issues:
             raise ValueError("; ".join(issues))
         out = pipeline.promote(con, spec, df)
+        if reader is not None and reader.seen:
+            store.log(None, "scheduler", "document_read", reader.seen)
+    except Unchanged as e:
+        store.update_feed(feed["feed_id"], last_run=utcnow(), last_ok=utcnow(), last_error=None, status="active")
+        return True, str(e)
+    except S.NeedsModel as e:
+        return True, f"not read yet ({e}); it is read on a later tick"
     except (ValueError, KeyError, S.fetch.FetchError) as e:
         msg = f"{e.__class__.__name__}: {e}"[:1500]
         store.update_feed(feed["feed_id"], last_run=utcnow(), last_error=msg, status="broken")
@@ -303,8 +346,9 @@ def run_due_feeds(store: Store, market_db: Path, now: datetime, make_llm: Callab
             notes.add(f"feed {f['name']} skipped: {why} on the health page")
             continue
         try:
-            ok, msg = run_feed(store, market_db, f)
-        except apis.ServiceDisabled as e:
+            ok, msg = run_feed(store, market_db, f,
+                               make_llm(None) if make_llm and f["spec"].get("format") == "document" else None)
+        except (apis.ServiceDisabled, BudgetStop) as e:
             notes.add(f"feed {f['name']} stopped: {e}")
             continue
         if ok:
@@ -342,7 +386,7 @@ def repair(store: Store, market_db: Path, feed: dict, make_llm, notes: Notes, *,
                       tell_admin=True)
             return False
         store.save_feed(old.name, spec.model_dump(), "active", actor="data agent (repair)")
-        ok, msg = run_feed(store, market_db, store.feed(old.name))
+        ok, msg = run_feed(store, market_db, store.feed(old.name), make_llm(None))
         notes.add(f"feed {old.name}: repaired ({res.note[:150]}); {msg}", tell_admin=True)
         return ok
     if n + 1 >= MAX_REPAIRS_PER_DAY or res.decision == "not_feasible":
