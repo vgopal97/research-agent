@@ -42,7 +42,7 @@
   <p style="white-space:pre-wrap; margin-top:0">{{ t.question }}</p>
   <table class="small">
     <tr><th>Stocks</th><td>{% for s in t.stocks %}<a class="chip" href="/health/graph?topic={{ t.topic_id }}&at={{ (s.exchange ~ ':' ~ s.symbol)|urlencode }}#gmap" title="{{ s.name or s.symbol }}{{ '' if s.security_id else ' (not found in market data yet)' }}: open its graph map">{{ s.exchange }}:{{ s.symbol }}{{ '' if s.security_id else ' ?' }}</a>{% else %}<span class="muted">none named</span>{% endfor %}</td></tr>
-    {% if c.any_data %}<tr><th>Subject</th><td>any: the agent works out which data it needs (below)</td></tr>{% endif %}
+    {% if c.any_data %}<tr><th>Subject</th><td>any investment or event: the agent works out which data it needs (below)</td></tr>{% endif %}
     <tr><th>Horizon</th><td>{{ t.horizon or "—" }}</td></tr>
     <tr><th>Out of scope</th><td style="white-space:pre-wrap">{{ t.out_of_scope or "—" }}</td></tr>
   </table>

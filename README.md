@@ -455,9 +455,10 @@ cache hits; per tool: calls, errors, cache hits, latency. Traces are JSON lines 
 `data/traces/YYYY-MM-DD.jsonl` (`RA_TRACE_DIR` to move, `RA_NO_TRACE=1` to switch off), tagged
 with topic, drop, worker and role, and never contain prompts or keys.
 
-## Topics about any subject
+## Topics about any investment or event
 
-A topic can be about anything: rare earth metals, gilts, freight, a policy. Tick **Any subject** on the
+A topic can be about any investment (rare earth metals, gilts, a fund) or an event that could move investments (a
+war, sanctions, a tariff). The research always leads back to what it means for investments. Tick **Any investment or event** on the
 topic form (new topics have it on; topics made before it existed keep working as stock topics until you
 turn it on). Markets and stocks are then optional, and no code is needed per subject:
 

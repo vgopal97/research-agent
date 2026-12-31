@@ -86,7 +86,8 @@ Rules:
 # Added for topics about any subject (TopicConfig.any_data).
 ANY_SUBJECT = """
 
-This topic isn't limited to stocks. data_map lists the data the question needs and what we have of it; a
+This topic can be about any investment, or an event that could move investments; relate the answer to what it
+means for them. data_map lists the data the question needs and what we have of it; a
 stand_in only moves with the real thing, so call it that. series_stats compares any dated series. If the
 answer needs data we don't have, call request_data once, then answer with what you have and put what is
 missing in still_open."""

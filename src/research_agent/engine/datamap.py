@@ -23,9 +23,12 @@ MAX_REQUESTS = 5            # each is a data-agent job that costs money
 WAIT_DAYS = 30
 
 SYSTEM = """You plan the data for an investment research question. The subject can be anything: a company, a
-metal, a currency, a bond, a fund, a policy, a sector, freight, weather. List the kinds of data a careful
+metal, a currency, a bond, a fund, a sector, or an event that could move investments (a war, sanctions, an
+election, a tariff). List the kinds of data a careful
 analyst would want before answering, most useful first: what sets the price, supply, demand, stocks or
-flows, costs, policy, and the listed companies or funds that depend on it. 4 to 10 items, no padding.
+flows, costs, policy, and the listed companies or funds that depend on it. For an event: the dates of comparable past events, what it
+would disrupt (trade flows, output, shipping, policy), and prices of the investments most exposed, both those it
+could hurt and those it could help. 4 to 10 items, no padding.
 
 For each item say what we have:
 - datasets: tables from the catalog below that hold it. Only names from the catalog.

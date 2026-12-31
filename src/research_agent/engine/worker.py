@@ -93,8 +93,11 @@ Rules:
 # Added for topics about any subject (TopicConfig.any_data).
 ANY_SUBJECT = """
 
-This topic isn't limited to stocks. Its subject can be anything, and data_map in your brief lists the data the
+This topic isn't limited to stocks. Its subject can be any investment, or an event that could
+move investments, and data_map in your brief lists the data the
 question needs and where each piece is.
+- Say in the summary what the result means for the investments concerned, if it shows that.
+- For past events, take the dates from a source, test with event_study, and report how many there were in n_cases.
 - series_stats compares any dated series: listings, macro series, feeds (ds_ tables), figures from reports.
 - status stand_in means the data only moves with the real thing or covers part of it. You may test with it,
   but the finding is about the stand-in: say so in the summary, and fill in stand_in. Code caps its strength.

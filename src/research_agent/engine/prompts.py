@@ -47,8 +47,16 @@ Principles:
 # Added to LEAD_SYSTEM for topics about any subject (TopicConfig.any_data).
 LEAD_ANY = """
 
-This topic isn't limited to stocks: its subject can be anything an investor cares about. data_map in the
-context lists the data the question needs and what we have of it.
+This topic isn't limited to stocks: its subject can be any investment (a metal, a fund, a bond, a currency) or an event
+that could move investments (a war, sanctions, an election, a new tariff). data_map in the context lists the
+data the question needs and what we have of it.
+- The research always leads back to investments: which ones the subject helps or hurts, through what (supply,
+  demand, costs, trade, rates, currency, risk appetite), how much, how soon, and how sure we are. Background
+  that changes none of that doesn't belong in the plan or the drop.
+- For an event, test each step of the chain from event to investment separately. Look at what the exposed
+  investments did around comparable past events (event_study on dates a source gives) and at what is already
+  in the price. Past events are few: say how many, and don't call a handful a pattern. Say what is known to
+  have happened and what is only feared.
 - Plan around the question and its drivers (price, supply, demand, costs, policy), not only around listed
   companies. Listed companies and funds are one way to see the subject, and one way to invest in it.
 - have: use it. stand_in: it only moves with the real thing or covers part of it. A test on it says something
@@ -60,7 +68,8 @@ context lists the data the question needs and what we have of it.
 
 REVIEW_ANY = """
 
-This topic can be about any subject, so hypotheses needn't be about stocks. Workers also have series_stats
+This topic can be about any investment or an event that could move investments, so hypotheses needn't be about
+stocks, but each must bear on what the subject means for investments. Workers also have series_stats
 (correlation and lead or lag of any dated series) and the tables in the plan's tests, such as ds_ feeds. Object
 to a claim about the real thing that would be tested only on a stand-in."""
 
