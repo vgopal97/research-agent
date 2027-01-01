@@ -28,6 +28,7 @@ class Cached:
     """Keeps every answer on disk; hands out only the days that belong to the listing asked for."""
     def __init__(self):
         self.c = alpaca.AlpacaClient(calls_per_min=150); CACHE.mkdir(parents=True, exist_ok=True)
+        self.anchor = {}                         # (asof, ticker) -> first price we hold for that old listing
         self.cut, self.skip = {}, set()          # active ticker -> first day that is its own; (asof, ticker) to leave out
     def _get(self, key, fn):
         p = CACHE / (hashlib.sha256(repr(key).encode()).hexdigest()[:32] + ".pkl.gz")
@@ -45,7 +46,7 @@ class Cached:
         for s, bars in (self.active(symbols, lo, hi) if asof is None else self.old(symbols, asof)).items():
             if (asof, s) in self.skip:
                 continue
-            first = self.cut.get(s, date.max) if asof is None else own_days([day(b) for b in bars], None, HOLE)
+            first = self.cut.get(s, date.max) if asof is None else own_days([day(b) for b in bars], self.anchor.get((asof, s), min(asof, END)), HOLE)
             keep = [b for b in bars if max(first, lo) <= day(b) <= hi]
             if keep:
                 out[s] = keep
@@ -58,12 +59,12 @@ class Cached:
         return self._get(("probe", sorted(symbols), d), lambda: self.c.daily_bars(symbols, d - timedelta(days=14), d - timedelta(days=1), d - timedelta(days=1)))
 
 def own_days(days, nxt, hole):
-    """The first day of the unbroken run that ends at nxt (or at the last day)."""
+    """The first day of the unbroken run that ends at nxt."""
     for d in sorted(days, reverse=True):
-        if nxt is not None and (nxt - d).days > hole:
+        if (nxt - d).days > hole:
             break
         nxt = d
-    return nxt or date.max
+    return nxt
 
 def windows():
     lo = START
@@ -84,6 +85,8 @@ def set_limits(con, client):
         if not figi(r): taken.add(r.ticker)
     for asof, g in reversed(groups[1:]):         # listings without a FIGI share their ticker as key: only the last one gets it
         for r in g.itertuples():
+            d = first.get(("FIGI", figi(r)) if figi(r) else ("TICKER", r.ticker))
+            if d and asof > END: client.anchor[(asof, r.ticker)] = d
             if not figi(r):
                 if r.ticker in taken: client.skip.add((asof, r.ticker))
                 taken.add(r.ticker)
@@ -99,7 +102,43 @@ def set_limits(con, client):
     show("limits", {"active listings with prices": len(before), "history stops at a hole": len(before) - len(open_),
                     "old listings left out (ticker is their only key and a later one has it)": len(client.skip)})
 
-def load_actions(con, client):
+TWINS = """SELECT a.security_id AS a, b.security_id AS b, count(*) AS n, CAST(min(a.trade_date) AS DATE) AS d0, CAST(max(a.trade_date) AS DATE) AS d1 FROM prices_daily a JOIN prices_daily b
+    ON a.trade_date = b.trade_date AND a.close = b.close AND a.volume = b.volume AND a.open = b.open AND a.high = b.high AND a.security_id < b.security_id
+    WHERE a.exchange='US' AND b.exchange='US' AND a.trade_date < DATE '2025-06-02' AND a.volume > 1000 GROUP BY 1, 2 HAVING count(*) > 20"""
+
+def one_owner(con, newest):
+    """A renamed company is listed twice, and both listings got its prices. They stay with the one that trades on from
+    there, as one history; the other ticker becomes an alias of it. Returns {loser: [(d0, d1, owner)]}."""
+    last = dict(con.execute("SELECT security_id, CAST(max(trade_date) AS DATE) FROM prices_daily WHERE exchange='US' GROUP BY 1").fetchall())
+    def goes_on(sid, d1):
+        x = con.execute("SELECT CAST(trade_date AS DATE), close FROM prices_daily WHERE security_id = ? AND exchange='US' AND trade_date >= ? ORDER BY trade_date LIMIT 2", [sid, d1]).fetchall()
+        return len(x) == 2 and (x[1][0] - d1).days <= 10 and 0.4 < x[1][1] / x[0][1] < 2.5
+    moved, tie, drop = {}, 0, []
+    for a, b, n, d0, d1 in con.execute(TWINS).fetchall():
+        if last[a] == last[b]:
+            tie += 1
+            continue
+        own, lose = (a, b) if last[a] > last[b] else (b, a)
+        if not goes_on(own, d1): own, lose = lose, own
+        moved.setdefault(lose, []).append((d0, d1, own)); drop.append((lose, own, d0, d1))
+    con.register("drop_df", pd.DataFrame(drop, columns=["lose", "own", "d0", "d1"]))
+    con.execute("CREATE OR REPLACE TEMP TABLE gone AS SELECT DISTINCT p.security_id, p.trade_date FROM prices_daily p JOIN drop_df x ON p.security_id = x.lose AND p.trade_date BETWEEN x.d0 AND x.d1 "
+                "JOIN prices_daily o ON o.security_id = x.own AND o.trade_date = p.trade_date AND o.exchange = 'US' AND o.close = p.close WHERE p.exchange = 'US' AND p.trade_date < DATE '2025-06-02'")
+    con.unregister("drop_df")
+    n = con.execute("SELECT count(*) FROM gone").fetchone()[0]
+    con.execute("DELETE FROM prices_daily WHERE exchange = 'US' AND trade_date < DATE '2025-06-02' AND (security_id, trade_date) IN (SELECT security_id, trade_date FROM gone)")
+    left = {x for (x,) in con.execute("SELECT DISTINCT security_id FROM prices_daily").fetchall()}
+    alias = 0
+    for lose, runs in moved.items():
+        if lose in left or lose <= newest: continue          # only securities this load created
+        d0, d1, own = max(runs, key=lambda x: x[1])
+        for (v,) in con.execute("SELECT value FROM security_ids WHERE security_id = ? AND id_type = 'US'", [lose]).fetchall():
+            con.execute("INSERT INTO security_ids VALUES (?, 'US', ?, ?, ?) ON CONFLICT DO NOTHING", [own, v, d0, min(d1, last[own] - timedelta(days=1))]); alias += 1
+        con.execute("DELETE FROM security_ids WHERE security_id = ?", [lose]); con.execute("DELETE FROM securities WHERE security_id = ?", [lose])
+    show("one owner per price", {"pairs": len(drop) + tie, "left alone (both trade on)": tie, "rows removed from the other listing": n, "old tickers made an alias": alias})
+    return moved
+
+def load_actions(con, client, moved):
     parts = [alpaca.parse_corporate_actions(client.raw_actions(lo - timedelta(days=10), hi)) for lo, hi in windows()]
     acts = pd.concat(parts, ignore_index=True).drop_duplicates(["symbol", "ex_date", "purpose"]).reset_index(drop=True)
     acts = acts[(acts["ex_date"] >= START) & (acts["ex_date"] <= END)].reset_index(drop=True)
@@ -108,7 +147,10 @@ def load_actions(con, client):
         ids.setdefault(v, []).append((z, a, s))
     def cover(sym, d):
         c = [x for x in ids.get(sym, []) if x[1] <= d and x[0] >= d - timedelta(days=10)]
-        return max(c)[2] if c else None
+        sid = max(c)[2] if c else None
+        for d0, d1, own in moved.get(sid, []):
+            if d0 <= d <= d1: return own
+        return sid
     acts["cover"] = [cover(s, d) for s, d in zip(acts["symbol"], acts["ex_date"])]
     sized = acts["factor"].notna() | (acts["action_type"] == "DEMERGER")
     acts["on"] = acts["ex_date"].where(sized, acts.groupby(["symbol", acts["ex_date"].map(lambda d: d.year)])["ex_date"].transform("max"))
@@ -145,8 +187,8 @@ def load_actions(con, client):
 
 def fix_recent_stock_dividends(con):
     """Stock dividends since June 2025 that were stored with the wrong factor (rate read as new shares only)."""
-    bad = con.execute("SELECT rowid, ex_date, CAST(split_part(purpose, ' ', 2) AS DOUBLE), load_id FROM corporate_actions WHERE exchange = 'US' AND starts_with(purpose, 'STOCK_DIVIDEND ') "
-                      "AND abs(factor * (1 + CAST(split_part(purpose, ' ', 2) AS DOUBLE)) - 1) < 1e-6 AND CAST(split_part(purpose, ' ', 2) AS DOUBLE) > 1").fetchall()
+    bad = con.execute("SELECT rowid, ex_date, TRY_CAST(split_part(purpose, ' ', 2) AS DOUBLE), load_id FROM corporate_actions WHERE exchange = 'US' AND starts_with(purpose, 'STOCK_DIVIDEND ') "
+                      "AND NOT contains(purpose, '->') AND abs(factor * (1 + TRY_CAST(split_part(purpose, ' ', 2) AS DOUBLE)) - 1) < 1e-6 AND TRY_CAST(split_part(purpose, ' ', 2) AS DOUBLE) > 1").fetchall()
     res = loader.start_load(con, "alpaca_history_factors", {"fix": "stock dividends"})
     for rid, ex, rate, _ in bad:
         con.execute("UPDATE corporate_actions SET factor = ? WHERE rowid = ?", [1 / rate, rid])
@@ -166,13 +208,16 @@ def snapshot(con):
 def main(dbpath):
     con = db.connect(dbpath); before = dbpath.with_suffix(".before.pkl")
     if not before.exists(): before.write_bytes(pickle.dumps(snapshot(con)))
+    newest = con.execute("SELECT max(security_id) FROM securities").fetchone()[0]
+    assert not con.execute("SELECT count(*) FROM prices_daily WHERE exchange = 'US' AND trade_date < DATE '2025-06-01'").fetchone()[0], "start from a fresh copy"
     client = Cached(); set_limits(con, client); say("limits set")
     done = {p for (p,) in con.execute("SELECT params FROM load_log WHERE source = 'alpaca_daily' AND status = 'ok'").fetchall()}
     for lo, hi in windows():
         if json.dumps({"start": lo, "end": hi}, default=str) in done: continue
         r = ingest.ingest_us_equities_alpaca(con, lo, hi, client=client, window_days=100)
         con.execute("CHECKPOINT"); say(f"{lo}..{hi} {r.summary()}")
-    load_actions(con, client)
+    moved = one_owner(con, newest); con.execute("CHECKPOINT"); say("owners settled")
+    load_actions(con, client, moved)
     verify(con, pickle.loads(before.read_bytes()))
     fix_recent_stock_dividends(con); con.execute("CHECKPOINT"); con.close(); apis.flush()
     print("HISTORY FINISHED", flush=True)
@@ -187,10 +232,8 @@ def verify(con, old):
     show("same day stored twice after load (must be 0)", q("SELECT count(*) n FROM (SELECT 1 FROM prices_daily WHERE exchange='US' AND trade_date < DATE '2025-06-02' GROUP BY security_id, trade_date HAVING count(*) > 1)"))
     gap = """SELECT security_id, max(g) gap FROM (SELECT security_id, trade_date - lag(trade_date) OVER (PARTITION BY security_id ORDER BY trade_date) g
              FROM prices_latest WHERE exchange='US') GROUP BY 1 HAVING max(g) > 90"""
-    show("securities with a hole of over 90 days (should be near 0)", q(f"SELECT s.name, x.gap, x.security_id FROM ({gap}) x JOIN securities s USING (security_id) ORDER BY gap DESC LIMIT 15"))
-    con.execute("""CREATE TEMP TABLE twins AS SELECT a.security_id AS a, b.security_id AS b, count(*) AS n, min(a.trade_date) AS d0, max(a.trade_date) AS d1 FROM prices_daily a JOIN prices_daily b
-        ON a.trade_date = b.trade_date AND a.close = b.close AND a.volume = b.volume AND a.open = b.open AND a.high = b.high AND a.security_id < b.security_id
-        WHERE a.exchange='US' AND b.exchange='US' AND a.trade_date < DATE '2025-06-02' AND a.volume > 1000 GROUP BY 1, 2 HAVING count(*) > 20""")
+    show("securities with a hole of over 90 days (should be near 0)", q(f"SELECT s.name, x.gap, x.security_id FROM ({gap}) x JOIN securities s USING (security_id) ORDER BY gap DESC LIMIT 60"))
+    con.execute("CREATE TEMP TABLE twins AS " + TWINS)
     show("pairs of securities with the same prices (should be near 0)", q("SELECT count(*) AS pairs, sum(n) AS n_rows FROM twins"))
     show("largest pairs", q("""SELECT s.name AS a, t.name AS b, w.n, w.d0, w.d1, (SELECT string_agg(id_type || ':' || value, ' ') FROM security_ids i WHERE i.security_id = w.a AND id_type IN ('US','FIGI','TICKER')) AS ids_a,
         (SELECT string_agg(id_type || ':' || value, ' ') FROM security_ids i WHERE i.security_id = w.b AND id_type IN ('US','FIGI','TICKER')) AS ids_b
@@ -206,7 +249,7 @@ def verify(con, old):
     jump = f"""SELECT * FROM ({big}) d WHERE l > 5 AND v > 100000 AND abs(ln(close/l)) > ln(2.5) AND NOT EXISTS (SELECT 1 FROM price_adjustments a WHERE a.security_id=d.security_id AND a.ex_date=d.trade_date)"""
     show("moves over 60% in a day per year", q(f"SELECT year(trade_date) AS y, count(*) n FROM ({jump}) GROUP BY 1 ORDER BY 1"))
     show("of those, moves that fit a whole-number split and may be one we miss", q(f"""SELECT s.name, j.trade_date, j.l AS before, j.close AS after FROM ({jump}) j JOIN securities s USING (security_id)
-        WHERE trade_date < DATE '2025-06-02' AND greatest(l/close, close/l) >= 2.9 AND abs(greatest(l/close, close/l) / round(greatest(l/close, close/l)) - 1) < 0.02 ORDER BY 2 LIMIT 60"""))
+        WHERE trade_date < DATE '2025-06-02' AND greatest(l/close, close/l) >= 2.9 AND abs(greatest(l/close, close/l) / round(greatest(l/close, close/l)) - 1) < 0.02 ORDER BY 2 LIMIT 150"""))
 
 if __name__ == "__main__":
     main(Path(sys.argv[1]))
