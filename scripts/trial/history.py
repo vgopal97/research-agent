@@ -18,6 +18,10 @@ logging.basicConfig(level=logging.WARNING)
 START, END, NEXT = date(2016, 1, 1), date(2025, 6, 1), date(2025, 6, 2)
 CACHE = here / "data/alpaca-cache"
 HOLE, HOLE_NEW = 90, 20           # days without a price that end a listing's history; HOLE_NEW if it began after NEXT
+HOLE_END = 450                    # an old listing may have been halted this long before it was struck off
+JUMP_HOLE = 20                    # a shorter hole also ends it if the price comes back over 50% away
+STARTS = {"AMTD": date(2019, 8, 5)}          # TD Ameritrade had the ticker until then, with no hole between them
+SEPARATIONS = [("HRI", date(2016, 7, 1)), ("IAC", date(2020, 7, 1)), ("BHVN", date(2022, 10, 4))]   # value left with another company
 publish = lambda d: publish_time_utc("US", d, hours_after_close=4)
 T0 = time.time()
 def say(x): print(f"[{(time.time() - T0) / 60:.0f} min] {x}"[:700], flush=True)
@@ -46,7 +50,8 @@ class Cached:
         for s, bars in (self.active(symbols, lo, hi) if asof is None else self.old(symbols, asof)).items():
             if (asof, s) in self.skip:
                 continue
-            first = self.cut.get(s, date.max) if asof is None else own_days([day(b) for b in bars], self.anchor.get((asof, s), min(asof, END)), HOLE)
+            bars = [b for b in bars if b["v"]]   # no volume: no trade. Alpaca repeats the last price for years after a company has gone
+            first = self.cut.get(s, date.max) if asof is None else own_days(bars, self.anchor.get((asof, s), (min(asof, END), None)), HOLE, HOLE_END)[0]
             keep = [b for b in bars if max(first, lo) <= day(b) <= hi]
             if keep:
                 out[s] = keep
@@ -58,12 +63,16 @@ class Cached:
     def probe(self, symbols, d):                 # what these tickers were on the eve of d
         return self._get(("probe", sorted(symbols), d), lambda: self.c.daily_bars(symbols, d - timedelta(days=14), d - timedelta(days=1), d - timedelta(days=1)))
 
-def own_days(days, nxt, hole):
-    """The first day of the unbroken run that ends at nxt."""
-    for d in sorted(days, reverse=True):
-        if (nxt - d).days > hole:
+def broken(d, c, nxt, hole):
+    gap = (nxt[0] - d).days
+    return gap > hole or (gap > JUMP_HOLE and nxt[1] is not None and not 1 / 1.5 < nxt[1] / c < 1.5)
+
+def own_days(bars, nxt, hole, hole_end=None):
+    """(first day, its close) of the unbroken run of trading days that ends at nxt."""
+    for b in sorted(bars, key=lambda b: b["t"], reverse=True):
+        if broken(day(b), b["c"], nxt, hole_end or hole):
             break
-        nxt = d
+        nxt, hole_end = (day(b), b["c"]), None
     return nxt
 
 def windows():
@@ -74,14 +83,14 @@ def windows():
 
 def set_limits(con, client):
     ref = ingest._us_reference(con)
-    first = {(t, v): d for t, v, d in con.execute("""SELECT i.id_type, i.value, CAST(min(p.trade_date) AS DATE) FROM prices_daily p JOIN security_ids i USING (security_id)
+    first = {(t, v): (d, c) for t, v, d, c in con.execute("""SELECT i.id_type, i.value, CAST(min(p.trade_date) AS DATE), arg_min(p.close, p.trade_date) FROM prices_daily p JOIN security_ids i USING (security_id)
         WHERE p.exchange = 'US' AND p.trade_date >= ? AND i.id_type IN ('FIGI', 'TICKER') GROUP BY 1, 2""", [NEXT]).fetchall()}
     groups = alpaca.listings(ref, START, END)
     figi = lambda r: r.composite_figi if isinstance(r.composite_figi, str) and r.composite_figi else None
     act = groups[0][1]; holes, taken = {}, set()
     for r in act.itertuples():
         d = first.get(("FIGI", figi(r)) if figi(r) else ("TICKER", r.ticker))
-        if d: client.cut[r.ticker] = d; holes[r.ticker] = HOLE if d <= NEXT + timedelta(days=10) else HOLE_NEW
+        if d: client.cut[r.ticker] = d; holes[r.ticker] = HOLE if d[0] <= NEXT + timedelta(days=10) else HOLE_NEW
         if not figi(r): taken.add(r.ticker)
     for asof, g in reversed(groups[1:]):         # listings without a FIGI share their ticker as key: only the last one gets it
         for r in g.itertuples():
@@ -94,11 +103,11 @@ def set_limits(con, client):
     for lo, hi in reversed(list(windows())):
         bars = client.active(list(act["ticker"]), lo, hi)
         for s in list(open_):
-            days = sorted((day(b) for b in bars.get(s, [])), reverse=True)
-            for d in days:
-                if (client.cut[s] - d).days > holes[s]: open_.discard(s); break
-                client.cut[s] = d
+            for b in sorted((b for b in bars.get(s, []) if b["v"]), key=lambda b: b["t"], reverse=True):
+                if broken(day(b), b["c"], client.cut[s], holes[s]) or day(b) < STARTS.get(s, START): open_.discard(s); break
+                client.cut[s] = (day(b), b["c"])
         del bars
+    client.cut = {s: d for s, (d, _) in client.cut.items()}
     show("limits", {"active listings with prices": len(before), "history stops at a hole": len(before) - len(open_),
                     "old listings left out (ticker is their only key and a later one has it)": len(client.skip)})
 
@@ -171,6 +180,9 @@ def load_actions(con, client, moved):
     show("actions", {"all": len(acts), "placed": int(hit.sum()), "placed by price under a former ticker": int((hit & acts["cover"].isna()).sum()),
                      "moved to another security than the ticker says": int(other.sum()), "splits not placed": int((~hit & sized).sum()),
                      "examples of former tickers with a split": acts[hit & acts["cover"].isna() & sized][["symbol", "ex_date", "purpose", "sid"]].head(15).to_dict("records")})
+    for s, g in acts[hit & ~acts["symbol"].isin(ids)].groupby("symbol"):      # a former ticker nobody uses: an alias
+        if g["sid"].nunique() == 1:
+            con.execute("INSERT INTO security_ids VALUES (?, 'US', ?, ?, ?) ON CONFLICT DO NOTHING", [int(g["sid"].iloc[0]), s, g["ex_date"].min(), g["ex_date"].max()])
     acts = acts[hit].copy(); acts["symbol"] = ["#" + str(int(s)) for s in acts["sid"]]
     con.execute("DELETE FROM security_ids WHERE id_type = 'US' AND starts_with(value, '#')")
     tags = pd.DataFrame({"s": [int(x[1:]) for x in acts["symbol"].unique()]})
@@ -184,6 +196,18 @@ def load_actions(con, client, moved):
         loader.finish_load(con, cr); loader.finish_load(con, res)
         say(f"{lo}..{hi} {cr.summary()}; {res.adjustments} factors, {getattr(res, 'unconfirmed_actions', 0)} not applied (no price gap)")
     con.execute("DELETE FROM security_ids WHERE id_type = 'US' AND starts_with(value, '#')")
+
+def by_hand(con):
+    """What Alpaca's list lacks, seen in the rehearsals: U-Haul gave 9 new shares per share; three separations."""
+    done = []
+    for sym, d in [("UHAL", date(2022, 11, 10)), *SEPARATIONS]:
+        sid = con.execute("SELECT security_id FROM security_ids WHERE id_type='US' AND value = ? ORDER BY last_seen DESC LIMIT 1", [sym]).fetchone()
+        if not sid: continue
+        x = con.execute("SELECT open, lag(close) OVER (ORDER BY trade_date), trade_date FROM prices_latest WHERE security_id = ? AND exchange='US' AND trade_date BETWEEN ? AND ? QUALIFY trade_date = ?", [sid[0], d - timedelta(days=10), d, d]).fetchone()
+        if not x or not x[1]: done.append((sym, "no prices")); continue
+        f = 0.1 if sym == "UHAL" else x[0] / x[1]
+        con.execute("INSERT INTO price_adjustments VALUES (?, 'US', ?, ?, 'manual', ?)", [sid[0], d, f, publish(d)]); done.append((sym, str(d), round(f, 4)))
+    show("factors set by hand", done)
 
 def fix_recent_stock_dividends(con):
     """Stock dividends since June 2025 that were stored with the wrong factor (rate read as new shares only)."""
@@ -217,7 +241,7 @@ def main(dbpath):
         r = ingest.ingest_us_equities_alpaca(con, lo, hi, client=client, window_days=100)
         con.execute("CHECKPOINT"); say(f"{lo}..{hi} {r.summary()}")
     moved = one_owner(con, newest); con.execute("CHECKPOINT"); say("owners settled")
-    load_actions(con, client, moved)
+    load_actions(con, client, moved); by_hand(con)
     verify(con, pickle.loads(before.read_bytes()))
     fix_recent_stock_dividends(con); con.execute("CHECKPOINT"); con.close(); apis.flush()
     print("HISTORY FINISHED", flush=True)
@@ -247,6 +271,10 @@ def verify(con, old):
     except Exception as e: show("event study failed", str(e))
     big = """SELECT p.security_id, p.trade_date, p.close, lag(p.close) OVER w l, lag(p.volume) OVER w v FROM prices_latest p WHERE exchange='US' WINDOW w AS (PARTITION BY security_id ORDER BY trade_date)"""
     jump = f"""SELECT * FROM ({big}) d WHERE l > 5 AND v > 100000 AND abs(ln(close/l)) > ln(2.5) AND NOT EXISTS (SELECT 1 FROM price_adjustments a WHERE a.security_id=d.security_id AND a.ex_date=d.trade_date)"""
+    show("resumes after 20+ days at a price over 50% away (should be near 0)", q("""SELECT s.name, x.d0, x.l AS before, x.trade_date AS d1, x.close AS after FROM (SELECT security_id, trade_date, close, lag(close) OVER w l, lag(trade_date) OVER w d0 FROM prices_latest
+        WHERE exchange='US' WINDOW w AS (PARTITION BY security_id ORDER BY trade_date)) x JOIN securities s USING (security_id) WHERE trade_date - d0 > 20 AND abs(ln(close/l)) > ln(1.5) AND d0 < DATE '2025-06-02' ORDER BY trade_date DESC LIMIT 40"""))
+    show("rows without volume before June 2025 (must be 0)", q("SELECT count(*) n FROM prices_latest WHERE exchange='US' AND trade_date < DATE '2025-06-02' AND coalesce(volume, 0) = 0"))
+    show("first price of reused tickers", q("SELECT i.value, min(p.trade_date) AS d0 FROM security_ids i JOIN prices_daily p USING (security_id) WHERE i.id_type='US' AND i.value IN ('VG','SAIL','SERV','LB','INFO','FLOW','EE','EYEG','GPOR','AMTD','RGC','ALTM','GRAF','SWIN') GROUP BY 1 ORDER BY 1"))
     show("moves over 60% in a day per year", q(f"SELECT year(trade_date) AS y, count(*) n FROM ({jump}) GROUP BY 1 ORDER BY 1"))
     show("of those, moves that fit a whole-number split and may be one we miss", q(f"""SELECT s.name, j.trade_date, j.l AS before, j.close AS after FROM ({jump}) j JOIN securities s USING (security_id)
         WHERE trade_date < DATE '2025-06-02' AND greatest(l/close, close/l) >= 2.9 AND abs(greatest(l/close, close/l) / round(greatest(l/close, close/l)) - 1) < 0.02 ORDER BY 2 LIMIT 150"""))
