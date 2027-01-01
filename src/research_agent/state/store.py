@@ -90,11 +90,11 @@ class Store:
         title, question = title.strip(), question.strip()
         if not title or not question:
             raise StateError("title and question are required")
-        markets = _check_markets(markets)
+        cfg = config or self.get_settings().default_topic
+        markets = _check_markets(markets, optional=cfg.any_data)
         for s in stocks:
             if s.exchange not in markets:
                 raise StateError(f"{s.symbol} is on {s.exchange}, which is not in this topic's markets")
-        cfg = config or self.get_settings().default_topic
         now = utcnow()
         with self.eng.begin() as c:
             tid = c.execute(insert(S.topics).values(
@@ -113,7 +113,7 @@ class Store:
         t = self.get_topic(topic_id)
         if t["status"] == S.ARCHIVED:
             raise StateError("restore the topic before editing it")
-        markets = _check_markets(markets)
+        markets = _check_markets(markets, optional=config.any_data)
         for s in stocks:
             if s.exchange not in markets:
                 raise StateError(f"{s.symbol} is on {s.exchange}, which is not in this topic's markets")
@@ -166,7 +166,7 @@ class Store:
         if confirm_title.strip() != t["title"]:
             raise StateError("the title you typed doesn't match")
         with self.eng.begin() as c:
-            for tbl in (S.wakeups, S.audit_log, S.backlog, S.findings, S.evidence, S.drops, S.stakeholders, S.topic_stocks):
+            for tbl in (S.topic_needs, S.wakeups, S.audit_log, S.backlog, S.findings, S.evidence, S.drops, S.stakeholders, S.topic_stocks):
                 c.execute(delete(tbl).where(tbl.c.topic_id == topic_id))
             c.execute(delete(S.topics).where(S.topics.c.topic_id == topic_id))
             self._log(c, None, actor, "purge", f"deleted topic {topic_id} ({t['title']}) permanently")
@@ -760,6 +760,27 @@ class Store:
                           .values(status="claimed", claimed_drop_id=drop_id, updated_at=utcnow()))
         return rows
 
+    # ---- what a topic needs (engine/datamap.py) ------------------------------------------
+    def needs(self, topic_id: int) -> list[dict]:
+        with self.eng.connect() as c:
+            return [dict(r) for r in c.execute(select(S.topic_needs).where(S.topic_needs.c.topic_id == topic_id)
+                                               .order_by(S.topic_needs.c.need_id)).mappings()]
+
+    def replace_needs(self, topic_id: int, question_key: str, rows: list[dict], actor: str = "engine") -> None:
+        now = utcnow()
+        with self.eng.begin() as c:
+            c.execute(delete(S.topic_needs).where(S.topic_needs.c.topic_id == topic_id))
+            for r in rows:
+                c.execute(insert(S.topic_needs).values(topic_id=topic_id, question_key=question_key, created_at=now,
+                                                       updated_at=now, **r))
+            self._log(c, topic_id, actor, "data_map", f"{len(rows)} kinds of data: "
+                      + "; ".join(f"{r['name']} ({r['status']})" for r in rows)[:900])
+
+    def update_need(self, need_id: int, **fields) -> None:
+        with self.eng.begin() as c:
+            c.execute(update(S.topic_needs).where(S.topic_needs.c.need_id == need_id)
+                      .values(updated_at=utcnow(), **fields))
+
     # ---- internals --------------------------------------------------------------------
     def _set_stocks(self, c, tid: int, stocks) -> None:
         c.execute(delete(S.topic_stocks).where(S.topic_stocks.c.topic_id == tid))
@@ -789,11 +810,11 @@ class Store:
         c.execute(insert(S.audit_log).values(topic_id=tid, at=utcnow(), actor=actor, action=action, detail=detail))
 
 
-def _check_markets(markets) -> list[str]:
+def _check_markets(markets, optional: bool = False) -> list[str]:
     from research_agent.markets import MARKETS
 
     ms = sorted({m.strip().upper() for m in markets if m and m.strip()})
-    if not ms:
+    if not ms and not optional:
         raise StateError("pick at least one market")
     bad = [m for m in ms if m not in MARKETS]
     if bad:

@@ -44,6 +44,9 @@ class TopicConfig(BaseModel):
     web_searches_per_round: int = Field(8, ge=0, le=30)  # shared by the round's workers (0: no web access)
     news_searches_per_round: int = Field(20, ge=0, le=40)  # news_search calls per round (0: no news tool)
     scope_width: Literal["narrow", "standard", "wide"] = "standard"
+    # Any subject, not only stocks: the agent works out which data the question needs (engine/datamap.py),
+    # and stocks and markets are optional. Off for topics created before this existed.
+    any_data: bool = False
     monthly_budget_usd: float = Field(50.0, ge=0)
     drop_token_budget: int = Field(1_500_000, ge=10_000)
     max_workers: int = Field(6, ge=1, le=12)

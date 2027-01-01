@@ -17,6 +17,8 @@ dependencies = [
     "sqlalchemy>=2.0",
     "anthropic>=2.20.0",
     "pypdf>=6",
+    "openpyxl>=3.1",
+    "lxml>=5",
 ]
 
 [project.scripts]

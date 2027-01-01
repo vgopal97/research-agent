@@ -11,7 +11,7 @@ live on their own and are reported; paid or scraped sources wait for you here. T
 <table><tr><th>Feed</th><th>Source</th><th>Status</th><th>Last OK</th><th></th></tr>
 {% for f in feeds %}
 <tr><td><b>ds_{{ f.name }}</b><br><span class="small">{{ f.spec.title }}</span>
-  <br><span class="small muted">{{ f.spec.url }}</span></td>
+  <br><span class="small muted">{{ f.spec.url }}</span>{% for u in f.spec.more_urls or [] %}<br><span class="small muted">{{ u }}</span>{% endfor %}{% if f.spec.follow %}<br><span class="small muted">and links there that match {{ f.spec.follow }}</span>{% endif %}</td>
 <td class="small">{{ f.spec.source.name }}<br>{{ f.spec.source.kind }}{% if f.spec.api_key_env %} · key {{ f.spec.api_key_env }}{% endif %}
   {% if f.spec.source.license_note %}<br><span class="muted">{{ f.spec.source.license_note }}</span>{% endif %}</td>
 <td>{{ f.status }}{% if f.last_error %}<br><span class="small" style="color:#b91c1c">{{ f.last_error[:200] }}</span>{% endif %}</td>

@@ -70,6 +70,7 @@ class WebAccess:
     daily_usd: float
     allow: tuple[str, ...] = ()       # the admin's additions to the lists in policy.py
     block: tuple[str, ...] = ()
+    any_subject: bool = False         # a topic about any subject: public bodies of any country count as official
     since: datetime | None = None     # count only what was used from here on
     seen: set[str] = field(default_factory=set)      # URLs a search or page returned this round
     reserved: Counter = field(default_factory=Counter)
@@ -87,7 +88,7 @@ class WebAccess:
         n = cfg["web_searches_per_round"]
         w = cls(store, llm, topic["topic_id"], drop_id, searches=n, fetches=gs.web_pages_per_round if n else 0,
                 daily_usd=gs.web_daily_usd, allow=tuple(policy.split_domains(gs.web_allow_domains)),
-                block=tuple(policy.split_domains(gs.web_block_domains)))
+                block=tuple(policy.split_domains(gs.web_block_domains)), any_subject=bool(cfg.get("any_data")))
         w.seen = {policy.clean_url(s["url"]) for r in W.rows(store.eng, topic_id=w.topic_id) if r["drop_id"] == drop_id
                   for s in r["sources"] or []}                  # a round resumed after approval
         return w
@@ -227,7 +228,8 @@ class WebAccess:
         host, blocked = policy.host_of(url), self._blocked()
         if policy.on_list(host, blocked):
             raise ToolError(f"{host} is on the block list")
-        if url not in self.seen and not policy.on_list(host, (*policy.OFFICIAL, *policy.KNOWN, *self.allow)):
+        if url not in self.seen and not policy.on_list(host, (*policy.OFFICIAL, *policy.KNOWN, *self.allow)) \
+                and not policy.is_official(url, self.any_subject):
             raise ToolError(f"{host or url[:80]} isn't a known source: search first and open a URL the search returns")
 
         def check_host(h: str) -> None:          # every redirect too
@@ -237,7 +239,7 @@ class WebAccess:
         with self._once(url):
             page = self._page(url, check_host, caller)
         self._remember([{"url": page["url"]}, *page["links"]])
-        official = policy.is_official(url) and policy.is_official(page["url"])
+        official = policy.is_official(url, self.any_subject) and policy.is_official(page["url"], self.any_subject)
         out = {"tool": "fetch_page", "verification": "official document" if official else
                "UNVERIFIED web page: confirm with the database or a filing; don't quote its numbers",
                **pages.view(page, str(find or ""), int(offset or 0))}

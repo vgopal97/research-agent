@@ -51,6 +51,22 @@ def check_url(url: str) -> str:
     return host
 
 
+def robots_allow(url: str, seen: dict) -> bool:
+    """Whether the site's robots.txt lets us read this page. `seen` keeps one answer per site."""
+    from urllib.robotparser import RobotFileParser
+
+    u = urlparse(url)
+    root = f"{u.scheme}://{u.netloc}"
+    if root not in seen:
+        rp = RobotFileParser()
+        try:
+            rp.parse(get(root + "/robots.txt", max_bytes=500_000)[0].decode("utf-8", errors="replace").splitlines())
+        except FetchError:                               # none, or not readable: nothing is forbidden
+            rp.parse([])
+        seen[root] = rp
+    return seen[root].can_fetch(USER_AGENT, url)
+
+
 def headers_for(url: str, extra: dict | None = None) -> dict:
     h = {"User-Agent": USER_AGENT, "Accept": "*/*"}
     host = urlparse(url).hostname or ""

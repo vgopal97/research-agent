@@ -153,6 +153,7 @@ def send_feed_approval(store: Store, tr: Transport, cfg: MailConfig, feed_id: in
     """Ask the admin to approve a paid or scraped source: what research asked for, what the source
     is, what it costs, what they'd need to do. Reply OK / NO, or use the dashboard."""
     from research_agent.dataagent.service import key_missing
+    from research_agent.dataagent.spec import PAGE_FORMATS
 
     f = store.feed(feed_id)
     sp = f["spec"]
@@ -171,6 +172,10 @@ def send_feed_approval(store: Store, tr: Transport, cfg: MailConfig, feed_id: in
               f"  {src['name']} ({src['kind']}){' - ' + src['homepage'] if src.get('homepage') else ''}",
               f"  Data: {sp['title']}: {sp['description']}",
               f"  Cost: {src.get('price_note') or 'not stated by the source; check before approving'}"]
+    if sp["format"] in PAGE_FORMATS:
+        lines += ["  Pages it will read:", *(f"    {u}" for u in [sp["url"], *sp.get("more_urls", [])])]
+        if sp.get("follow"):
+            lines.append(f"    and pages linked from them on the same site whose address matches {sp['follow']}")
     if src.get("license_note"):
         lines.append(f"  Licence: {src['license_note']}")
     if note:

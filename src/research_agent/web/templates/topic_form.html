@@ -9,6 +9,8 @@
   <h2>Brief</h2>
   <label>Title</label><input type="text" name="title" value="{{ t.title }}" required maxlength="200">
   <label>Research question</label><textarea name="question" required>{{ t.question }}</textarea>
+  <label class="check"><input type="checkbox" name="any_data" {{ "checked" if t.config.any_data }}> Any investment or event: let the agent work out which data the question needs and find it</label>
+  <div class="hint">For metals, funds, bonds or currencies, or how an event such as a war or a tariff could affect investments. Markets and stocks are then optional.</div>
   <label>Markets</label>
   {% for code, m in markets.items() %}<label class="check"><input type="checkbox" name="markets" value="{{ code }}" {{ "checked" if code in t.markets }}> {{ m.name }}</label>{% endfor %}
   <label>Stocks</label><textarea name="stocks" placeholder="NSE:RELIANCE, NSE:INFY, US:NVDA">{{ t.stocks_text }}</textarea>

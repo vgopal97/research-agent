@@ -47,6 +47,7 @@ def models_from_env() -> dict[str, ModelSpec]:
             "scout": parse_spec(os.environ.get("RA_SCOUT_MODEL", worker)),
             "search": parse_spec(os.environ.get("RA_SEARCH_MODEL", worker)),    # runs web_search for the workers
             "scope": parse_spec(os.environ.get("RA_SCOPE_MODEL", worker)),
+            "extract": parse_spec(os.environ.get("RA_EXTRACT_MODEL", worker)),  # copies figures out of documents
             "judge": parse_spec(os.environ.get("RA_JUDGE_MODEL", worker))}
 
 

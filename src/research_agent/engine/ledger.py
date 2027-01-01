@@ -37,6 +37,7 @@ class Evidence:
     out_of_sample: bool = False
     evidence_ids: tuple[int, ...] = ()
     unverified: bool = False  # rests on web pages only: no database result or filing behind it
+    stand_in: bool = False    # rests on something that only stands in for what the claim is about
 
 
 UNVERIFIED_KIND = "web"       # ledger kind for such evidence; it never helps to settle a claim
@@ -50,6 +51,8 @@ def effective_bucket(e: Evidence) -> tuple[str, str | None]:
         return "anecdotal", f"only {e.n_cases} cases (<20)"
     if b == "strong" and not (e.n_cases is not None and e.n_cases >= 30 and e.out_of_sample):
         b, why = "moderate", "strong needs n >= 30 and an out-of-sample check"
+    if e.stand_in and LR[b] > LR["moderate"]:
+        b, why = "moderate", "rests on a stand-in, not on the thing itself"
     if e.unverified and LR[b] > LR["weak"]:
         return "weak", "unverified web claim: no database result or filing confirms it"
     return b, why

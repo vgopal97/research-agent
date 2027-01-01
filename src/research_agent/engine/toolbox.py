@@ -8,16 +8,20 @@ a query cache (the same call by two workers runs once), and the evidence store.
 from __future__ import annotations
 
 import json
+import re
 import threading
 from dataclasses import dataclass, field
+from urllib.parse import urlparse
 
 from research_agent.engine import telemetry
 from research_agent.state.store import Store
 from research_agent.tools.catalog_search import catalog_search
 from research_agent.tools.common import ToolError
 from research_agent.tools.event_study import event_study
-from research_agent.tools.filings import filings
+from research_agent.tools.filings import filings, from_edgar
 from research_agent.tools.price_stats import price_stats
+from research_agent.tools.series import TOOL as SERIES_TOOL
+from research_agent.tools.series import series_stats
 from research_agent.tools.sql import run_sql
 
 MAX_CHARS = 8000  # about 2,000 tokens
@@ -66,7 +70,9 @@ TOOLS = [
      "input_schema": {"type": "object", "properties": {"query": {"type": "string"}},
                       "required": ["query"], "additionalProperties": False}},
     {"name": "request_data",
-     "description": "Ask for data that isn't in the database (search the catalog first). The data agent "
+     "description": "Ask for data or information that isn't in the database (search the catalog first): figures, "
+                    "or facts the news and feeds don't carry (contracts, plans, rules, events), which the data agent can "
+                    "gather from web pages. The data agent "
                     "works on it after this drop; you get no data now, so keep working with what you have.",
      "input_schema": {"type": "object", "properties": {
          "need": {"type": "string", "description": "the data, as specific as you can: fields, market, frequency"},
@@ -92,6 +98,18 @@ from research_agent.market import live  # noqa: E402
 TOOLS.append(live.TOOL)
 
 
+MAX_QUESTION_REQUESTS = 1       # data requests one emailed question may open
+
+
+def _any_subject(t: dict) -> dict:
+    """request_data without the rule that a stock must be named."""
+    if t["name"] != "request_data":
+        return t
+    props = t["input_schema"]["properties"]
+    return {**t, "input_schema": {**t["input_schema"], "properties": {
+        **props, "link": {"type": "string", "description": "one line on what this data tells us about the question"}}}}
+
+
 @dataclass
 class Toolbox:
     con: object                 # duckdb read-only connection
@@ -107,6 +125,12 @@ class Toolbox:
     web: object = None                      # webaccess.access.WebAccess, set by the drop; None: no web
     news: object = None                     # news.access.NewsAccess, set by the drop; None: no news
 
+    asked: int = 0                          # data requests opened outside a round
+
+    @property
+    def any_data(self) -> bool:
+        return bool(self.topic and self.topic["config"].get("any_data"))
+
     def company_name(self, exchange: str, symbol: str) -> str:
         from research_agent.news.sweep import name_lookup
 
@@ -121,6 +145,8 @@ class Toolbox:
             off |= set(newsaccess.NAMES)
         if self.as_of is not None or not live.available():     # a back-dated run must not see today's price
             off |= set(live.NAMES)
+        if self.any_data:
+            return [_any_subject(t) for t in TOOLS if t["name"] not in off] + [SERIES_TOOL]
         return [t for t in TOOLS if t["name"] not in off]
 
     def _run(self, name: str, a: dict) -> dict:
@@ -134,11 +160,13 @@ class Toolbox:
                                    exchange=a.get("exchange", "NSE"), as_of=self.as_of)
             if name == "filings":
                 return filings(cur, a["symbol"], forms=a.get("forms"), items=a.get("items"), start=a.get("start"),
-                               end=a.get("end"), as_of=self.as_of)
+                               end=a.get("end"), as_of=self.as_of, fetch=from_edgar if self.any_data else None)
             if name == "live_price":
                 if self.as_of is not None:
                     raise ToolError("live prices are not available in a back-dated run")
                 return live.live_price(cur, a["symbols"], a["exchange"])
+            if name == "series_stats":
+                return series_stats(cur, a["series"], a["start"], a["end"], as_of=self.as_of)
             if name == "sql":
                 return run_sql(cur, a["query"])
             if name == "catalog_search":
@@ -193,6 +221,8 @@ class Toolbox:
                 out, source_type = self.news.search(args, caller), "web"     # news is unverified reporting
             else:
                 out = self._run(name, args)
+                if name in ("sql", "series_stats") and self._from_unverified_pages(key[1]):
+                    source_type = "web"                  # what a website says stays unverified in a table too
         except (ToolError, KeyError, TypeError, ValueError) as e:
             return f"error: {e}", None, True
         except Exception as e:  # duckdb errors etc.: report, don't crash the worker
@@ -205,6 +235,22 @@ class Toolbox:
         with self.lock:
             self.cache[key] = (eid, text)
         return f"evidence_id: E{eid}\n{text}", eid, False
+
+    def _from_unverified_pages(self, args: str) -> bool:
+        from research_agent.state.store import StateError
+        from research_agent.webaccess.policy import is_public_body
+
+        for table in set(re.findall(r"\b(?:ds|scratch)_([a-z0-9_]+)", args.lower())):
+            for name in (table, table.removesuffix("_latest")):
+                try:
+                    spec = self.store.feed(name)["spec"]
+                except StateError:
+                    continue
+                if spec.get("format") == "pages" and not all(
+                        is_public_body((urlparse(u).hostname or "").removeprefix("www."))
+                        for u in [spec["url"], *spec.get("more_urls", [])]):
+                    return True
+        return False
 
     def _web(self, name: str, args: dict, caller: str) -> tuple[dict, str]:
         """Returns (result, evidence type): "filing" for an official document, else "web" (unverified)."""
@@ -220,8 +266,15 @@ class Toolbox:
 
         topic = self.topic or self.store.get_topic(self.topic_id)
         hid = caller.split()[-1] if caller.startswith("worker ") else str(args.get("hypothesis_id", ""))
+        if self.drop_id is None and self.asked >= MAX_QUESTION_REQUESTS:
+            return "one data request per question; answer with what you have", None, True
         text, rid = submit_request(self.store, topic, self.drop_id, self.hypothesis_ids, hid,
                                    str(args.get("need", "")), str(args.get("link", "")))
+        if self.drop_id is None and self.any_data and text.startswith("logged"):
+            from research_agent.engine.datamap import wake_when_it_lands
+
+            self.asked += 1                      # a question's request: its arrival starts a round, then the answer
+            wake_when_it_lands(self.store, self.topic_id, rid, str(args.get("need", ""))[:200], None)
         telemetry.emit("tool", topic_id=self.topic_id, drop_id=self.drop_id, worker=caller, tool="request_data",
                        ok=not text.startswith("request rejected"), ms=0, evidence_id=None, cached=False,
                        error=text[:200] if text.startswith("request rejected") else None)

@@ -44,6 +44,39 @@ Principles:
   where the database can't answer, and pair them with a database or filing check. Web claims are
   unverified: say so when you use one, never state a number that comes only from the web."""
 
+# Added to LEAD_SYSTEM for topics about any subject (TopicConfig.any_data).
+LEAD_ANY = """
+
+This topic isn't limited to stocks: its subject can be any investment (a metal, a fund, a bond, a currency) or an event
+that could move investments (a war, sanctions, an election, a new tariff). data_map in the context lists the
+data the question needs and what we have of it.
+- The research always leads back to investments: which ones the subject helps or hurts, through what (supply,
+  demand, costs, trade, rates, currency, risk appetite), how much, how soon, and how sure we are. Background
+  that changes none of that doesn't belong in the plan or the drop.
+- For an event, test each step of the chain from event to investment separately. Look at what the exposed
+  investments did around comparable past events (event_study on dates a source gives) and at what is already
+  in the price. Past events are few: say how many, and don't call a handful a pattern. Say what is known to
+  have happened and what is only feared.
+- Plan around the question and its drivers (price, supply, demand, costs, policy), not only around listed
+  companies. Listed companies and funds are one way to see the subject, and one way to invest in it.
+- have: use it. stand_in: it only moves with the real thing or covers part of it. A test on it says something
+  about the stand-in; word the claim that way. requested, awaiting_admin, missing: plan no test that needs it.
+- dates_ahead lists dates still to come that code found in the topic's own data: a rule that starts or ends, a
+  vote, a release. When one bears on the question, plan for what happens on each side of it, and give the
+  date and what hangs on it in the answer or the first section, not only at the end. If one doesn't matter to
+  the answer, leave it out of the article and say why in weak_spots, with the date.
+- Workers also have series_stats, which compares any dated series from any table or listing.
+- When you write: call a stand-in what it is the first time you use it ("shares of the largest US miner, as
+  a rough guide to the metal's price"). Name data that is missing once, where it matters to the answer, and
+  be less sure for it. Give figures the unit and currency their source uses."""
+
+REVIEW_ANY = """
+
+This topic can be about any investment or an event that could move investments, so hypotheses needn't be about
+stocks, but each must bear on what the subject means for investments. Workers also have series_stats
+(correlation and lead or lag of any dated series) and the tables in the plan's tests, such as ds_ feeds. Object
+to a claim about the real thing that would be tested only on a stand-in."""
+
 PLAN_SCHEMA = obj({
     "hypotheses": {"type": "array", "items": obj({
         "id": {"type": "string", "description": "H1, H2, ..."},

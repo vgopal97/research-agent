@@ -238,6 +238,25 @@ data_requests = Table(
     Column("updated_at", DateTime, nullable=False),
 )
 
+# What a topic's question needs to be answered, worked out from the question (engine/datamap.py).
+# status: have | stand_in (something related, labelled) | requested | awaiting_admin | missing
+topic_needs = Table(
+    "topic_needs", metadata,
+    Column("need_id", Integer, primary_key=True),
+    Column("topic_id", Integer, ForeignKey("topics.topic_id", ondelete="CASCADE"), nullable=False),
+    Column("question_key", String(64), nullable=False),     # the question it was worked out from
+    Column("name", String(200), nullable=False),
+    Column("why", Text, nullable=False),
+    Column("status", String(20), nullable=False),
+    Column("datasets", JSON, nullable=False),               # tables that hold it
+    Column("listings", JSON, nullable=False),               # [{exchange, symbol, security_id, name}]
+    Column("stand_in", Text, nullable=False),               # how the stand-in differs from the real thing
+    Column("request_id", Integer),
+    Column("detail", Text),
+    Column("created_at", DateTime, nullable=False),
+    Column("updated_at", DateTime, nullable=False),
+)
+
 # A connector the data agent wrote, as a declarative spec (never code). status:
 #   awaiting_approval (paid or scraped source) | active | broken | disabled | one_off
 feeds = Table(

@@ -198,10 +198,13 @@ def load_drivers(store: Store, market_db: Path, now_utc: datetime, rep: TickRepo
 
 
 def _topic_symbols(store: Store, exchange: str) -> list[str]:
+    from research_agent.engine import datamap
+
     syms = set()
     for t in store.list_topics():
         if t["status"] == S.ACTIVE:
-            syms |= {s["symbol"] for s in t["stocks"] if s["exchange"] == exchange and s["security_id"]}
+            mapped = datamap.listings(store.needs(t["topic_id"])) if t["config"].get("any_data") else []
+            syms |= {s["symbol"] for s in [*t["stocks"], *mapped] if s["exchange"] == exchange and s["security_id"]}
     return sorted(syms)
 
 

@@ -219,9 +219,11 @@ def parse_corporate_actions(data: dict[str, list[dict]]) -> pd.DataFrame:
             if old > 0 and new > 0:
                 add(r, r["symbol"], f"{kind[:-1].upper()} {old:g}->{new:g}", action, factor=old / new)
     for r in data.get("stock_dividends", []):
-        rate = float(r.get("rate") or 0)            # new shares per share held
-        if rate > 0:
-            add(r, r["symbol"], f"STOCK_DIVIDEND {rate:g}", "BONUS", factor=1 / (1 + rate))
+        # Shares held after the dividend per share before it: 1.05 for 5% (all 88 from 2016 to mid-2025 read
+        # so, against prices). Under 1 can only be the new shares alone.
+        rate = float(r.get("rate") or 0)
+        if rate > 0 and rate != 1:
+            add(r, r["symbol"], f"STOCK_DIVIDEND {rate:g}", "BONUS", factor=1 / (rate if rate > 1 else 1 + rate))
     for r in data.get("cash_dividends", []):
         amt = float(r.get("rate") or 0)
         if amt > 0:
