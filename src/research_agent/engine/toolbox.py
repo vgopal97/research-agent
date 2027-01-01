@@ -8,8 +8,10 @@ a query cache (the same call by two workers runs once), and the evidence store.
 from __future__ import annotations
 
 import json
+import re
 import threading
 from dataclasses import dataclass, field
+from urllib.parse import urlparse
 
 from research_agent.engine import telemetry
 from research_agent.state.store import Store
@@ -68,7 +70,9 @@ TOOLS = [
      "input_schema": {"type": "object", "properties": {"query": {"type": "string"}},
                       "required": ["query"], "additionalProperties": False}},
     {"name": "request_data",
-     "description": "Ask for data that isn't in the database (search the catalog first). The data agent "
+     "description": "Ask for data or information that isn't in the database (search the catalog first): figures, "
+                    "or facts the news and feeds don't carry (contracts, plans, rules, events), which the data agent can "
+                    "gather from web pages. The data agent "
                     "works on it after this drop; you get no data now, so keep working with what you have.",
      "input_schema": {"type": "object", "properties": {
          "need": {"type": "string", "description": "the data, as specific as you can: fields, market, frequency"},
@@ -217,6 +221,8 @@ class Toolbox:
                 out, source_type = self.news.search(args, caller), "web"     # news is unverified reporting
             else:
                 out = self._run(name, args)
+                if name in ("sql", "series_stats") and self._from_unverified_pages(key[1]):
+                    source_type = "web"                  # what a website says stays unverified in a table too
         except (ToolError, KeyError, TypeError, ValueError) as e:
             return f"error: {e}", None, True
         except Exception as e:  # duckdb errors etc.: report, don't crash the worker
@@ -229,6 +235,22 @@ class Toolbox:
         with self.lock:
             self.cache[key] = (eid, text)
         return f"evidence_id: E{eid}\n{text}", eid, False
+
+    def _from_unverified_pages(self, args: str) -> bool:
+        from research_agent.state.store import StateError
+        from research_agent.webaccess.policy import is_public_body
+
+        for table in set(re.findall(r"\b(?:ds|scratch)_([a-z0-9_]+)", args.lower())):
+            for name in (table, table.removesuffix("_latest")):
+                try:
+                    spec = self.store.feed(name)["spec"]
+                except StateError:
+                    continue
+                if spec.get("format") == "pages" and not all(
+                        is_public_body((urlparse(u).hostname or "").removeprefix("www."))
+                        for u in [spec["url"], *spec.get("more_urls", [])]):
+                    return True
+        return False
 
     def _web(self, name: str, args: dict, caller: str) -> tuple[dict, str]:
         """Returns (result, evidence type): "filing" for an official document, else "web" (unverified)."""

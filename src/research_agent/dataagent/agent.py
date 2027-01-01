@@ -11,6 +11,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from datetime import date, timedelta
+from functools import partial
 from urllib.parse import urlparse
 
 from pydantic import ValidationError
@@ -23,7 +24,7 @@ from research_agent.engine.llm import LLMError
 from research_agent.graph import agents as KG
 from research_agent.graph.core import Graph, GraphError
 from research_agent.tools import catalog_search
-from research_agent.webaccess.policy import is_public_body
+from research_agent.webaccess.policy import blocked_domains, is_public_body, on_list, split_domains
 
 SYSTEM = """You are the data agent of an investment research system. Its database starts from NSE/BSE and
 US stocks, but a request can be about any subject: commodities, bonds, funds, trade, policy, weather. You get a
@@ -46,10 +47,13 @@ submit already_have naming the current table with a note explaining why the data
 best available, or submit not_feasible if the need can't be met. Don't repeat a fix that was
 already tried.
 
-Formats: csv, json, zip_csv, xlsx, html_table and document. Use html_table for a table on a web page. Use
+Formats: csv, json, zip_csv, xlsx, html_table, document and pages. Use html_table for a table on a web page. Use
 document for figures that only a PDF or a page's text holds (an agency's annual summary, a company's
 quarterly report): say in extract exactly which figures, entities and periods to copy; its columns are
-fixed. A wide table with one column per year needs unpivot. Prefer a file or API to a page. A page or
+fixed. Use pages when the need is information in words that no file, API or news feed gives: events, contracts,
+plans, capacities, rules, who supplies whom. Name the pages in url and more_urls (several sites are fine if the
+scout reported them), use follow for a list of announcements, and say in extract which facts to gather, about
+whom and since when. Every fact keeps its quote and address. A wide table with one column per year needs unpivot. Prefer a file or API to a page. A page or
 document on a site that isn't a government or international body has source.kind scrape.
 
 A request for a history or a trend isn't met by the latest period alone. Look at the date range in the test's
@@ -62,7 +66,8 @@ When the exact data isn't free, go down this list and stop at the first that wor
 3. a stand-in: free data that moves with it or covers part of it (a related price, one country instead
    of the world). Say in stand_in what it stands in for and how it differs. Never pass one off as the
    real thing;
-4. not_feasible, naming the sources you ruled out and why.
+4. facts gathered from web pages (format pages), if they answer part of the need: say in stand_in which part;
+5. not_feasible, naming the sources you ruled out and why.
 
 Rules: prefer free official sources; pick a paid source only when no free one covers the need,
 and then copy the scout's price_note and license_note into the spec's source (the admin decides
@@ -164,10 +169,11 @@ class DataAgent:
         self.llm, self.con = llm, con
         self.symbols = symbols or []
         self.known_hosts = dict(allowed or {})           # host -> kind already trusted (existing feeds)
-        self.scout_fn = scout_fn or scoutmod.scout
         self.res = AgentResult()
         self.scout_calls = 0
         self.graph = Graph(store) if store is not None else None
+        self.blocked = blocked_domains(split_domains(store.get_settings().web_block_domains) if store is not None else ())
+        self.scout_fn = scout_fn or partial(scoutmod.scout, blocked=self.blocked)
 
     # ---- tools ----------------------------------------------------------------------
     def t_catalog(self, inp):
@@ -203,15 +209,19 @@ class DataAgent:
         except ValidationError as e:
             return None, "spec invalid: " + "; ".join(f"{'.'.join(map(str, x['loc']))}: {x['msg']}"
                                                       for x in e.errors()[:8])
-        kind = _host_kind(spec.host, {**_hosts(self.res.findings), **self.known_hosts})
-        if kind is None:
-            return None, f"{spec.host} is not a source the scout reported; ask_scout first or use a reported host"
-        if S.SOURCE_KINDS.index(spec.source.kind) < S.SOURCE_KINDS.index(kind):
-            return None, f"the scout reported {spec.host} as {kind}; source.kind must be {kind}"
-        if spec.format in S.PAGE_FORMATS and spec.source.kind in S.AUTO_KINDS and not is_public_body(
-                spec.host.lower().removeprefix("www.")):
-            return None, (f"{spec.host} isn't a government or international body, so reading its pages needs the "
-                          "admin's yes: set source.kind to scrape")
+        known = {**_hosts(self.res.findings), **self.known_hosts}
+        for host in spec.hosts:
+            bare = host.lower().removeprefix("www.")
+            if on_list(bare, self.blocked):
+                return None, f"{host} is on the list of sites never to read"
+            kind = _host_kind(host, known)
+            if kind is None:
+                return None, f"{host} is not a source the scout reported; ask_scout first or use a reported host"
+            if S.SOURCE_KINDS.index(spec.source.kind) < S.SOURCE_KINDS.index(kind):
+                return None, f"the scout reported {host} as {kind}; source.kind must be {kind}"
+            if spec.format in S.PAGE_FORMATS and spec.source.kind in S.AUTO_KINDS and not is_public_body(bare):
+                return None, (f"{host} isn't a government or international body, so reading its pages needs the "
+                              "admin's yes: set source.kind to scrape")
         return spec, ""
 
     def test(self, spec: S.FeedSpec) -> dict:
@@ -225,7 +235,7 @@ class DataAgent:
                                  "make sure columns match the scout's probed file or the provider's docs"]}
         end = date.today()
         df, stats = S.run(spec, start=end - timedelta(days=10), end=end, symbols=self.symbols[:3], limit_urls=4,
-                          reader=lambda raw, want: X.extract(self.llm, raw, want))
+                          reader=lambda raw, want: X.read(self.llm, spec.format, raw, want))
         df = pipeline.map_symbols(self.con, spec, df)
         issues, warns = pipeline.validate(spec, df, stats)
         out = {"ok": not issues, "rows": len(df), "issues": issues, "warnings": warns,

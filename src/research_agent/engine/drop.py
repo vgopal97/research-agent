@@ -107,6 +107,8 @@ def source_of(e: dict) -> dict:
             m = re.search(r'"url": "(https?://[^"\\]+)"', e["content"])
             o = {"url": m.group(1)} if m else {}
         pages = (o.get("sources") or [])[:4] if "sources" in o else [o]
+        if str(e.get("source_ref", "")).startswith(("sql ", "series_stats ")):           # facts from web pages, kept in a table
+            pages = [{"url": u} for u in dict.fromkeys(re.findall(r'"(https?://[^"\\]+)"', e["content"]))][:4]
         links = [{"url": str(p["url"]), "title": page_title(p)} for p in pages
                  if str(p.get("url", "")).startswith(("https://", "http://"))]
         return {"links": links, "text": "" if links else "Web page", "official": e["source_type"] == "filing"}

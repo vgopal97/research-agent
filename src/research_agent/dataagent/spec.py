@@ -6,6 +6,7 @@ generic runner does the rest, so nothing the model writes is ever executed."""
 
 from __future__ import annotations
 
+import html
 import io
 import json
 import os
@@ -13,7 +14,7 @@ import re
 import zipfile
 from datetime import date, timedelta
 from typing import Literal
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import numpy as np
 import pandas as pd
@@ -27,7 +28,9 @@ NAME_RE = r"^[a-z][a-z0-9_]{2,40}$"
 SOURCE_KINDS = ("official", "free_api", "rss", "paid", "scrape")
 AUTO_KINDS = ("official", "free_api", "rss")          # act and report; the rest wait for the admin
 MAX_DAYS_PER_RUN = 31
-PAGE_FORMATS = ("html_table", "document")             # read off a page: free of approval only on official sites
+READ_BY_MODEL = ("document", "pages")
+MAX_PAGES = 12                                        # pages a "pages" feed reads per run
+PAGE_FORMATS = ("html_table", "document", "pages")    # read off a page: free of approval only on official sites
 
 
 class Unpivot(BaseModel):
@@ -73,15 +76,21 @@ class FeedSpec(BaseModel):
     url: str = Field(description="URL template; placeholders {d:%Y%m%d} (a date, any strftime) and "
                                  "{symbol} (per_symbol mode)")
     mode: Literal["daily", "snapshot", "per_symbol"] = "snapshot"
-    format: Literal["csv", "json", "zip_csv", "xlsx", "html_table", "document"] = Field("csv", description=
+    format: Literal["csv", "json", "zip_csv", "xlsx", "html_table", "document", "pages"] = Field("csv", description=
         "xlsx: an Excel sheet. html_table: a table on a web page. document: a PDF or page whose figures must be "
         "copied out of the text; columns, key and date_column are then set for you (entity, metric, period, "
-        "period_end, value, unit, quote)")
+        "period_end, value, unit, quote). pages: facts in words from one or more web pages or PDFs (events, "
+        "contracts, plans, rules); columns are set for you (entity, fact, event_date, quote, url)")
     csv_delimiter: str = ","
     csv_skip_rows: int = Field(0, ge=0, le=50, description="rows above the header (csv, zip_csv, xlsx)")
     sheet: str = Field("", description="xlsx: regex for the sheet name (empty: the first)")
     table_match: str = Field("", description="html_table: regex for text in the table you want (empty: the first)")
-    extract: str = Field("", description="document: which figures to copy out, for which entities and periods")
+    extract: str = Field("", description="document: which figures to copy out, for which entities and periods. "
+                                         "pages: which facts to gather, about whom, since when")
+    more_urls: list[str] = Field(default_factory=list, max_length=MAX_PAGES - 1, description="pages: further pages to read, "
+                                 "also on other sites the scout reported")
+    follow: str = Field("", description="pages: regex for links on those pages to read too, matched against the link's "
+                                        "address, same site only (e.g. /news/2026/); for a list of announcements")
     unpivot: Unpivot | None = None
     stand_in: str = Field("", description="only if this data stands in for what was asked: what it stands in for "
                                           "and how it differs, in one sentence")
@@ -105,9 +114,12 @@ class FeedSpec(BaseModel):
         if isinstance(v, dict) and v.get("format") == "document":
             v = {**v, "columns": X.COLUMNS, "key": X.KEY, "date_column": "period_end", "symbol": None,
                  "frequency": "weekly" if v.get("frequency", "daily") == "daily" else v["frequency"]}
+        if isinstance(v, dict) and v.get("format") == "pages":
+            v = {**v, "columns": X.FACT_COLUMNS, "key": X.FACT_KEY, "date_column": "event_date", "symbol": None,
+                 "frequency": "weekly" if v.get("frequency", "daily") == "daily" else v["frequency"]}
         return v
 
-    @field_validator("sheet", "table_match")
+    @field_validator("sheet", "table_match", "follow")
     @classmethod
     def _regex(cls, v: str) -> str:
         try:
@@ -148,8 +160,13 @@ class FeedSpec(BaseModel):
             raise ValueError("daily mode needs a {d:...} date placeholder in the url")
         if self.mode == "per_symbol" and "{symbol}" not in self.url:
             raise ValueError("per_symbol mode needs {symbol} in the url")
-        if self.format == "document" and (len(self.extract.strip()) < 10 or self.mode != "snapshot"):
-            raise ValueError("a document needs extract (what figures to copy out) and mode snapshot")
+        for u in self.more_urls:
+            if urlparse(u).scheme not in ("http", "https") or not urlparse(u).hostname:
+                raise ValueError("more_urls must be http(s) with a host")
+        if (self.more_urls or self.follow) and self.format != "pages":
+            raise ValueError("more_urls and follow are for format pages")
+        if self.format in READ_BY_MODEL and (len(self.extract.strip()) < 10 or self.mode != "snapshot"):
+            raise ValueError(f"format {self.format} needs extract (what to copy out) and mode snapshot")
         if self.api_key_env and not (self.api_key_param or self.api_key_header):
             raise ValueError("api_key_env needs api_key_param or api_key_header")
         if self.api_key_env and self.source.kind not in ("paid", "free_api"):
@@ -163,6 +180,10 @@ class FeedSpec(BaseModel):
     @property
     def host(self) -> str:
         return urlparse(self.url.replace("{", "").replace("}", "")).hostname or ""
+
+    @property
+    def hosts(self) -> list[str]:
+        return list(dict.fromkeys([self.host, *(urlparse(u).hostname or "" for u in self.more_urls)]))
 
     @property
     def auto_approve(self) -> bool:
@@ -185,7 +206,19 @@ def urls_for(spec: FeedSpec, start: date | None = None, end: date | None = None,
         return out
     if spec.mode == "per_symbol":
         return [(spec.url.format(d=date.today(), symbol=s), {"symbol": s}) for s in (symbols or [])]
+    if spec.format == "pages":
+        return [(u, {"url": u}) for u in dict.fromkeys([spec.url, *spec.more_urls])]
     return [(spec.url.format(d=date.today(), symbol=""), {})]
+
+
+def _links(raw: bytes, base: str, pattern: str) -> list[str]:
+    """Links on a page to the same site whose address matches, in page order."""
+    out = []
+    for href in re.findall(r'href\s*=\s*["\']([^"\'#]+)', raw.decode("utf-8", errors="replace"), re.I):
+        u = urljoin(base, html.unescape(href).strip())
+        if urlparse(u).hostname == urlparse(base).hostname and re.search(pattern, u) and u not in out:
+            out.append(u)
+    return out
 
 
 def _records(spec: FeedSpec, raw: bytes) -> pd.DataFrame:
@@ -250,11 +283,13 @@ def parse(spec: FeedSpec, raw: bytes, ctx: dict | None = None, reader=None) -> t
     """File bytes -> typed rows with the spec's output columns. Returns (df, stats).
     reader(raw, what to look for) copies figures out of a document (dataagent/extract.py with a model)."""
     refused = []
-    if spec.format == "document":
+    if spec.format in READ_BY_MODEL:
         if reader is None:
-            raise NeedsModel("a document feed needs a model to read it")
+            raise NeedsModel("a feed of this kind needs a model to read it")
         df, info = reader(raw, spec.extract)
         refused = info["refused"]
+        if spec.format == "pages":
+            df = df.assign(url=(ctx or {}).get("url", spec.url))
     else:
         df = _records(spec, raw)
     df.columns = [str(c).strip() for c in df.columns]
@@ -301,10 +336,14 @@ def run(spec: FeedSpec, start: date | None = None, end: date | None = None, symb
     """Fetch and parse every URL the spec needs. Missing days (404 on a holiday) are skipped."""
     params, headers = api_key_args(spec)
     frames, stats = [], {"urls": 0, "fetched": 0, "missing": 0, "rows_in": 0, "rows_rejected": 0, "errors": [], "refused": []}
-    for url, ctx in urls_for(spec, start, end, symbols)[:limit_urls]:
+    queue, robots = urls_for(spec, start, end, symbols)[:limit_urls], {}
+    roots, cap = {u for u, _ in queue}, min(limit_urls or MAX_PAGES, MAX_PAGES)
+    for url, ctx in queue:                               # a page's links join the queue while it runs
         stats["urls"] += 1
         try:
-            raw, _, _ = fetch.get(url, params=params or None, headers=headers or None, allowed_hosts={spec.host},
+            if spec.source.kind == "scrape" and not fetch.robots_allow(url, robots):
+                raise fetch.FetchError(f"the site's robots.txt asks programs not to read {url}")
+            raw, _, final = fetch.get(url, params=params or None, headers=headers or None, allowed_hosts=set(spec.hosts),
                                   service=apis.FEED_PREFIX + spec.name)
         except fetch.FetchError as e:
             if "HTTP 404" in str(e) and spec.mode == "daily":
@@ -314,12 +353,17 @@ def run(spec: FeedSpec, start: date | None = None, end: date | None = None, symb
             stats["errors"].append(msg.replace(key, "***") if key else msg)
             continue
         stats["fetched"] += 1
+        if spec.follow and url in roots:
+            have = {u for u, _ in queue}
+            queue += [(u, {"url": u}) for u in _links(raw, final, spec.follow) if u not in have][:max(0, cap - len(queue))]
         df, st = parse(spec, raw, ctx, reader)
         stats["refused"] += st["refused"]
         stats["rows_in"] += st["rows_in"]
         stats["rows_rejected"] += st["rows_rejected"]
         frames.append(df)
     df = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=[c.name for c in spec.columns])
+    if spec.format == "pages":
+        df = df.drop_duplicates(spec.key, ignore_index=True)
     return df, stats
 
 

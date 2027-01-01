@@ -22,6 +22,7 @@ from research_agent.engine import datamap as DM
 from research_agent.engine import ledger as L
 from research_agent.engine import prompts as P
 from research_agent.engine import worker as W
+from research_agent.engine.drop import source_of
 from research_agent.engine import wakeups as WK
 from research_agent.engine.providers import Usage
 from research_agent.engine.toolbox import TOOLS, Toolbox
@@ -144,6 +145,104 @@ def test_pages_need_a_public_body_or_the_admins_yes(store, mdb, web):
         assert "source.kind to scrape" in ag.check_spec(other)[1]
         spec = ag.check_spec({**other, "source": {**TABLE_SPEC["source"], "kind": "scrape"}})[0]
         assert spec is not None and not spec.auto_approve
+    finally:
+        con.close()
+
+
+# ---------------------------------------------------------------- facts in words, from web pages
+
+SITE = "https://www.miner.example.com"
+FACTS_SPEC = {"name": "magnet_supply_deals", "title": "Magnet supply deals", "description": "Deals and plans miners announced.",
+              "source": {"name": "Miner", "homepage": SITE, "kind": "scrape"}, "url": SITE + "/news",
+              "follow": "/news/2026/", "format": "pages", "extract": "supply deals, plant plans and their dates"}
+HTML = {"content-type": "text/html"}
+LIST = """<html><body><p>News from the miner</p><a href="/news/2026/deal">Deal</a><a href='/careers'>Jobs</a>
+<a href="https://other.example.net/news/2026/x">Elsewhere</a></body></html>"""
+DEAL = """<html><body><p>On 3 March 2026 the miner signed a ten-year supply deal with Carmaker.</p>
+<p>The plant in Texas will make 5,000 tonnes a year.</p></body></html>"""
+
+
+def fact_rows(*rs):
+    return reply(text=json.dumps({"rows": [dict(zip(("entity", "fact", "event_date", "quote"), r)) for r in rs]}))
+
+
+DEAL_FACT = ("Miner", "The miner signed a ten-year supply deal with Carmaker.", "2026-03-03",
+             "the miner signed a ten-year supply deal with Carmaker")
+
+
+def test_facts_are_kept_only_if_the_page_says_them(store):
+    llm = make_llm_factory(store, Script(worker=[fact_rows(
+        DEAL_FACT, DEAL_FACT,
+        ("Miner", "The plant will make 9,000 tonnes a year.", "", "will make 5,000 tonnes a year"),
+        ("Miner", "The deal was cancelled.", "", "the deal with Carmaker was cancelled"),
+        ("Miner", "The plant will make 5,000 tonnes a year.", "2031-01-01", "will make 5,000 tonnes a year"))]))(None)
+    df, info = X.facts(llm, DEAL.encode(), "deals")
+    assert list(df.entity) == ["Miner"] and len(info["refused"]) == 3
+    assert "9000" in info["refused"][0].replace(",", "") and "isn't on the page" in info["refused"][1]
+
+
+def test_pages_feed_follows_links_and_reads_only_what_changed(store, mdb, web):
+    web.set(SITE + "/news", LIST.encode(), headers=HTML)
+    web.set(SITE + "/news/2026/deal", DEAL.encode(), headers=HTML)
+    spec = S.FeedSpec.model_validate(FACTS_SPEC)
+    assert not spec.auto_approve and spec.key == X.FACT_KEY and spec.frequency == "weekly"
+    fid = store.save_feed(spec.name, spec.model_dump(), "active")
+    prov = Script(worker=[fact_rows(), fact_rows(DEAL_FACT), fact_rows()])
+    llm = make_llm_factory(store, prov)(None)
+    ok, msg = DS.run_feed(store, mdb, store.feed(fid), llm)
+    assert ok, msg
+    con = db.connect_readonly(mdb)
+    try:
+        assert con.execute(f"SELECT entity, url, event_date::VARCHAR FROM {spec.table}").fetchall() == [
+            ("Miner", SITE + "/news/2026/deal", "2026-03-03")]
+    finally:
+        con.close()
+    assert DS.run_feed(store, mdb, store.feed(fid), llm) == (True, "nothing new on the pages")
+    assert len(prov.seen) == 2                                                             # both pages unchanged
+    web.set(SITE + "/news", LIST.replace("News from", "More news from").encode(), headers=HTML)
+    assert DS.run_feed(store, mdb, store.feed(fid), llm)[0] and len(prov.seen) == 3        # only the changed one
+
+
+def test_a_sites_robots_file_is_respected(store, mdb, web):
+    web.set(SITE + "/robots.txt", b"User-agent: *\nDisallow: /news/2026/")
+    web.set(SITE + "/news", LIST.encode(), headers=HTML)
+    web.set(SITE + "/news/2026/deal", DEAL.encode(), headers=HTML)
+    df, stats = S.run(S.FeedSpec.model_validate(FACTS_SPEC), reader=lambda raw, want: (
+        pd.DataFrame([dict(zip(("entity", "fact", "event_date", "quote"), DEAL_FACT))]), {"refused": []}))
+    assert stats["fetched"] == 1 and "robots.txt" in stats["errors"][0]
+
+
+def test_every_page_of_a_spec_is_checked(store, mdb):
+    con = db.connect_readonly(mdb)
+    try:
+        ag = A.DataAgent(None, con, allowed={"www.miner.example.com": "official", "usgs.gov": "official",
+                                             "livemint.com": "official"})
+        assert ag.check_spec(FACTS_SPEC)[0] is not None
+        mixed = {**FACTS_SPEC, "url": "https://usgs.gov/a", "source": {**FACTS_SPEC["source"], "kind": "official"}}
+        assert ag.check_spec(mixed)[0].auto_approve
+        assert "source.kind to scrape" in ag.check_spec({**mixed, "more_urls": [SITE + "/news"]})[1]
+        assert "not a source the scout reported" in ag.check_spec({**FACTS_SPEC, "more_urls": ["https://x.example.org/"]})[1]
+        assert "never to read" in ag.check_spec({**FACTS_SPEC, "more_urls": ["https://www.livemint.com/a"]})[1]
+    finally:
+        con.close()
+    text, err = scout._wrap(scout.fetch_page)({"url": "https://www.livemint.com/a"})
+    assert err and "never to read" in text
+
+
+def test_facts_from_a_website_stay_unverified(store, market_db):
+    tid = make_topic(store, market_db)
+    for name, url in (("magnet_supply_deals", SITE + "/news"), ("agency_notices", "https://usgs.gov/a")):
+        spec = S.FeedSpec.model_validate({**FACTS_SPEC, "name": name, "url": url})
+        store.save_feed(name, spec.model_dump(), "active")
+    con = db.connect_readonly(market_db)
+    try:
+        tb = Toolbox(con, store, tid, None)
+        for table, kind in (("ds_magnet_supply_deals", "web"), ("ds_agency_notices", "tool")):
+            text, eid, err = tb.call("sql", {"query": f"SELECT '{table}' AS source, '{SITE}/news/2026/deal' AS url"})
+            assert not err, text
+            e = store.evidence(tid, [eid])[0]
+            assert e["source_type"] == kind
+            assert [x["url"] for x in source_of(e)["links"]] == ([SITE + "/news/2026/deal"] if kind == "web" else [])
     finally:
         con.close()
 

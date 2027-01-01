@@ -56,6 +56,8 @@ def validate(spec: FeedSpec, df: pd.DataFrame, stats: dict) -> tuple[list[str], 
     if dup:
         issues.append(f"{dup} rows share a key ({', '.join(spec.key)}); the key must identify one row")
     for c in spec.columns:
+        if spec.format == "pages":                       # not every fact has a day
+            break
         if c.type in ("float", "int", "date", "datetime") and df[c.name].isna().all():
             issues.append(f"column {c.name} has no parseable {c.type} values (check source/date_format)")
     if spec.symbol is not None and "security_id" in df:
@@ -143,6 +145,9 @@ def catalog(con, spec: FeedSpec, table: str, unvalidated: bool = False) -> None:
     if spec.format == "document":
         desc += (" Figures copied out of the document by a model; code checked that each one is in the quote and the "
                  "quote in the document. Read the quote before relying on its unit or period.")
+    if spec.format == "pages":
+        desc += (" Facts gathered from web pages by a model, one per row; code checked that the quote is on the page and "
+                 "that the fact's figures are in the quote. What a page says can still be wrong: cite its url and quote.")
     if unvalidated:
         desc = f"[UNVALIDATED one-off fetch on {date.today()}] " + desc
     con.execute("""INSERT OR REPLACE INTO catalog (dataset, description, synonyms, columns, grain, source, markets,
@@ -173,6 +178,8 @@ def last_load(con, spec: FeedSpec) -> datetime | None:
 def labels(con, spec: FeedSpec, limit: int = 60) -> list[str]:
     """The names a document feed already uses, so a later reading doesn't call the same thing something else."""
     try:
+        if spec.format == "pages":
+            return [e for (e,) in con.execute(f"SELECT DISTINCT entity FROM {spec.table} ORDER BY 1 LIMIT ?", [limit]).fetchall()]
         return [f"{e} | {m}" for e, m in con.execute(
             f"SELECT DISTINCT entity, metric FROM {spec.table} ORDER BY 1, 2 LIMIT ?", [limit]).fetchall()]
     except Exception:  # noqa: BLE001 - table not there yet

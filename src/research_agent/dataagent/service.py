@@ -15,6 +15,8 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Callable
 
+import pandas as pd
+
 from research_agent.dataagent import feedback as FB
 from research_agent.dataagent import pipeline, scope
 from research_agent.dataagent import spec as S
@@ -208,8 +210,8 @@ def key_missing(spec_dict: dict) -> str | None:
 
 
 def _reader(store: Store, spec: S.FeedSpec, llm, con=None):
-    """What copies the figures out of a document feed. None when the feed needs no model, or there is none."""
-    if spec.format != "document" or llm is None:
+    """What copies figures or facts out of a feed's pages. None when the feed needs no model, or there is none."""
+    if spec.format not in S.READ_BY_MODEL or llm is None:
         return None
     import hashlib
 
@@ -219,15 +221,17 @@ def _reader(store: Store, spec: S.FeedSpec, llm, con=None):
         seen = f"{spec.name} {hashlib.sha256(raw + want.encode()).hexdigest()[:24]}"
         if con is not None and store.last_log("document_read", seen) is not None and \
                 pipeline.last_load(con, spec) is not None:
-            raise Unchanged("the document hasn't changed")
+            if spec.format == "document":
+                raise Unchanged("the document hasn't changed")
+            return pd.DataFrame(columns=[c.name for c in spec.columns], dtype=str), {"refused": []}
         labels = pipeline.labels(con, spec) if con is not None else []
         try:
-            out = X.extract(llm, raw, want, labels=labels)
+            out = X.read(llm, spec.format, raw, want, labels=labels)
         except LLMError as e:                            # the model's trouble, not the feed's
             raise S.NeedsModel(str(e)) from None
-        read.seen = seen
+        read.seen.append(seen)
         return out
-    read.seen = ""
+    read.seen = []
     return read
 
 
@@ -278,7 +282,7 @@ def _accept(store: Store, market_db: Path, req: dict, topic: dict | None, spec: 
 # ---- feeds ------------------------------------------------------------------------------------
 def run_feed(store: Store, market_db: Path, feed: dict, llm=None) -> tuple[bool, str]:
     """Fetch, validate, promote. Records the outcome on the feed. Returns (ok, message).
-    Only a document feed uses `llm`; without one it is left for the next tick."""
+    Only a document or pages feed uses `llm`; without one it is left for the next tick."""
     from research_agent import db
 
     spec = S.FeedSpec.model_validate(feed["spec"])
@@ -294,12 +298,17 @@ def run_feed(store: Store, market_db: Path, feed: dict, llm=None) -> tuple[bool,
             store.update_feed(feed["feed_id"], last_run=utcnow())
             return True, "no new files yet"
         df = pipeline.map_symbols(con, spec, df)
-        issues, warns = pipeline.validate(spec, df, stats)
-        if issues:
-            raise ValueError("; ".join(issues))
-        out = pipeline.promote(con, spec, df)
-        if reader is not None and reader.seen:
-            store.log(None, "scheduler", "document_read", reader.seen)
+        nothing_new = (spec.format == "pages" and df.empty and stats["fetched"] and reader is not None
+                       and pipeline.last_load(con, spec) is not None)
+        if not nothing_new:
+            issues, warns = pipeline.validate(spec, df, stats)
+            if issues:
+                raise ValueError("; ".join(issues))
+            out = pipeline.promote(con, spec, df)
+        for seen in reader.seen if reader is not None else []:
+            store.log(None, "scheduler", "document_read", seen)
+        if nothing_new:
+            raise Unchanged("nothing new on the pages")
     except Unchanged as e:
         store.update_feed(feed["feed_id"], last_run=utcnow(), last_ok=utcnow(), last_error=None, status="active")
         return True, str(e)
@@ -347,7 +356,7 @@ def run_due_feeds(store: Store, market_db: Path, now: datetime, make_llm: Callab
             continue
         try:
             ok, msg = run_feed(store, market_db, f,
-                               make_llm(None) if make_llm and f["spec"].get("format") == "document" else None)
+                               make_llm(None) if make_llm and f["spec"].get("format") in S.READ_BY_MODEL else None)
         except (apis.ServiceDisabled, BudgetStop) as e:
             notes.add(f"feed {f['name']} stopped: {e}")
             continue

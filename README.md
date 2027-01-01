@@ -479,6 +479,13 @@ the quote; the quote stays in the table. It is read again only when the document
 reports from anyone but a public body need your approval. Limits: no old `.xls`, no scanned PDFs, no pages that
 need a login or build their tables with JavaScript.
 
+Information in words that no news source or feed carries (contracts, plans, rules, events) comes from web pages
+too (`pages`). A spec names up to 12 pages, on one or more sites, and can follow links from a list of announcements.
+A model writes one row per fact (who, what, when, the exact quote, the address), and code keeps it only if the quote
+is on the page and the fact's figures are in the quote. Only new or changed pages are read again. What a website
+says counts as unverified web evidence, unless it is a public body's. Pages from anyone else wait for your
+approval, and the request lists them. Blocked sites (Settings) and a site's `robots.txt` are respected.
+
 An emailed question on such a topic may open one data request; the answer follows once the data is in.
 
 ## Data agent and scout
