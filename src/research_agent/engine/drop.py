@@ -291,6 +291,9 @@ class DropRun:
             f"Latest data in the database: {json.dumps(self.ctx['data_as_of'])}. Use no data after these dates."
             + (f" Web pages may be newer: give their dates. The round has {self.tb.web.searches} web searches for "
                f"{len(self.plan['hypotheses'])} workers." if self.tb.web is not None and self.tb.web.enabled else ""),
+            *(["Those dates limit prices only. Tables fetched for this topic (ds_, scratch_) were loaded later and may be "
+               "used: what counts is the date a row is about, not known_on, unless the test needs what investors knew "
+               "on a past day."] if self.any_data and self.tb.as_of is None else []),
             f"Your hypothesis {h['id']}: {h['statement']}",
             f"Suggested test: {h['test']}",
             f"It is disproved if: {h['disproof']}",

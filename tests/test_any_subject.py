@@ -450,3 +450,11 @@ def test_new_topic_form(store, market_db):
 
 
 assert Usage and pipeline       # fixtures from the other modules use them
+
+
+def test_alpaca_stock_dividend_rate_is_the_total_after_it():
+    from research_agent.adapters import alpaca
+
+    row = lambda r: {"symbol": "AROW", "ex_date": "2021-09-16", "rate": r}  # noqa: E731
+    df = alpaca.parse_corporate_actions({"stock_dividends": [row(1.03), row(2.0), row(0.05), row(1)]})
+    assert [round(f, 4) for f in df.factor] == [0.9709, 0.5, 0.9524]
